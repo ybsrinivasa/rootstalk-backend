@@ -737,19 +737,24 @@ def _validate_cross_row(
                 seen[sig] = p["row"]
 
         # OR Group sequence validation.
-        # SE convention (user-confirmed 2026-12-01): OR=0/blank means
-        # "no alternatives, standalone row". A run of CONSECUTIVE rows
-        # within a (Problem, Stage, Timing) bucket in file order with
-        # OR=1, 2, 3, ..., N forms one alternative group of N members.
-        # Each number is the member's ordinal within the group. The
-        # run terminates on OR=0/blank, on a different bucket, or at
-        # end-of-bucket. So we only flag actual sequence violations:
-        #   - group doesn't start at 1
-        #   - gap (e.g. 1, 2, 4)
-        #   - duplicate (1, 2, 2, 3)
-        #   - decrease (1, 3, 2)
-        # A standalone OR=1 (single row terminated by 0/blank or bucket
-        # change) is a valid degenerate group of one — NOT flagged.
+        # SE convention (user-confirmed 2026-12-01, refined same day):
+        #   - OR=0/blank → standalone row, no alternatives. Terminates
+        #     any current run; does NOT belong to any group.
+        #   - A run of CONSECUTIVE rows in file order within the same
+        #     (Problem, Stage, Timing) bucket with OR=1, 2, 3, ..., N
+        #     forms one alternative group of N members. Each number is
+        #     the ordinal within the group.
+        #   - A reset to OR=1 after a higher value IMPLICITLY
+        #     terminates the previous run and starts a new one — no
+        #     OR=0 separator required. (Example: `[1, 2, 3, 1, 2]` is
+        #     two groups: {1,2,3} and {1,2}.)
+        #   - "OR relation needs at least two candidates" — a run of
+        #     length 1 (standalone OR=1) is semantically meaningless;
+        #     the SE should use OR=0 instead. Flagged.
+        # Flagged violations:
+        #   - run_too_short (length 1 — should've been OR=0)
+        #   - starts_not_at_1 (first row of a bucket's OR activity is N>1)
+        #   - gap / duplicate / decrease within a run
         def _or_int(v):
             if v in (None, "", "None"):
                 return 0
@@ -760,14 +765,27 @@ def _validate_cross_row(
 
         ps_sorted = sorted(ps, key=lambda p: p["row"])
         current_run: list[tuple[int, int]] = []  # (row_num, or_int)
+
         def _close_run(run):
             if not run:
                 return
             vals = [v for _, v in run]
+            rows_ = [r for r, _ in run]
             expected = list(range(1, len(run) + 1))
-            if vals != expected:
-                # Point the warning at the first out-of-sequence row.
-                first_bad_row = run[0][0]
+            if len(run) == 1:
+                # Standalone OR=N — user convention says use OR=0 for
+                # standalone rows. Flag regardless of what N is.
+                warnings.append({
+                    "row": rows_[0], "field": COL_OR_GROUP,
+                    "rule": "or_sequence_violation",
+                    "message": (
+                        f"Row {rows_[0]} in {bucket_label} carries OR={vals[0]} "
+                        f"with no adjacent alternatives — OR relation needs "
+                        f"≥ 2 candidates. Use OR=0 for standalone rows."
+                    ),
+                })
+            elif vals != expected:
+                first_bad_row = rows_[0]
                 for (rn, v), exp in zip(run, expected):
                     if v != exp:
                         first_bad_row = rn
@@ -778,7 +796,7 @@ def _validate_cross_row(
                     "message": (
                         f"OR Group in {bucket_label} should be 1, 2, 3, "
                         f"… ascending by 1 within a consecutive run. "
-                        f"Got {vals} across rows {[r for r, _ in run]}."
+                        f"Got {vals} across rows {rows_}."
                     ),
                 })
 
@@ -786,9 +804,14 @@ def _validate_cross_row(
             d = p["data"]
             v = _or_int(d.get(COL_OR_GROUP))
             if v in (0, None):
-                # Terminator (0 / blank) or unparseable — close the run.
+                # Terminator — close the run; does not start a new one.
                 _close_run(current_run)
                 current_run = []
+            elif v == 1 and current_run:
+                # Implicit terminator — reset-to-1 ends the previous
+                # run and starts a new one.
+                _close_run(current_run)
+                current_run = [(p["row"], v)]
             else:
                 current_run.append((p["row"], v))
         _close_run(current_run)
