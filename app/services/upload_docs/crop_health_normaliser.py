@@ -1,0 +1,917 @@
+"""Crop Health Advisory xlsx normaliser.
+
+Reads an SA-uploaded Tomato-style xlsx (one row per practice line
+within a Problem/Stage/Timing bucket) and produces:
+  - A normalised xlsx with the same columns + an appended
+    `_cosh_match_notes` column
+  - A structured report dict for the UI + JSON storage
+
+Rules locked 2026-12-01 — see memory for the full rule set + user
+sign-offs. Summary:
+
+  Errors (block the "clean" state of the doc, but the normalised
+  file is still written so SA can edit + re-upload):
+    1. Required field missing (Crop / Stage / Problem / Timing / L0
+       / L1 / L2)
+    2. L0=Input needs Common Name + Dosage Qty + Dosage Unit;
+       pesticide/fertilizer L2s also need Application Method
+    3. L0=General Information needs text; L0=Non-Input needs text
+       or instructions
+    4. Vocabulary: Stage ∈ {SEEDLING, VEGETATIVE, REPRODUCTIVE},
+       L0 ∈ {Input, Non-Input, General Information}, L1/L2 against
+       taxonomy, Timing in canonical set
+    5. Numeric: Dosage (Qty) positive number, AI Concentration 0-100,
+       OR/AND Group integer-or-None
+
+  Warnings (surface but don't block):
+    - Within-problem row duplicates (same L2 + Common Name + Dosage)
+    - Singleton OR / AND groups
+    - OR / AND collision on the same row
+
+  Auto-corrections (silent; listed in report):
+    - Whitespace trim everywhere
+    - Case normalisation on Stage (UPPER), L0/L1/L2 (Title), Problem
+    - Dosage Unit canonicalisation (ml/l → ml/L, g/l → g/L, etc.)
+    - Formulation Type uppercasing (ec → EC, od → OD)
+    - Problem near-match collapse within same file (Levenshtein ≤ 2
+      OR token-overlap ≥ 70% → consolidate to more-common spelling)
+    - Trailing punctuation strip on free-text fields
+
+  Cosh match (fuzzy, Levenshtein ≤ 2 OR token-overlap ≥ 70%):
+    - Common Name of Input, Application Method, Dosage Unit,
+      Formulation Type. Unmatched values surface in report with top-3
+      suggestions. Does NOT auto-apply — SA reviews via the
+      `_cosh_match_notes` column in the normalised file.
+
+  Pass-through columns (preserved, ignored by validator + import):
+    Conditional, HHP, Risk, Mode of Action, Effective Against,
+    Source, Notes.
+"""
+from __future__ import annotations
+
+import io
+import re
+from collections import Counter, defaultdict
+from typing import Any, Iterable, Optional
+
+from openpyxl import Workbook, load_workbook
+
+
+# ── Column constants ────────────────────────────────────────────────
+
+COL_CROP = "Crop"
+COL_STAGE = "Stage"
+COL_PROBLEM = "Problem"
+COL_TIMING = "Timing"
+COL_CONDITIONAL = "Conditional"
+COL_OR_GROUP = "OR Group"
+COL_AND_GROUP = "AND Group"
+COL_L0 = "L0"
+COL_L1 = "L1"
+COL_L2 = "L2"
+COL_GENERAL_INFO = "General Information"
+COL_COMMON_NAME = "Common Name of Input"
+COL_AI_CONC = "AI Concentration"
+COL_FORMULATION = "Formulation Type"
+COL_DOSAGE_QTY = "Dosage (Qty)"
+COL_DOSAGE_UNIT = "Dosage Unit"
+COL_APPLICATION_METHOD = "Application Method"
+COL_INSTRUCTIONS = "Instructions"
+
+# Pass-through: preserved in normalised xlsx, ignored by validator +
+# import. SE's historic notes stay intact for future use.
+PASSTHROUGH_COLS = [
+    COL_CONDITIONAL,
+    "HHP",
+    "Risk",
+    "Mode of Action",
+    "Effective Against",
+    "Source",
+    "Notes",
+]
+
+# Live columns (validated / auto-corrected / Cosh-matched):
+LIVE_COLS = [
+    COL_CROP, COL_STAGE, COL_PROBLEM, COL_TIMING,
+    COL_OR_GROUP, COL_AND_GROUP,
+    COL_L0, COL_L1, COL_L2,
+    COL_GENERAL_INFO, COL_COMMON_NAME,
+    COL_AI_CONC, COL_FORMULATION,
+    COL_DOSAGE_QTY, COL_DOSAGE_UNIT,
+    COL_APPLICATION_METHOD, COL_INSTRUCTIONS,
+]
+
+# Output ordering = live + passthrough + the appended notes column.
+# Preserves "re-upload the normalised file directly" workflow.
+NOTES_COL = "_cosh_match_notes"
+
+# ── Vocabularies ────────────────────────────────────────────────────
+
+ALLOWED_STAGES = {"SEEDLING", "VEGETATIVE", "REPRODUCTIVE"}
+ALLOWED_L0 = {"Input", "Non-Input", "General Information"}
+
+# L1 → allowed L2 children. Derived from the v11 Tomato file + a bit
+# of future-proofing; expand as new L2s appear. Match on canonical
+# Title Case + spaces (what the normaliser emits after case fix).
+ALLOWED_L1_L2 = {
+    "Pesticides": {
+        "Chemical Pesticides", "Botanical Pesticides",
+        "Microbial Pesticides", "Insect Traps", "Other Pesticides",
+    },
+    "Fertilizer": {
+        "Chemical Fertilizers", "Manures", "PGR Tonics",
+        "Biofertilizers",
+    },
+    "Information": {"Information"},
+    "ITKs": {"ITKs"},
+}
+
+ALLOWED_TIMINGS = {
+    "0 to 5 days", "5 to 10 days", "10 to 15 days",
+    "15 to 20 days", "20 to 25 days", "25 to 30 days",
+}
+
+# L2 subsets that require Application Method when L0=Input.
+# Covers chemical/biological spray/application practices where
+# method is a material decision; excludes trap / tonic style inputs.
+L2_REQUIRES_APPLICATION_METHOD = {
+    "Chemical Pesticides", "Botanical Pesticides",
+    "Microbial Pesticides", "Chemical Fertilizers",
+    "Manures", "PGR Tonics", "Biofertilizers",
+}
+
+# ── Auto-correction maps ────────────────────────────────────────────
+
+# Dosage Unit canonicalisation. Case-insensitive match to key;
+# normalised to value. Extendable as new spellings surface.
+DOSAGE_UNIT_CANONICAL = {
+    "ml/l": "ml/L",
+    "ml/litre": "ml/L",
+    "ml/liter": "ml/L",
+    "ml/litres": "ml/L",
+    "ml/acre": "ml/acre",
+    "ml/ac": "ml/acre",
+    "g/l": "g/L",
+    "g/litre": "g/L",
+    "g/liter": "g/L",
+    "g/acre": "g/acre",
+    "g/ac": "g/acre",
+    "kg/acre": "kg/acre",
+    "kg/ac": "kg/acre",
+    "kg/ha": "kg/ha",
+    "kg/hectare": "kg/ha",
+    "numbers/acre": "numbers/acre",
+    "number/acre": "numbers/acre",
+    "nos/acre": "numbers/acre",
+    "nos/ac": "numbers/acre",
+    "traps/acre": "traps/acre",
+    "trap/acre": "traps/acre",
+}
+
+# Formulation Type is typically an acronym — just uppercase.
+# Canonical list for validation-only (unknowns still pass through as
+# warnings, not errors — SE may introduce a new formulation type).
+KNOWN_FORMULATIONS = {
+    "OD", "EC", "SC", "SP", "SL", "WP", "WG", "WDG", "DF",
+    "FS", "ES", "DP", "GR", "CS", "ME", "ZC",
+}
+
+
+# ── Fuzzy matching ──────────────────────────────────────────────────
+
+def _levenshtein(a: str, b: str) -> int:
+    """Compute Levenshtein distance between two strings.
+
+    Used for fuzzy Cosh matching + near-match problem collapse.
+    Iterative two-row implementation; O(n*m) time, O(min(n,m)) space.
+    """
+    if a == b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i] + [0] * len(b)
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            curr[j] = min(
+                curr[j - 1] + 1,      # insert
+                prev[j] + 1,          # delete
+                prev[j - 1] + cost,   # substitute
+            )
+        prev = curr
+    return prev[-1]
+
+
+def _token_overlap(a: str, b: str) -> float:
+    """Jaccard-ish token overlap between two names (case-folded,
+    whitespace-split). Returns 0..1. Used alongside Levenshtein for
+    the fuzzy match heuristic.
+    """
+    ta = set(a.lower().split())
+    tb = set(b.lower().split())
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / max(len(ta), len(tb))
+
+
+def _fuzzy_match(
+    needle: str,
+    candidates: Iterable[str],
+    *,
+    lev_threshold: int = 2,
+    overlap_threshold: float = 0.70,
+    top_n: int = 3,
+) -> list[tuple[str, float]]:
+    """Return up to `top_n` candidates that fuzzy-match the needle.
+
+    A candidate matches if Levenshtein distance ≤ lev_threshold OR
+    token-overlap ≥ overlap_threshold. Score is a blend (lower
+    Levenshtein + higher overlap = higher score). Caller uses the
+    top matches as suggestions in the Cosh-match report.
+    """
+    if not needle:
+        return []
+    n_lower = needle.lower().strip()
+    scored: list[tuple[str, float]] = []
+    for cand in candidates:
+        if not cand:
+            continue
+        c_lower = cand.lower().strip()
+        if n_lower == c_lower:
+            # Exact match (case-folded) — highest score.
+            scored.append((cand, 10.0))
+            continue
+        lev = _levenshtein(n_lower, c_lower)
+        overlap = _token_overlap(n_lower, c_lower)
+        if lev <= lev_threshold or overlap >= overlap_threshold:
+            # Score: inverse of distance, boosted by overlap.
+            score = (1.0 / (1 + lev)) * 5.0 + overlap * 5.0
+            scored.append((cand, score))
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored[:top_n]
+
+
+# ── Auto-correction helpers ─────────────────────────────────────────
+
+def _trim(s: Any) -> str:
+    if s is None:
+        return ""
+    return str(s).strip()
+
+
+def _canonical_stage(s: str) -> str:
+    """UPPER case. Pass through if already canonical."""
+    return s.upper() if s else ""
+
+
+def _canonical_title(s: str) -> str:
+    """Title-case for Problem, L0, L1, L2 labels. Keep internal caps
+    on already-mixed-case words (e.g. "ITKs" stays "ITKs").
+    """
+    if not s:
+        return ""
+    # If the string has mixed-case internal caps already, leave it.
+    if s != s.lower() and s != s.upper():
+        return s.strip()
+    return " ".join(w.capitalize() for w in s.strip().split())
+
+
+def _canonical_dosage_unit(s: str) -> str:
+    if not s:
+        return ""
+    k = s.strip().lower()
+    return DOSAGE_UNIT_CANONICAL.get(k, s.strip())
+
+
+def _canonical_formulation(s: str) -> str:
+    if not s:
+        return ""
+    return s.strip().upper()
+
+
+def _strip_trailing_punct(s: str) -> str:
+    if not s:
+        return ""
+    return s.rstrip(" .,;:")
+
+
+# ── The pipeline ─────────────────────────────────────────────────────
+
+def normalise_crop_health_xlsx(
+    raw_bytes: bytes,
+    *,
+    cosh_common_names: Optional[set[str]] = None,
+    cosh_application_methods: Optional[set[str]] = None,
+    cosh_dosage_units: Optional[set[str]] = None,
+    cosh_formulations: Optional[set[str]] = None,
+) -> tuple[bytes, dict]:
+    """Main entry. Returns (normalised_xlsx_bytes, report_dict).
+
+    All `cosh_*` kwargs are optional — pass `None` to skip the
+    corresponding match report (useful for unit tests without a DB).
+    Upstream caller (router) pre-fetches from Cosh and passes.
+
+    The normalised xlsx is ALWAYS produced, even if there are errors.
+    SA sees the errors in the report and edits the normalised file
+    (not the original) to fix them, then re-uploads. Separates
+    "immutable record" (original) from "working document" (normalised).
+    """
+    wb_in = load_workbook(io.BytesIO(raw_bytes), data_only=True)
+    ws = wb_in.active
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        return _empty_result("The uploaded file has no rows.")
+    header = [str(c) if c is not None else "" for c in rows[0]]
+    data_in = [r for r in rows[1:] if any(c is not None for c in r)]
+
+    # Build a header index — tolerate unknown columns (pass-through).
+    hidx = {h: i for i, h in enumerate(header)}
+    missing_live = [c for c in LIVE_COLS if c not in hidx]
+    if missing_live:
+        # Can't proceed — the sheet is the wrong shape.
+        return _empty_result(
+            f"Required columns missing: {', '.join(missing_live)}. "
+            f"Expected header matches the Tomato v11 template."
+        )
+
+    # Report accumulators.
+    errors: list[dict] = []
+    warnings: list[dict] = []
+    auto_corrections: list[dict] = []
+
+    # Pass 1 — row-level auto-correct + validate.
+    processed: list[dict] = []
+    for i, raw_row in enumerate(data_in, start=2):  # start=2: xlsx r1 is header
+        row = _row_to_dict(raw_row, header)
+        row, row_fixes = _auto_correct_row(row)
+        for fix in row_fixes:
+            auto_corrections.append({"row": i, **fix})
+        processed.append({"row": i, "data": row})
+
+    # Pass 2 — within-file Problem near-match collapse.
+    collapsed_map, collapse_fixes = _collapse_near_match_problems(processed)
+    for f in collapse_fixes:
+        auto_corrections.append(f)
+    for p in processed:
+        orig_problem = p["data"][COL_PROBLEM]
+        canonical = collapsed_map.get(orig_problem)
+        if canonical and canonical != orig_problem:
+            p["data"][COL_PROBLEM] = canonical
+
+    # Pass 3 — row-level validation.
+    for p in processed:
+        _validate_row(p["row"], p["data"], errors, warnings)
+
+    # Pass 4 — cross-row validation (within Problem × Stage × Timing).
+    _validate_cross_row(processed, warnings)
+
+    # Pass 5 — Cosh matching (per row).
+    cosh_report = _cosh_match(
+        processed,
+        cosh_common_names=cosh_common_names or set(),
+        cosh_application_methods=cosh_application_methods or set(),
+        cosh_dosage_units=cosh_dosage_units or set(),
+        cosh_formulations=cosh_formulations or set(),
+    )
+
+    # Build summary stats.
+    problems = Counter(p["data"].get(COL_PROBLEM) for p in processed if p["data"].get(COL_PROBLEM))
+    summary = {
+        "row_count": len(processed),
+        "problem_count": len([k for k in problems if k]),
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "auto_correction_count": len(auto_corrections),
+    }
+
+    report = {
+        "summary": summary,
+        "errors": errors,
+        "warnings": warnings,
+        "cosh_match": cosh_report,
+        "auto_corrections": auto_corrections,
+    }
+
+    # Write normalised xlsx.
+    norm_bytes = _write_normalised_xlsx(processed, header, cosh_report)
+
+    return norm_bytes, report
+
+
+def _empty_result(reason: str) -> tuple[bytes, dict]:
+    """Return a minimal normalised file + error report when the
+    input is unusable (empty, wrong shape). Preserves the invariant
+    that upload always produces a normalised file for SA to inspect.
+    """
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Error"])
+    ws.append([reason])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue(), {
+        "summary": {
+            "row_count": 0, "problem_count": 0,
+            "error_count": 1, "warning_count": 0, "auto_correction_count": 0,
+        },
+        "errors": [{"row": None, "field": None, "rule": "file_unreadable", "message": reason}],
+        "warnings": [],
+        "cosh_match": {},
+        "auto_corrections": [],
+    }
+
+
+def _row_to_dict(raw_row: tuple, header: list[str]) -> dict:
+    """Safely index by column name even when the row is short."""
+    out = {}
+    for i, h in enumerate(header):
+        out[h] = raw_row[i] if i < len(raw_row) else None
+    return out
+
+
+def _auto_correct_row(row: dict) -> tuple[dict, list[dict]]:
+    """Apply silent auto-corrections to a single row.
+
+    Returns the corrected row + a list of change records for the
+    report (each is {field, from, to, rule}).
+    """
+    fixes: list[dict] = []
+    out = dict(row)
+
+    # Trim everything — report only non-empty trims (whitespace that
+    # mattered). Pure-whitespace stripping is silent.
+    for k, v in list(out.items()):
+        if v is None:
+            continue
+        s = str(v)
+        trimmed = s.strip()
+        if trimmed != s:
+            out[k] = trimmed
+            if s.strip() and s != trimmed:
+                fixes.append({
+                    "field": k, "rule": "trim_whitespace",
+                    "from": _truncate(s), "to": _truncate(trimmed),
+                })
+
+    # Stage → UPPER
+    stage = _trim(out.get(COL_STAGE))
+    if stage:
+        up = stage.upper()
+        if up != stage:
+            out[COL_STAGE] = up
+            fixes.append({
+                "field": COL_STAGE, "rule": "case_uppercase",
+                "from": stage, "to": up,
+            })
+
+    # L0 / L1 / L2 / Problem → Title Case (preserving internal caps)
+    for col in (COL_L0, COL_L1, COL_L2, COL_PROBLEM):
+        val = _trim(out.get(col))
+        if val:
+            canon = _canonical_title(val)
+            if canon != val:
+                out[col] = canon
+                fixes.append({
+                    "field": col, "rule": "case_titlecase",
+                    "from": val, "to": canon,
+                })
+
+    # Dosage Unit canonicalisation
+    du = _trim(out.get(COL_DOSAGE_UNIT))
+    if du:
+        canon = _canonical_dosage_unit(du)
+        if canon != du:
+            out[COL_DOSAGE_UNIT] = canon
+            fixes.append({
+                "field": COL_DOSAGE_UNIT, "rule": "canonicalise_dosage_unit",
+                "from": du, "to": canon,
+            })
+
+    # Formulation uppercase
+    ft = _trim(out.get(COL_FORMULATION))
+    if ft:
+        canon = _canonical_formulation(ft)
+        if canon != ft:
+            out[COL_FORMULATION] = canon
+            fixes.append({
+                "field": COL_FORMULATION, "rule": "formulation_uppercase",
+                "from": ft, "to": canon,
+            })
+
+    # Trailing punctuation in free-text fields
+    for col in (COL_GENERAL_INFO, COL_INSTRUCTIONS):
+        val = _trim(out.get(col))
+        if val:
+            canon = _strip_trailing_punct(val)
+            if canon != val:
+                out[col] = canon
+                fixes.append({
+                    "field": col, "rule": "strip_trailing_punct",
+                    "from": _truncate(val), "to": _truncate(canon),
+                })
+
+    return out, fixes
+
+
+def _truncate(s: str, n: int = 60) -> str:
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _collapse_near_match_problems(
+    processed: list[dict],
+) -> tuple[dict, list[dict]]:
+    """Find Problem names that fuzzy-match within the same file and
+    collapse them to the most-frequent spelling.
+
+    Returns (name_map, fixes). name_map is {old_name: canonical_name}
+    and includes identity mappings so callers can look up any name.
+    `fixes` is the list of collapse records for the report.
+    """
+    counts: Counter = Counter()
+    for p in processed:
+        name = p["data"].get(COL_PROBLEM)
+        if name:
+            counts[name] += 1
+
+    # Group names by fuzzy equivalence. Naive O(n²) over distinct
+    # problem names — fine for ≤ 100 problems per file.
+    distinct = list(counts.keys())
+    visited: set[str] = set()
+    groups: list[list[str]] = []
+    for i, a in enumerate(distinct):
+        if a in visited:
+            continue
+        group = [a]
+        visited.add(a)
+        for b in distinct[i + 1:]:
+            if b in visited:
+                continue
+            # Same thresholds as Cosh fuzzy match.
+            if (_levenshtein(a.lower(), b.lower()) <= 2
+                    or _token_overlap(a, b) >= 0.70):
+                group.append(b)
+                visited.add(b)
+        groups.append(group)
+
+    name_map: dict = {}
+    fixes: list[dict] = []
+    for group in groups:
+        if len(group) == 1:
+            name_map[group[0]] = group[0]
+            continue
+        # Canonical = most-frequent spelling (ties broken by
+        # alphabetical order for determinism).
+        canonical = sorted(group, key=lambda n: (-counts[n], n))[0]
+        for name in group:
+            name_map[name] = canonical
+            if name != canonical:
+                fixes.append({
+                    "row": None, "field": COL_PROBLEM,
+                    "rule": "collapse_near_match_problem",
+                    "from": name, "to": canonical,
+                    "detail": f"Collapsed {counts[name]} row(s) of {name!r} into {canonical!r}.",
+                })
+    return name_map, fixes
+
+
+# ── Validation ───────────────────────────────────────────────────────
+
+REQUIRED_COLS = [
+    COL_CROP, COL_STAGE, COL_PROBLEM, COL_TIMING,
+    COL_L0, COL_L1, COL_L2,
+]
+
+
+def _validate_row(
+    row_num: int, row: dict,
+    errors: list[dict], warnings: list[dict],
+) -> None:
+    def err(field: str, rule: str, message: str) -> None:
+        errors.append({"row": row_num, "field": field, "rule": rule, "message": message})
+
+    def warn(field: str, rule: str, message: str) -> None:
+        warnings.append({"row": row_num, "field": field, "rule": rule, "message": message})
+
+    # Required fields.
+    for col in REQUIRED_COLS:
+        if not _trim(row.get(col)):
+            err(col, "required_missing", f"'{col}' is required.")
+
+    # Vocabulary gates — only apply if the value exists.
+    stage = _trim(row.get(COL_STAGE))
+    if stage and stage not in ALLOWED_STAGES:
+        err(COL_STAGE, "vocab_stage",
+            f"Stage {stage!r} not in {sorted(ALLOWED_STAGES)}.")
+    l0 = _trim(row.get(COL_L0))
+    if l0 and l0 not in ALLOWED_L0:
+        err(COL_L0, "vocab_l0",
+            f"L0 {l0!r} not in {sorted(ALLOWED_L0)}.")
+    l1 = _trim(row.get(COL_L1))
+    l2 = _trim(row.get(COL_L2))
+    if l1 and l1 not in ALLOWED_L1_L2:
+        err(COL_L1, "vocab_l1",
+            f"L1 {l1!r} not in {sorted(ALLOWED_L1_L2.keys())}.")
+    elif l1 and l2 and l2 not in ALLOWED_L1_L2.get(l1, set()):
+        err(COL_L2, "vocab_l2",
+            f"L2 {l2!r} is not a valid child of L1 {l1!r}. "
+            f"Valid children: {sorted(ALLOWED_L1_L2[l1])}.")
+    timing = _trim(row.get(COL_TIMING))
+    if timing and timing not in ALLOWED_TIMINGS:
+        err(COL_TIMING, "vocab_timing",
+            f"Timing {timing!r} not in {sorted(ALLOWED_TIMINGS)}.")
+
+    # L0-conditional: Input requires Common Name + Dosage Qty + Unit.
+    common_name = _trim(row.get(COL_COMMON_NAME))
+    dosage_qty = row.get(COL_DOSAGE_QTY)
+    dosage_unit = _trim(row.get(COL_DOSAGE_UNIT))
+    if l0 == "Input":
+        if not common_name:
+            err(COL_COMMON_NAME, "input_requires_common_name",
+                "L0=Input rows require Common Name of Input.")
+        if dosage_qty in (None, ""):
+            err(COL_DOSAGE_QTY, "input_requires_dosage_qty",
+                "L0=Input rows require Dosage (Qty).")
+        if not dosage_unit:
+            err(COL_DOSAGE_UNIT, "input_requires_dosage_unit",
+                "L0=Input rows require Dosage Unit.")
+        if l2 in L2_REQUIRES_APPLICATION_METHOD and not _trim(row.get(COL_APPLICATION_METHOD)):
+            err(COL_APPLICATION_METHOD, "input_requires_application_method",
+                f"L0=Input + L2={l2!r} rows require Application Method.")
+    elif l0 == "General Information":
+        if not _trim(row.get(COL_GENERAL_INFO)):
+            err(COL_GENERAL_INFO, "general_info_requires_text",
+                "L0=General Information rows require text in 'General Information'.")
+    elif l0 == "Non-Input":
+        if not _trim(row.get(COL_GENERAL_INFO)) and not _trim(row.get(COL_INSTRUCTIONS)):
+            err(COL_GENERAL_INFO, "non_input_requires_text",
+                "L0=Non-Input rows require text in 'General Information' or 'Instructions'.")
+
+    # Numeric: Dosage Qty positive number
+    if dosage_qty not in (None, ""):
+        try:
+            val = float(dosage_qty)
+            if val <= 0:
+                err(COL_DOSAGE_QTY, "dosage_positive",
+                    f"Dosage (Qty) must be > 0. Got {dosage_qty!r}.")
+        except (ValueError, TypeError):
+            err(COL_DOSAGE_QTY, "dosage_numeric",
+                f"Dosage (Qty) must be a number. Got {dosage_qty!r}.")
+
+    # Numeric: AI Concentration 0..100
+    ai = row.get(COL_AI_CONC)
+    if ai not in (None, ""):
+        try:
+            val = float(ai)
+            if val < 0 or val > 100:
+                err(COL_AI_CONC, "ai_conc_range",
+                    f"AI Concentration must be in 0..100. Got {ai!r}.")
+        except (ValueError, TypeError):
+            err(COL_AI_CONC, "ai_conc_numeric",
+                f"AI Concentration must be a number. Got {ai!r}.")
+
+    # OR / AND group — integer or None/empty
+    for col in (COL_OR_GROUP, COL_AND_GROUP):
+        v = row.get(col)
+        if v in (None, "", "None"):
+            continue
+        try:
+            int(float(v))  # accept floats like 1.0 from xlsx
+        except (ValueError, TypeError):
+            err(col, f"{col.lower().replace(' ', '_')}_integer",
+                f"{col} must be an integer or empty. Got {v!r}.")
+
+
+def _validate_cross_row(
+    processed: list[dict], warnings: list[dict],
+) -> None:
+    """Cross-row checks within the same (Problem, Stage, Timing)."""
+    # Bucket rows by (Problem, Stage, Timing).
+    buckets: dict = defaultdict(list)
+    for p in processed:
+        d = p["data"]
+        key = (d.get(COL_PROBLEM), d.get(COL_STAGE), d.get(COL_TIMING))
+        if all(key):
+            buckets[key].append(p)
+
+    for (problem, stage, timing), ps in buckets.items():
+        bucket_label = f"{problem} / {stage} / {timing}"
+
+        # Within-bucket duplicate detection: same L2 + Common Name +
+        # Dosage Qty + Dosage Unit.
+        seen: dict = {}
+        for p in ps:
+            d = p["data"]
+            if d.get(COL_L0) != "Input":
+                continue
+            sig = (
+                d.get(COL_L2),
+                (d.get(COL_COMMON_NAME) or "").lower(),
+                str(d.get(COL_DOSAGE_QTY) or ""),
+                d.get(COL_DOSAGE_UNIT),
+            )
+            if sig in seen:
+                warnings.append({
+                    "row": p["row"], "field": COL_COMMON_NAME,
+                    "rule": "duplicate_input_in_bucket",
+                    "message": (
+                        f"Duplicate of row {seen[sig]} in {bucket_label} — "
+                        f"same L2 + Common Name + Dosage."
+                    ),
+                })
+            else:
+                seen[sig] = p["row"]
+
+        # Singleton OR / AND groups.
+        # SE convention observed in v11 Tomato file: `0` means
+        # "standalone / no group" (234 rows carry it). Actual group
+        # IDs start at 1. So treat 0 the same as None/empty here.
+        or_groups = defaultdict(list)
+        and_groups = defaultdict(list)
+        for p in ps:
+            d = p["data"]
+            og = d.get(COL_OR_GROUP)
+            ag = d.get(COL_AND_GROUP)
+            if og not in (None, "", "None", 0, "0"):
+                try:
+                    og_int = int(float(og))
+                    if og_int >= 1:
+                        or_groups[og_int].append(p["row"])
+                except (ValueError, TypeError):
+                    pass
+            if ag not in (None, "", "None", 0, "0"):
+                try:
+                    ag_int = int(float(ag))
+                    if ag_int >= 1:
+                        and_groups[ag_int].append(p["row"])
+                except (ValueError, TypeError):
+                    pass
+        for group_id, row_nums in or_groups.items():
+            if len(row_nums) == 1:
+                warnings.append({
+                    "row": row_nums[0], "field": COL_OR_GROUP,
+                    "rule": "singleton_or_group",
+                    "message": (
+                        f"OR Group {group_id} in {bucket_label} has only one "
+                        f"row. OR needs ≥ 2 alternatives to be meaningful."
+                    ),
+                })
+        for group_id, row_nums in and_groups.items():
+            if len(row_nums) == 1:
+                warnings.append({
+                    "row": row_nums[0], "field": COL_AND_GROUP,
+                    "rule": "singleton_and_group",
+                    "message": (
+                        f"AND Group {group_id} in {bucket_label} has only one "
+                        f"row. AND needs ≥ 2 members to be meaningful."
+                    ),
+                })
+
+        # OR / AND collision — row in both groups for the same bucket.
+        # Same `0 = standalone` convention: only flag when BOTH values
+        # are ≥ 1.
+        for p in ps:
+            d = p["data"]
+            og = d.get(COL_OR_GROUP)
+            ag = d.get(COL_AND_GROUP)
+            try:
+                og_int = int(float(og)) if og not in (None, "", "None") else 0
+                ag_int = int(float(ag)) if ag not in (None, "", "None") else 0
+            except (ValueError, TypeError):
+                continue
+            if og_int >= 1 and ag_int >= 1:
+                warnings.append({
+                    "row": p["row"], "field": COL_OR_GROUP,
+                    "rule": "or_and_collision",
+                    "message": (
+                        f"Row is in both OR Group {og_int} and AND "
+                        f"Group {ag_int}. Likely an authoring mistake."
+                    ),
+                })
+
+
+# ── Cosh fuzzy match ─────────────────────────────────────────────────
+
+_COSH_SPEC = [
+    (COL_COMMON_NAME, "cosh_common_names"),
+    (COL_APPLICATION_METHOD, "cosh_application_methods"),
+    (COL_DOSAGE_UNIT, "cosh_dosage_units"),
+    (COL_FORMULATION, "cosh_formulations"),
+]
+
+
+def _cosh_match(
+    processed: list[dict], *,
+    cosh_common_names: set[str],
+    cosh_application_methods: set[str],
+    cosh_dosage_units: set[str],
+    cosh_formulations: set[str],
+) -> dict:
+    """Per-column stats + unmatched-value list with top-3 suggestions.
+
+    Also attaches a per-row `_cosh_match_note` to each processed row
+    (consumed by _write_normalised_xlsx) so the SA can see the
+    resolution inline in the normalised file.
+    """
+    cosh_map = {
+        "cosh_common_names": cosh_common_names,
+        "cosh_application_methods": cosh_application_methods,
+        "cosh_dosage_units": cosh_dosage_units,
+        "cosh_formulations": cosh_formulations,
+    }
+    out: dict = {}
+    # Accumulate per-row notes.
+    for p in processed:
+        p["_notes"] = []
+
+    for col, key in _COSH_SPEC:
+        catalog = cosh_map[key]
+        catalog_lower = {c.lower(): c for c in catalog}
+        total_rows_with_value = 0
+        matched = 0
+        unmatched_counter: Counter = Counter()
+        unmatched_rows: dict = defaultdict(list)
+        for p in processed:
+            v = _trim(p["data"].get(col))
+            if not v:
+                continue
+            total_rows_with_value += 1
+            if v.lower() in catalog_lower:
+                matched += 1
+                p["_notes"].append(f"{col}: matched")
+            else:
+                unmatched_counter[v] += 1
+                unmatched_rows[v].append(p["row"])
+                # Compute suggestions once per unique unmatched value.
+        unmatched_list = []
+        for value, cnt in unmatched_counter.most_common():
+            suggestions = _fuzzy_match(value, catalog)
+            unmatched_list.append({
+                "value": value,
+                "row_count": cnt,
+                "rows": unmatched_rows[value][:10],
+                "suggestions": [s for s, _score in suggestions],
+            })
+            # Annotate rows with suggestions for the normalised file.
+            sugg_str = (
+                ", ".join(s for s, _ in suggestions)
+                if suggestions else "no suggestions"
+            )
+            for p in processed:
+                if _trim(p["data"].get(col)) == value:
+                    p["_notes"].append(
+                        f"{col}: unmatched (suggestions: {sugg_str})"
+                    )
+        out[col] = {
+            "rows_with_value": total_rows_with_value,
+            "matched": matched,
+            "unmatched": total_rows_with_value - matched,
+            "match_pct": (
+                round(100 * matched / total_rows_with_value, 1)
+                if total_rows_with_value else None
+            ),
+            "unmatched_values": unmatched_list,
+        }
+    return out
+
+
+# ── Normalised xlsx writer ──────────────────────────────────────────
+
+def _write_normalised_xlsx(
+    processed: list[dict], original_header: list[str],
+    cosh_report: dict,
+) -> bytes:
+    """Write the normalised xlsx.
+
+    Output columns = original header order + appended NOTES_COL.
+    Preserves ANY unknown columns from the input (pass-through) so
+    the SA can re-upload the normalised file without losing fields.
+    """
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Global Recommendations"
+
+    # Header: original columns + notes column at the end (only if
+    # it's not already there — a re-upload of a previously normalised
+    # file would already have it).
+    out_header = list(original_header)
+    if NOTES_COL not in out_header:
+        out_header.append(NOTES_COL)
+    ws.append(out_header)
+
+    for p in processed:
+        row_out = []
+        for h in out_header:
+            if h == NOTES_COL:
+                notes = p.get("_notes", [])
+                row_out.append(" | ".join(notes) if notes else "")
+            else:
+                v = p["data"].get(h)
+                row_out.append(v if v is not None else "")
+        ws.append(row_out)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()

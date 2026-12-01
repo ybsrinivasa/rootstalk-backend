@@ -1,0 +1,110 @@
+"""SA-uploaded reference documents (xlsx uploads, per-doc-type).
+
+v1 (2026-12-01) ships with doc_type=`CROP_HEALTH_ADVISORY` for the
+Tomato + per-crop advisory library the SA team is building. The
+table is intentionally generic so future document types (e.g.
+Package Imports, Dealer Catalogues) can reuse the same storage +
+versioning + reporting pipeline without a schema change.
+
+Lifecycle per (doc_type, crop_cosh_id) bucket:
+  1. SA uploads a file → row created with status=UPLOADED
+  2. Normaliser runs → report_json + summary_json + normalised_s3_url
+     populated (same row — one upload = one commit = one audit entry)
+  3. SA uploads a newer file for the same (type, crop) → the old row
+     flips to status=SUPERSEDED (per user call 2026-11-28:
+     "immutable original, b-list history visible"); new row inserts
+     at version+1 with status=UPLOADED
+
+Pass-through columns in the xlsx (Conditional, HHP, Risk, Mode of
+Action, Effective Against, Source, Notes) are preserved byte-for-byte
+in the normalised file and ignored by the validator and the eventual
+import. Preserves the SE's original intent for future features.
+"""
+import uuid
+from datetime import datetime, timezone
+from typing import Optional
+
+from sqlalchemy import String, Integer, Text, DateTime, ForeignKey, Index, JSON
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.database import Base
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
+def _new_uuid():
+    return str(uuid.uuid4())
+
+
+# Known doc_type values. Open string on the column so new document
+# types can ship without a schema change; this constant set is for
+# static lookup + route-level validation.
+DOC_TYPE_CROP_HEALTH_ADVISORY = "CROP_HEALTH_ADVISORY"
+KNOWN_DOC_TYPES = frozenset({DOC_TYPE_CROP_HEALTH_ADVISORY})
+
+# Status enum. Only two values in v1 — UPLOADED (the live one) and
+# SUPERSEDED (replaced by a newer upload). Soft-delete via a new
+# status "DELETED" is deferred until the SA asks for it.
+STATUS_UPLOADED = "UPLOADED"
+STATUS_SUPERSEDED = "SUPERSEDED"
+
+
+class UploadedDocument(Base):
+    __tablename__ = "uploaded_documents"
+    __table_args__ = (
+        # Primary list query: "give me the latest doc per crop for
+        # this doc_type". Hits (doc_type, crop_cosh_id, status) with
+        # version as the sort key.
+        Index("ix_ud_doctype_crop_status", "doc_type", "crop_cosh_id", "status"),
+        # Supersede flip during upload: "find the current UPLOADED row
+        # for this (doc_type, crop)". Same cols as above, partial would
+        # be ideal but a regular index is fine at expected volume.
+        Index("ix_ud_bucket_version", "doc_type", "crop_cosh_id", "version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    # Open string so a future doc type ships without migrating.
+    # Validated at the router against KNOWN_DOC_TYPES.
+    doc_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    # Optional — CROP_HEALTH_ADVISORY needs a crop; future doc types
+    # may be crop-agnostic (e.g. a global rulebook). NULL for those.
+    crop_cosh_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    # Version is per (doc_type, crop_cosh_id) bucket, starting at 1,
+    # incremented on each new upload. Assigned at upload time; never
+    # mutated.
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=STATUS_UPLOADED,
+    )
+
+    # Audit: who uploaded + when.
+    uploaded_by_user_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    uploaded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False,
+    )
+
+    # Storage. Originals are IMMUTABLE — once written to S3 we never
+    # overwrite. Normalised file is written in the same upload txn
+    # after the pipeline runs; nullable only to cover the edge case
+    # where the normaliser fails hard (unparseable xlsx, zero rows).
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    original_s3_url: Mapped[str] = mapped_column(String(500), nullable=False)
+    normalised_s3_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+
+    # Report payload. Full nested shape per the 2026-12-01 design:
+    # { summary, errors, warnings, cosh_match, auto_corrections }.
+    # Stored inline so the list page renders the row without a second
+    # S3 fetch. Rows won't exceed ~500KB at realistic sizes; JSONB is
+    # fine.
+    report_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # Lightweight summary for the list view, denormalised from
+    # report_json so the UI can render chips without parsing the full
+    # report. Shape: {row_count, problem_count, error_count,
+    # warning_count, auto_correction_count}.
+    summary_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)

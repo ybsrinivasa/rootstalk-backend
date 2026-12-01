@@ -60,6 +60,7 @@ from app.modules.touchpoints.models import (  # noqa: F401
     TouchpointQuestion, TouchpointRecipient, TouchpointResponse,
     TouchpointResponseAnswer,
 )
+from app.modules.upload_docs.models import UploadedDocument  # noqa: F401
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.database_url_sync)

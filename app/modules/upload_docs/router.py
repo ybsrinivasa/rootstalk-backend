@@ -1,0 +1,331 @@
+"""SA Upload Documents — xlsx reference-doc management.
+
+Phase 1 (2026-12-01) scope — this surface does NOT import into DB.
+It stores originals immutably + runs the normaliser pipeline +
+produces a report + writes a normalised xlsx to S3. The import step
+that creates SpecificProblem / Timeline / Practice rows is Phase 2,
+a separate feature downstream.
+
+All endpoints SA-gated.
+"""
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, Form
+from sqlalchemy import select, desc, update as sa_update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.database import get_db
+from app.dependencies import get_current_user
+from app.modules.platform.models import User
+from app.modules.sync.models import CoshCoreItem
+from app.modules.upload_docs.models import (
+    UploadedDocument,
+    KNOWN_DOC_TYPES,
+    DOC_TYPE_CROP_HEALTH_ADVISORY,
+    STATUS_UPLOADED,
+    STATUS_SUPERSEDED,
+)
+from app.services.upload_docs.crop_health_normaliser import (
+    normalise_crop_health_xlsx,
+)
+
+router = APIRouter(tags=["Upload Documents"])
+
+
+XLSX_CONTENT_TYPES = {
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    # Some browsers (Safari especially) send a short form or octet-stream
+    # for .xlsx. Accept both so the SA doesn't have to re-pick the file.
+    "application/octet-stream",
+    "application/vnd.ms-excel",
+    "",
+}
+MAX_XLSX_SIZE = 10 * 1024 * 1024  # 10 MB — plenty for the Tomato v11 shape (62 KB)
+
+
+def _require_sa(current_user: User) -> None:
+    if not settings.sa_email or current_user.email != settings.sa_email:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "sa_only", "message": "SA access required."},
+        )
+
+
+async def _fetch_cosh_catalog(db: AsyncSession, core_type: str) -> set[str]:
+    """Return the set of English names in a Cosh core_type. Falls back
+    to an empty set if the core_type has no active items — the
+    normaliser handles that gracefully (every value becomes
+    "unmatched" with no suggestions).
+    """
+    rows = (await db.execute(
+        select(CoshCoreItem.translations).where(
+            CoshCoreItem.core_type == core_type,
+            CoshCoreItem.status == "active",
+        )
+    )).scalars().all()
+    out: set[str] = set()
+    for tr in rows:
+        if not isinstance(tr, dict):
+            continue
+        name = tr.get("en") or tr.get("English")
+        if name and isinstance(name, str):
+            out.add(name.strip())
+    return out
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# List + history
+# ═══════════════════════════════════════════════════════════════════════
+
+@router.get("/admin/upload-docs/crop-health")
+async def list_crop_health_docs(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """List the LATEST (STATUS_UPLOADED) document per crop_cosh_id
+    for doc_type=CROP_HEALTH_ADVISORY. SA Portal "Upload Documents"
+    page's main table.
+    """
+    _require_sa(current_user)
+    rows = (await db.execute(
+        select(UploadedDocument).where(
+            UploadedDocument.doc_type == DOC_TYPE_CROP_HEALTH_ADVISORY,
+            UploadedDocument.status == STATUS_UPLOADED,
+        ).order_by(UploadedDocument.uploaded_at.desc())
+    )).scalars().all()
+    return [_doc_out(d) for d in rows]
+
+
+@router.get("/admin/upload-docs/crop-health/history")
+async def list_crop_health_history(
+    crop_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Full version history for one (CROP_HEALTH_ADVISORY, crop)
+    bucket — newest first, superseded rows included.
+    """
+    _require_sa(current_user)
+    rows = (await db.execute(
+        select(UploadedDocument).where(
+            UploadedDocument.doc_type == DOC_TYPE_CROP_HEALTH_ADVISORY,
+            UploadedDocument.crop_cosh_id == crop_cosh_id,
+        ).order_by(desc(UploadedDocument.version))
+    )).scalars().all()
+    return [_doc_out(d) for d in rows]
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Upload + normalise (single-shot)
+# ═══════════════════════════════════════════════════════════════════════
+
+@router.post("/admin/upload-docs/crop-health", status_code=201)
+async def upload_crop_health_doc(
+    crop_cosh_id: str = Form(...),
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Upload a new Crop Health Advisory xlsx for a crop.
+
+    Single shot:
+      1. Supersedes the current UPLOADED row for this
+         (CROP_HEALTH_ADVISORY, crop) if any.
+      2. Stores original to S3 (immutable).
+      3. Runs normaliser → produces report + normalised xlsx.
+      4. Stores normalised to S3.
+      5. Writes UploadedDocument row with everything inline.
+
+    Returns the full new row shape (same as list endpoint).
+    """
+    _require_sa(current_user)
+
+    # Validate content type + size up front.
+    base_ct = (file.content_type or "").split(";", 1)[0].strip()
+    if base_ct not in XLSX_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "wrong_content_type",
+                "message": (
+                    f"Expected .xlsx file; got {file.content_type!r}. "
+                    "Please upload an Excel workbook."
+                ),
+            },
+        )
+    raw = await file.read()
+    if len(raw) > MAX_XLSX_SIZE:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "file_too_large",
+                "message": f"File exceeds {MAX_XLSX_SIZE // (1024*1024)} MB cap.",
+            },
+        )
+
+    # Fetch Cosh reference catalogs. common_name + formulation are
+    # known-active core_types; application_method + dosage_unit may
+    # not yet exist as core_types — graceful fallback to empty set.
+    cosh_common = await _fetch_cosh_catalog(db, "common_name")
+    cosh_appl = await _fetch_cosh_catalog(db, "application_method")
+    cosh_unit = await _fetch_cosh_catalog(db, "dosage_unit")
+    cosh_form = await _fetch_cosh_catalog(db, "formulation")
+
+    # Run normaliser.
+    try:
+        normalised_bytes, report = normalise_crop_health_xlsx(
+            raw,
+            cosh_common_names=cosh_common,
+            cosh_application_methods=cosh_appl,
+            cosh_dosage_units=cosh_unit,
+            cosh_formulations=cosh_form,
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "normaliser_failed",
+                "message": f"Could not read the xlsx: {e}",
+            },
+        )
+
+    # Upload both files to S3. Build dummy UploadFile wrappers so we
+    # can reuse the existing upload_to_s3 helper's content-type +
+    # bucket plumbing without duplicating the boto3 code.
+    import io
+    from app.modules.media.router import upload_to_s3
+
+    # Original.
+    orig_wrapper = _BytesUpload(
+        raw,
+        file.filename or f"crop_health_{crop_cosh_id[:8]}.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    orig_res = await upload_to_s3(
+        orig_wrapper, folder="upload-docs/crop-health/original",
+        allowed_types={"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+        max_size_bytes=MAX_XLSX_SIZE,
+    )
+
+    # Normalised.
+    base = (file.filename or "crop_health.xlsx").rsplit(".", 1)[0]
+    norm_wrapper = _BytesUpload(
+        normalised_bytes,
+        f"{base}_normalised.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    norm_res = await upload_to_s3(
+        norm_wrapper, folder="upload-docs/crop-health/normalised",
+        allowed_types={"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+        max_size_bytes=MAX_XLSX_SIZE,
+    )
+
+    # Supersede the current UPLOADED row + compute new version.
+    current = (await db.execute(
+        select(UploadedDocument).where(
+            UploadedDocument.doc_type == DOC_TYPE_CROP_HEALTH_ADVISORY,
+            UploadedDocument.crop_cosh_id == crop_cosh_id,
+            UploadedDocument.status == STATUS_UPLOADED,
+        )
+    )).scalars().first()
+    if current is not None:
+        current.status = STATUS_SUPERSEDED
+    # Version = max existing + 1 for this bucket.
+    latest_version = (await db.execute(
+        select(UploadedDocument.version).where(
+            UploadedDocument.doc_type == DOC_TYPE_CROP_HEALTH_ADVISORY,
+            UploadedDocument.crop_cosh_id == crop_cosh_id,
+        ).order_by(desc(UploadedDocument.version)).limit(1)
+    )).scalar_one_or_none()
+    next_version = (latest_version or 0) + 1
+
+    row = UploadedDocument(
+        doc_type=DOC_TYPE_CROP_HEALTH_ADVISORY,
+        crop_cosh_id=crop_cosh_id,
+        version=next_version,
+        status=STATUS_UPLOADED,
+        uploaded_by_user_id=current_user.id,
+        uploaded_at=datetime.now(timezone.utc),
+        original_filename=file.filename or "unnamed.xlsx",
+        original_s3_url=orig_res["url"],
+        normalised_s3_url=norm_res["url"],
+        report_json=report,
+        summary_json=report.get("summary", {}),
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return _doc_out(row)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Download helpers (304-redirect to S3 URL — public bucket per existing
+# convention; callers' auth is still enforced by this route).
+# ═══════════════════════════════════════════════════════════════════════
+
+@router.get("/admin/upload-docs/{doc_id}/original")
+async def download_original(
+    doc_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sa(current_user)
+    doc = await db.get(UploadedDocument, doc_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return {"url": doc.original_s3_url, "filename": doc.original_filename}
+
+
+@router.get("/admin/upload-docs/{doc_id}/normalised")
+async def download_normalised(
+    doc_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sa(current_user)
+    doc = await db.get(UploadedDocument, doc_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    if not doc.normalised_s3_url:
+        raise HTTPException(
+            status_code=404,
+            detail="Normalised file not available (normaliser failed).",
+        )
+    return {"url": doc.normalised_s3_url, "filename": f"{doc.original_filename.rsplit('.', 1)[0]}_normalised.xlsx"}
+
+
+# ─────────────────────────────────────────────────────────────────────
+
+def _doc_out(d: UploadedDocument) -> dict:
+    return {
+        "id": d.id,
+        "doc_type": d.doc_type,
+        "crop_cosh_id": d.crop_cosh_id,
+        "version": d.version,
+        "status": d.status,
+        "uploaded_at": d.uploaded_at,
+        "uploaded_by_user_id": d.uploaded_by_user_id,
+        "original_filename": d.original_filename,
+        "original_s3_url": d.original_s3_url,
+        "normalised_s3_url": d.normalised_s3_url,
+        "summary": d.summary_json,
+        # NOTE: report_json CAN be large on a verbose upload.
+        # Inlined in the list payload for now — if a future upload
+        # hits 500 KB+ we'll switch to per-doc fetch.
+        "report": d.report_json,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Shim: wrap raw bytes as the UploadFile shape `upload_to_s3` expects.
+# upload_to_s3 reads `.content_type`, `.filename`, and awaits `.read()`.
+# ─────────────────────────────────────────────────────────────────────
+
+class _BytesUpload:
+    def __init__(self, data: bytes, filename: str, content_type: str):
+        self._data = data
+        self.filename = filename
+        self.content_type = content_type
+
+    async def read(self) -> bytes:
+        return self._data
