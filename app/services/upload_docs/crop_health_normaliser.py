@@ -645,9 +645,13 @@ def _validate_row(
             err(COL_GENERAL_INFO, "general_info_requires_text",
                 "L0=General Information rows require text in 'General Information'.")
     elif l0 == "Non-Input":
-        if not _trim(row.get(COL_GENERAL_INFO)) and not _trim(row.get(COL_INSTRUCTIONS)):
-            err(COL_GENERAL_INFO, "non_input_requires_text",
-                "L0=Non-Input rows require text in 'General Information' or 'Instructions'.")
+        # Non-Input rows (observed: all ITKs in v11 Tomato) carry the
+        # recipe/intervention name in Common Name of Input, NOT in
+        # General Information or Instructions. Same substance column as
+        # L0=Input — only the L0 label distinguishes them.
+        if not common_name:
+            err(COL_COMMON_NAME, "non_input_requires_common_name",
+                "L0=Non-Input rows require Common Name of Input.")
 
     # Numeric: Dosage Qty positive number
     if dosage_qty not in (None, ""):
@@ -660,17 +664,25 @@ def _validate_row(
             err(COL_DOSAGE_QTY, "dosage_numeric",
                 f"Dosage (Qty) must be a number. Got {dosage_qty!r}.")
 
-    # Numeric: AI Concentration 0..100
+    # Numeric: AI Concentration — supports single value (e.g. "25")
+    # OR premix format "N + M [+ K ...]" for combination products
+    # (e.g. "8 + 64" for Metalaxyl 8% + Mancozeb 64%). Each part must
+    # parse as float and sit in 0..100.
     ai = row.get(COL_AI_CONC)
     if ai not in (None, ""):
-        try:
-            val = float(ai)
-            if val < 0 or val > 100:
-                err(COL_AI_CONC, "ai_conc_range",
-                    f"AI Concentration must be in 0..100. Got {ai!r}.")
-        except (ValueError, TypeError):
+        parts = [p.strip() for p in str(ai).split("+")]
+        bad = []
+        for p in parts:
+            try:
+                v = float(p)
+                if v < 0 or v > 100:
+                    bad.append(f"{p!r} outside 0..100")
+            except (ValueError, TypeError):
+                bad.append(f"{p!r} not numeric")
+        if bad:
             err(COL_AI_CONC, "ai_conc_numeric",
-                f"AI Concentration must be a number. Got {ai!r}.")
+                f"AI Concentration must be a number (or 'N + M' premix). "
+                f"Got {ai!r} — {', '.join(bad)}.")
 
     # OR / AND group — integer or None/empty
     for col in (COL_OR_GROUP, COL_AND_GROUP):
@@ -724,72 +736,62 @@ def _validate_cross_row(
             else:
                 seen[sig] = p["row"]
 
-        # Singleton OR / AND groups.
-        # SE convention observed in v11 Tomato file: `0` means
-        # "standalone / no group" (234 rows carry it). Actual group
-        # IDs start at 1. So treat 0 the same as None/empty here.
-        or_groups = defaultdict(list)
-        and_groups = defaultdict(list)
-        for p in ps:
-            d = p["data"]
-            og = d.get(COL_OR_GROUP)
-            ag = d.get(COL_AND_GROUP)
-            if og not in (None, "", "None", 0, "0"):
-                try:
-                    og_int = int(float(og))
-                    if og_int >= 1:
-                        or_groups[og_int].append(p["row"])
-                except (ValueError, TypeError):
-                    pass
-            if ag not in (None, "", "None", 0, "0"):
-                try:
-                    ag_int = int(float(ag))
-                    if ag_int >= 1:
-                        and_groups[ag_int].append(p["row"])
-                except (ValueError, TypeError):
-                    pass
-        for group_id, row_nums in or_groups.items():
-            if len(row_nums) == 1:
+        # OR Group sequence validation.
+        # SE convention (user-confirmed 2026-12-01): OR=0/blank means
+        # "no alternatives, standalone row". A run of CONSECUTIVE rows
+        # within a (Problem, Stage, Timing) bucket in file order with
+        # OR=1, 2, 3, ..., N forms one alternative group of N members.
+        # Each number is the member's ordinal within the group. The
+        # run terminates on OR=0/blank, on a different bucket, or at
+        # end-of-bucket. So we only flag actual sequence violations:
+        #   - group doesn't start at 1
+        #   - gap (e.g. 1, 2, 4)
+        #   - duplicate (1, 2, 2, 3)
+        #   - decrease (1, 3, 2)
+        # A standalone OR=1 (single row terminated by 0/blank or bucket
+        # change) is a valid degenerate group of one — NOT flagged.
+        def _or_int(v):
+            if v in (None, "", "None"):
+                return 0
+            try:
+                return int(float(v))
+            except (ValueError, TypeError):
+                return None  # unparseable — distinct from 0/blank
+
+        ps_sorted = sorted(ps, key=lambda p: p["row"])
+        current_run: list[tuple[int, int]] = []  # (row_num, or_int)
+        def _close_run(run):
+            if not run:
+                return
+            vals = [v for _, v in run]
+            expected = list(range(1, len(run) + 1))
+            if vals != expected:
+                # Point the warning at the first out-of-sequence row.
+                first_bad_row = run[0][0]
+                for (rn, v), exp in zip(run, expected):
+                    if v != exp:
+                        first_bad_row = rn
+                        break
                 warnings.append({
-                    "row": row_nums[0], "field": COL_OR_GROUP,
-                    "rule": "singleton_or_group",
+                    "row": first_bad_row, "field": COL_OR_GROUP,
+                    "rule": "or_sequence_violation",
                     "message": (
-                        f"OR Group {group_id} in {bucket_label} has only one "
-                        f"row. OR needs ≥ 2 alternatives to be meaningful."
-                    ),
-                })
-        for group_id, row_nums in and_groups.items():
-            if len(row_nums) == 1:
-                warnings.append({
-                    "row": row_nums[0], "field": COL_AND_GROUP,
-                    "rule": "singleton_and_group",
-                    "message": (
-                        f"AND Group {group_id} in {bucket_label} has only one "
-                        f"row. AND needs ≥ 2 members to be meaningful."
+                        f"OR Group in {bucket_label} should be 1, 2, 3, "
+                        f"… ascending by 1 within a consecutive run. "
+                        f"Got {vals} across rows {[r for r, _ in run]}."
                     ),
                 })
 
-        # OR / AND collision — row in both groups for the same bucket.
-        # Same `0 = standalone` convention: only flag when BOTH values
-        # are ≥ 1.
-        for p in ps:
+        for p in ps_sorted:
             d = p["data"]
-            og = d.get(COL_OR_GROUP)
-            ag = d.get(COL_AND_GROUP)
-            try:
-                og_int = int(float(og)) if og not in (None, "", "None") else 0
-                ag_int = int(float(ag)) if ag not in (None, "", "None") else 0
-            except (ValueError, TypeError):
-                continue
-            if og_int >= 1 and ag_int >= 1:
-                warnings.append({
-                    "row": p["row"], "field": COL_OR_GROUP,
-                    "rule": "or_and_collision",
-                    "message": (
-                        f"Row is in both OR Group {og_int} and AND "
-                        f"Group {ag_int}. Likely an authoring mistake."
-                    ),
-                })
+            v = _or_int(d.get(COL_OR_GROUP))
+            if v in (0, None):
+                # Terminator (0 / blank) or unparseable — close the run.
+                _close_run(current_run)
+                current_run = []
+            else:
+                current_run.append((p["row"], v))
+        _close_run(current_run)
 
 
 # ── Cosh fuzzy match ─────────────────────────────────────────────────
