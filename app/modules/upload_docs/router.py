@@ -163,13 +163,22 @@ async def upload_crop_health_doc(
             },
         )
 
-    # Fetch Cosh reference catalogs. common_name + formulation are
-    # known-active core_types; application_method + dosage_unit may
-    # not yet exist as core_types — graceful fallback to empty set.
-    cosh_common = await _fetch_cosh_catalog(db, "common_name")
-    cosh_appl = await _fetch_cosh_catalog(db, "application_method")
-    cosh_unit = await _fetch_cosh_catalog(db, "dosage_unit")
-    cosh_form = await _fetch_cosh_catalog(db, "formulation")
+    # Fetch Cosh reference catalogs. core_type strings are plural in
+    # the Cosh schema (confirmed on staging 2026-12-01: my first-cut
+    # singulars returned 0 rows across all 4 columns, hence 0% match
+    # rate). Common Name of Input spans two Cosh catalogs by SE
+    # convention: `common_names_of_inputs` for chemical / fertiliser
+    # actives (Urea, Flutriafol, Azadirachtin, …) and `itk_data` for
+    # ITK recipes (Jeevamruta, Panchagavya, Neem Seed Kernel Extract,
+    # …). We union them so a value matches if either catalog accepts.
+    cosh_common = (
+        await _fetch_cosh_catalog(db, "common_names_of_inputs")
+    ) | (
+        await _fetch_cosh_catalog(db, "itk_data")
+    )
+    cosh_appl = await _fetch_cosh_catalog(db, "application_methods")
+    cosh_unit = await _fetch_cosh_catalog(db, "units_data")
+    cosh_form = await _fetch_cosh_catalog(db, "formulations")
 
     # Run normaliser.
     try:
