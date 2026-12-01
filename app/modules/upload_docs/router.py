@@ -51,11 +51,26 @@ def _require_sa(current_user: User) -> None:
         )
 
 
-async def _fetch_cosh_catalog(db: AsyncSession, core_type: str) -> set[str]:
+import re
+
+_PAREN_CODE_RE = re.compile(r"\(([A-Za-z0-9\- ]{1,10})\)")
+
+
+async def _fetch_cosh_catalog(
+    db: AsyncSession, core_type: str, *, expand_paren_aliases: bool = False,
+) -> set[str]:
     """Return the set of English names in a Cosh core_type. Falls back
     to an empty set if the core_type has no active items — the
     normaliser handles that gracefully (every value becomes
     "unmatched" with no suggestions).
+
+    `expand_paren_aliases`: for catalogs where Cosh stores both the
+    full name AND a bracketed code (e.g. formulations stores
+    "Wettable Powder (WP)"), also add the bracketed code "WP" as an
+    accepted alias so the SE's file can carry either the full name
+    OR the short code. Without this, short-code entries in the SE's
+    file (which is the SE's natural convention) all come back as
+    unmatched even though Cosh has them.
     """
     rows = (await db.execute(
         select(CoshCoreItem.translations).where(
@@ -69,7 +84,12 @@ async def _fetch_cosh_catalog(db: AsyncSession, core_type: str) -> set[str]:
             continue
         name = tr.get("en") or tr.get("English")
         if name and isinstance(name, str):
-            out.add(name.strip())
+            name = name.strip()
+            out.add(name)
+            if expand_paren_aliases:
+                m = _PAREN_CODE_RE.search(name)
+                if m:
+                    out.add(m.group(1).strip())
     return out
 
 
@@ -178,7 +198,12 @@ async def upload_crop_health_doc(
     )
     cosh_appl = await _fetch_cosh_catalog(db, "application_methods")
     cosh_unit = await _fetch_cosh_catalog(db, "units_data")
-    cosh_form = await _fetch_cosh_catalog(db, "formulations")
+    # Formulations: Cosh stores full names with the pesticide code in
+    # parens ("Wettable Powder (WP)"), but the SE file uses just the
+    # code ("WP"). Expand both as valid aliases.
+    cosh_form = await _fetch_cosh_catalog(
+        db, "formulations", expand_paren_aliases=True,
+    )
 
     # Run normaliser.
     try:
