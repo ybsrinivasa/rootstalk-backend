@@ -313,6 +313,67 @@ async def upload_crop_health_doc(
 # convention; callers' auth is still enforced by this route).
 # ═══════════════════════════════════════════════════════════════════════
 
+# ═══════════════════════════════════════════════════════════════════════
+# Publish / unpublish to Client Portal (Slice 1 of Phase 2, 2026-12-02)
+#
+# The publish gate is per-document-row, not per-crop. The CP's current
+# library for a given (doc_type, crop) bucket is the newest row where
+# published_at IS NOT NULL. Re-uploading without re-publishing keeps
+# the prior PUBLISHED version serving the CP — so SA has to opt in
+# explicitly for each new version (safe default, prevents an
+# in-progress edit from accidentally going live).
+# ═══════════════════════════════════════════════════════════════════════
+
+@router.post("/admin/upload-docs/{doc_id}/publish-to-cp")
+async def publish_to_cp(
+    doc_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sa(current_user)
+    doc = await db.get(UploadedDocument, doc_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    # Only the current (STATUS_UPLOADED) row per bucket should be
+    # publishable — a SUPERSEDED row being republished would be
+    # confusing (CP ordering by published_at desc would surface it
+    # over a newer upload if that newer upload isn't yet published,
+    # masking the actual author intent). Blocked.
+    if doc.status != STATUS_UPLOADED:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "not_current_version",
+                "message": (
+                    "Only the latest version of a document can be "
+                    "published. This row has been superseded."
+                ),
+            },
+        )
+    doc.published_at = datetime.now(timezone.utc)
+    doc.published_by_user_id = current_user.id
+    await db.commit()
+    await db.refresh(doc)
+    return _doc_out(doc)
+
+
+@router.post("/admin/upload-docs/{doc_id}/unpublish-from-cp")
+async def unpublish_from_cp(
+    doc_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sa(current_user)
+    doc = await db.get(UploadedDocument, doc_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    doc.published_at = None
+    doc.published_by_user_id = None
+    await db.commit()
+    await db.refresh(doc)
+    return _doc_out(doc)
+
+
 @router.get("/admin/upload-docs/{doc_id}/original")
 async def download_original(
     doc_id: str,
@@ -358,6 +419,8 @@ def _doc_out(d: UploadedDocument) -> dict:
         "original_filename": d.original_filename,
         "original_s3_url": d.original_s3_url,
         "normalised_s3_url": d.normalised_s3_url,
+        "published_at": d.published_at,
+        "published_by_user_id": d.published_by_user_id,
         "summary": d.summary_json,
         # NOTE: report_json CAN be large on a verbose upload.
         # Inlined in the list payload for now — if a future upload

@@ -108,3 +108,20 @@ class UploadedDocument(Base):
     # report. Shape: {row_count, problem_count, error_count,
     # warning_count, auto_correction_count}.
     summary_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+    # Publish-to-CP gate (Phase 2 Slice 1, 2026-12-02).
+    # NULL = DRAFT (not yet pushed to Client Portal, or explicitly
+    # un-published). A non-null published_at means SA has pushed this
+    # specific version of the library into CP. The CP's current
+    # library for a given (doc_type, crop_cosh_id) bucket is the most
+    # recent row where published_at IS NOT NULL — so re-uploading
+    # without re-publishing keeps the prior version serving CP (safe
+    # default; SA has to opt-in each new version).
+    published_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True,
+    )
+    published_by_user_id: Mapped[Optional[str]] = mapped_column(
+        String(36),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
