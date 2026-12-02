@@ -18,6 +18,7 @@ from app.database import get_db
 from app.dependencies import get_current_user
 from app.modules.platform.models import User
 from app.modules.sync.models import CoshCoreItem
+from app.modules.advisory.router import _assert_can_view_client_advisory
 from app.modules.upload_docs.models import (
     UploadedDocument,
     SpecificProblemPractice,
@@ -500,3 +501,134 @@ class _BytesUpload:
 
     async def read(self) -> bytes:
         return self._data
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Client Portal read endpoints (Phase 2 Slice 3, 2026-12-02)
+#
+# The CP browses the SA-published library per crop. Auth reuses the
+# advisory read gate (_assert_can_view_client_advisory) — same scope
+# as CCA/PG/SP viewers: ACTIVE ClientUser(SE|CA) or CM-EDIT. This
+# slice is READ-ONLY; selection + compose-to-Package is Phase 3.
+# ═══════════════════════════════════════════════════════════════════════
+
+@router.get("/client/{client_id}/advisory-library/crops")
+async def cp_list_published_crops(
+    client_id: str,
+    lang: str = "en",
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Crops that currently have published library content. The list
+    is global (not per-client) — same published library serves every
+    client — but we scope the endpoint under /client/{cid}/ for auth
+    convenience + future per-client filtering (e.g. client's
+    subscribed crops).
+    """
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    crop_ids = (await db.execute(
+        select(SpecificProblemPractice.crop_cosh_id).distinct()
+    )).scalars().all()
+    if not crop_ids:
+        return []
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    name_by_id = await resolve_names_by_cosh_id(db, crop_ids, lang)
+    out = [
+        {"cosh_id": cid, "name_en": name_by_id.get(cid) or cid}
+        for cid in crop_ids
+    ]
+    out.sort(key=lambda r: (r["name_en"] or "").lower())
+    return out
+
+
+@router.get("/client/{client_id}/advisory-library/{crop_cosh_id}")
+async def cp_get_library_for_crop(
+    client_id: str,
+    crop_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Grouped library content for one crop. Returns the hierarchy
+    the CP browser renders:
+
+        { crop: {cosh_id, name_en},
+          problems: [{
+            name,
+            stages: [{
+              stage,  # SEEDLING | VEGETATIVE | REPRODUCTIVE | ...
+              timings: [{
+                timing,  # "0 to 5 days", etc.
+                practices: [{...the row...}]
+              }]
+            }]
+          }]
+        }
+
+    Practices are returned in source-row order within their timing
+    so OR/AND sequence integrity is preserved for the UI. Returns
+    empty `problems` list if the crop isn't published.
+    """
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    rows = (await db.execute(
+        select(SpecificProblemPractice)
+        .where(SpecificProblemPractice.crop_cosh_id == crop_cosh_id)
+        .order_by(
+            SpecificProblemPractice.problem_name,
+            SpecificProblemPractice.stage,
+            SpecificProblemPractice.timing,
+            SpecificProblemPractice.source_row,
+        )
+    )).scalars().all()
+
+    # Resolve crop name.
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    name_by_id = await resolve_names_by_cosh_id(db, [crop_cosh_id], "en")
+
+    # Group — insertion-order-preserving because the SELECT is
+    # already sorted by (problem, stage, timing, source_row).
+    problems: dict = {}
+    for r in rows:
+        p = problems.setdefault(r.problem_name, {"name": r.problem_name, "stages": {}})
+        stage_key = r.stage or "(no stage)"
+        s = p["stages"].setdefault(stage_key, {"stage": stage_key, "timings": {}})
+        timing_key = r.timing or "(no timing)"
+        t = s["timings"].setdefault(timing_key, {"timing": timing_key, "practices": []})
+        t["practices"].append(_practice_out(r))
+
+    # Flatten dicts → ordered lists.
+    def _flatten():
+        out = []
+        for p in problems.values():
+            stages_list = []
+            for s in p["stages"].values():
+                timings_list = list(s["timings"].values())
+                stages_list.append({"stage": s["stage"], "timings": timings_list})
+            out.append({"name": p["name"], "stages": stages_list})
+        return out
+
+    return {
+        "crop": {
+            "cosh_id": crop_cosh_id,
+            "name_en": name_by_id.get(crop_cosh_id) or crop_cosh_id,
+        },
+        "problems": _flatten(),
+    }
+
+
+def _practice_out(r: SpecificProblemPractice) -> dict:
+    return {
+        "id": r.id,
+        "source_row": r.source_row,
+        "or_group": r.or_group,
+        "and_group": r.and_group,
+        "l0": r.l0, "l1": r.l1, "l2": r.l2,
+        "common_name_of_input": r.common_name_of_input,
+        "ai_concentration": r.ai_concentration,
+        "formulation_type": r.formulation_type,
+        "dosage_qty": r.dosage_qty,
+        "dosage_unit": r.dosage_unit,
+        "application_method": r.application_method,
+        "general_information": r.general_information,
+        "instructions": r.instructions,
+        "cosh_match_notes": r.cosh_match_notes,
+    }
