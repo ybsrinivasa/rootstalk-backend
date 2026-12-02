@@ -20,6 +20,7 @@ from app.modules.platform.models import User
 from app.modules.sync.models import CoshCoreItem
 from app.modules.upload_docs.models import (
     UploadedDocument,
+    SpecificProblemPractice,
     KNOWN_DOC_TYPES,
     DOC_TYPE_CROP_HEALTH_ADVISORY,
     STATUS_UPLOADED,
@@ -27,6 +28,9 @@ from app.modules.upload_docs.models import (
 )
 from app.services.upload_docs.crop_health_normaliser import (
     normalise_crop_health_xlsx,
+)
+from app.services.upload_docs.library_importer import (
+    _rebuild_library_for_crop,
 )
 
 router = APIRouter(tags=["Upload Documents"])
@@ -352,6 +356,10 @@ async def publish_to_cp(
         )
     doc.published_at = datetime.now(timezone.utc)
     doc.published_by_user_id = current_user.id
+    # Flush the publish flip so _rebuild_library_for_crop's SELECT
+    # inside the same session sees this row as the newest published.
+    await db.flush()
+    await _rebuild_library_for_crop(db, doc.crop_cosh_id)
     await db.commit()
     await db.refresh(doc)
     return _doc_out(doc)
@@ -369,9 +377,59 @@ async def unpublish_from_cp(
         raise HTTPException(status_code=404, detail="Document not found.")
     doc.published_at = None
     doc.published_by_user_id = None
+    # Rebuild — if there's an older published version for this crop,
+    # the library falls back to it; otherwise the library goes empty.
+    await db.flush()
+    await _rebuild_library_for_crop(db, doc.crop_cosh_id)
     await db.commit()
     await db.refresh(doc)
     return _doc_out(doc)
+
+
+# Peek into the current CP-visible library for a crop. SA-only
+# debug endpoint until the CP read endpoint ships in Slice 3.
+@router.get("/admin/upload-docs/library")
+async def get_library_for_crop(
+    crop_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sa(current_user)
+    rows = (await db.execute(
+        select(SpecificProblemPractice)
+        .where(SpecificProblemPractice.crop_cosh_id == crop_cosh_id)
+        .order_by(
+            SpecificProblemPractice.problem_name,
+            SpecificProblemPractice.source_row,
+        )
+    )).scalars().all()
+    return {
+        "crop_cosh_id": crop_cosh_id,
+        "row_count": len(rows),
+        "rows": [
+            {
+                "id": r.id,
+                "source_doc_id": r.source_doc_id,
+                "source_row": r.source_row,
+                "problem_name": r.problem_name,
+                "stage": r.stage,
+                "timing": r.timing,
+                "or_group": r.or_group,
+                "and_group": r.and_group,
+                "l0": r.l0, "l1": r.l1, "l2": r.l2,
+                "common_name_of_input": r.common_name_of_input,
+                "ai_concentration": r.ai_concentration,
+                "formulation_type": r.formulation_type,
+                "dosage_qty": r.dosage_qty,
+                "dosage_unit": r.dosage_unit,
+                "application_method": r.application_method,
+                "general_information": r.general_information,
+                "instructions": r.instructions,
+                "cosh_match_notes": r.cosh_match_notes,
+            }
+            for r in rows
+        ],
+    }
 
 
 @router.get("/admin/upload-docs/{doc_id}/original")

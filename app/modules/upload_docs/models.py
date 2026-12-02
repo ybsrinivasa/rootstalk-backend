@@ -30,6 +30,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.database import Base
 
 
+def _default_or_group() -> int:
+    """SE convention: 0 means standalone (no OR relation)."""
+    return 0
+
+
 def _utcnow():
     return datetime.now(timezone.utc)
 
@@ -124,4 +129,69 @@ class UploadedDocument(Base):
         String(36),
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
+    )
+
+
+class SpecificProblemPractice(Base):
+    """CP-visible library row — one per line of a published
+    CROP_HEALTH_ADVISORY xlsx. Populated by `_rebuild_library_for_crop`
+    on publish/unpublish; the CP reads directly from here (eventually)
+    to render the per-crop, per-problem practice picker.
+
+    The invariant: for a given `crop_cosh_id`, the rows in this table
+    reflect the currently-serving published document (or the table has
+    no rows for that crop if nothing is published). Re-publishing a
+    newer version atomically swaps all rows. See `_rebuild_library_for_crop`.
+    """
+    __tablename__ = "sa_specific_problem_practice"
+    __table_args__ = (
+        Index("ix_sapp_crop_problem", "crop_cosh_id", "problem_name"),
+        Index("ix_sapp_source_doc", "source_doc_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    source_doc_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("uploaded_documents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    source_row: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    crop_cosh_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    problem_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    stage: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    timing: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+
+    or_group: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=_default_or_group,
+    )
+    and_group: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=_default_or_group,
+    )
+
+    l0: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    l1: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    l2: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+
+    common_name_of_input: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True,
+    )
+    ai_concentration: Mapped[Optional[str]] = mapped_column(
+        String(50), nullable=True,
+    )
+    formulation_type: Mapped[Optional[str]] = mapped_column(
+        String(50), nullable=True,
+    )
+    dosage_qty: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    dosage_unit: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    application_method: Mapped[Optional[str]] = mapped_column(
+        String(100), nullable=True,
+    )
+
+    general_information: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    instructions: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    cosh_match_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False,
     )
