@@ -513,6 +513,25 @@ def _auto_correct_row(row: dict) -> tuple[dict, list[dict]]:
                     "from": _truncate(val), "to": _truncate(canon),
                 })
 
+    # Chemical Fertilizer suffix strip (user convention 2026-12-02):
+    # Excel auto-formats bare "19:19:19" as a time value, so the agri
+    # team appends " Fertilizer" / " fertiliser" as a workaround to
+    # force text storage. Once in RootsTalk, the suffix adds no
+    # information and breaks the Cosh catalog lookup. Strip it on
+    # L2='Chemical Fertilizers' rows and record the correction.
+    l2 = _trim(out.get(COL_L2))
+    cn = _trim(out.get(COL_COMMON_NAME))
+    if l2 == "Chemical Fertilizers" and cn:
+        stripped = re.sub(r"\s+fertili[sz]er\s*$", "", cn, flags=re.IGNORECASE)
+        if stripped and stripped != cn:
+            out[COL_COMMON_NAME] = stripped
+            fixes.append({
+                "field": COL_COMMON_NAME,
+                "rule": "strip_fertilizer_suffix",
+                "from": cn, "to": stripped,
+                "reason": "Excel time-format workaround suffix.",
+            })
+
     return out, fixes
 
 

@@ -54,10 +54,16 @@ def _require_sa(current_user: User) -> None:
 import re
 
 _PAREN_CODE_RE = re.compile(r"\(([A-Za-z0-9\- ]{1,10})\)")
+# Captures the numeric ratio inside a `PREFIX(X:Y:Z)` style Cosh
+# entry — e.g. "N:P:K(19:19:19)" → "19:19:19",
+# "N:P:K:Ca:Mg:S(08:24:24:00:04:06)" → "08:24:24:00:04:06".
+_NPK_RATIO_RE = re.compile(r"[A-Za-z:]+\(([\d:\.]+)\)")
 
 
 async def _fetch_cosh_catalog(
-    db: AsyncSession, core_type: str, *, expand_paren_aliases: bool = False,
+    db: AsyncSession, core_type: str, *,
+    expand_paren_aliases: bool = False,
+    expand_npk_aliases: bool = False,
 ) -> set[str]:
     """Return the set of English names in a Cosh core_type. Falls back
     to an empty set if the core_type has no active items — the
@@ -88,6 +94,10 @@ async def _fetch_cosh_catalog(
             out.add(name)
             if expand_paren_aliases:
                 m = _PAREN_CODE_RE.search(name)
+                if m:
+                    out.add(m.group(1).strip())
+            if expand_npk_aliases:
+                m = _NPK_RATIO_RE.search(name)
                 if m:
                     out.add(m.group(1).strip())
     return out
@@ -191,8 +201,14 @@ async def upload_crop_health_doc(
     # actives (Urea, Flutriafol, Azadirachtin, …) and `itk_data` for
     # ITK recipes (Jeevamruta, Panchagavya, Neem Seed Kernel Extract,
     # …). We union them so a value matches if either catalog accepts.
+    # Common Name: chemicals/fertilisers live in common_names_of_inputs;
+    # ITK recipes live in itk_data. NPK entries in the former are
+    # wrapped (`N:P:K(19:19:19)`) but the SE types just the ratio
+    # (`19:19:19`) — expand the ratio as an alias so both forms match.
     cosh_common = (
-        await _fetch_cosh_catalog(db, "common_names_of_inputs")
+        await _fetch_cosh_catalog(
+            db, "common_names_of_inputs", expand_npk_aliases=True,
+        )
     ) | (
         await _fetch_cosh_catalog(db, "itk_data")
     )
