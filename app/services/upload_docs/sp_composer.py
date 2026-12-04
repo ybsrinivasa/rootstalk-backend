@@ -42,6 +42,7 @@ from app.modules.advisory.models import (
 )
 from app.modules.sync.models import CoshCoreItem
 from app.modules.upload_docs.models import SpecificProblemPractice
+from app.services.l2_element_rules import L2_ELEMENT_RULES
 from app.services.practice_taxonomy import TAXONOMY
 
 
@@ -130,6 +131,67 @@ def _parse_timing(s: Optional[str]) -> tuple[int, int]:
     return (int(m.group(1)), int(m.group(2)))
 
 
+async def _build_cosh_lookups(db: AsyncSession) -> dict[str, dict[str, str]]:
+    """Return per-core-type name→cosh_id lookups, name lower-cased
+    and trimmed. Used by _make_elements_for_practice to populate
+    cosh_ref on Elements so the SP edit modal's Cosh-backed dropdowns
+    pre-select correctly.
+
+    Core_type plurals match the ones already in use by
+    `/admin/upload-docs/compose` route (see Phase 1 memory for the
+    singular-vs-plural debugging story).
+
+    Also matches the normaliser's paren-code + NPK-ratio aliases:
+      - Formulations like "Wettable Powder (WP)" also indexed under
+        just "WP"
+      - common_names_of_inputs like "N:P:K(19:19:19)" also indexed
+        under "19:19:19"
+    """
+    import re as _re
+    PAREN = _re.compile(r"\(([A-Za-z0-9\- ]{1,10})\)")
+    NPK = _re.compile(r"[A-Za-z:]+\(([\d:\.]+)\)")
+
+    def build(entries: list[tuple[str, dict]], *,
+              expand_paren=False, expand_npk=False) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for cosh_id, tr in entries:
+            if not isinstance(tr, dict):
+                continue
+            name = (tr.get("en") or tr.get("English") or "").strip()
+            if not name:
+                continue
+            out.setdefault(name.lower(), cosh_id)
+            if expand_paren:
+                m = PAREN.search(name)
+                if m:
+                    out.setdefault(m.group(1).strip().lower(), cosh_id)
+            if expand_npk:
+                m = NPK.search(name)
+                if m:
+                    out.setdefault(m.group(1).strip().lower(), cosh_id)
+        return out
+
+    async def fetch(core_type: str) -> list[tuple[str, dict]]:
+        rows = (await db.execute(
+            select(CoshCoreItem.cosh_id, CoshCoreItem.translations)
+            .where(CoshCoreItem.core_type == core_type)
+            .where(CoshCoreItem.status == "active")
+        )).all()
+        return [(r[0], r[1]) for r in rows]
+
+    return {
+        "common_name": build(
+            await fetch("common_names_of_inputs"), expand_npk=True,
+        ),
+        "itk_name": build(await fetch("itk_data")),
+        "formulation": build(
+            await fetch("formulations"), expand_paren=True,
+        ),
+        "application_method": build(await fetch("application_methods")),
+        "dosage_unit": build(await fetch("units_data")),
+    }
+
+
 async def _resolve_problem_cosh_id(
     db: AsyncSession, crop_name_en: str, problem_name: str,
 ) -> Optional[str]:
@@ -158,47 +220,129 @@ async def _resolve_problem_cosh_id(
 
 def _make_elements_for_practice(
     lib: SpecificProblemPractice,
+    l2_id: Optional[str],
+    cosh_lookups: dict[str, dict[str, str]],
 ) -> list[Element]:
-    """Build Element rows from a library practice. Only creates
-    elements where the library row has a non-null value. cosh_ref
-    is deliberately left null — Slice 5 ships the SE's text as-is;
-    a future pass can re-resolve against Cosh.
+    """Build Element rows from a library practice, mapped to the
+    canonical element_type names the L2 spec expects.
+
+    Discovered 2026-12-04 (bug): my first pass wrote element_type
+    "DESCRIPTION" and "COMMON_NAME" blindly, but the L2 spec expects:
+      - ITKS L2 → ITK_NAME (not COMMON_NAME)
+      - GENERAL_INSTRUCTIONS L2 → TITLE + INSTRUCTIONS (not DESCRIPTION)
+      - Pesticide/fertilizer L2s → COMMON_NAME + INSTRUCTIONS (not
+        DESCRIPTION)
+    Fields not in the L2 spec are silently skipped — they'd be
+    rejected by the modal's L2 validator anyway.
+
+    Also: Cosh-backed dropdowns (COMMON_NAME, ITK_NAME, FORMULATION,
+    APPLICATION_METHOD, DOSAGE_UNIT) need `cosh_ref` populated or
+    the modal's `<select value={cosh_ref || value}>` renders blank
+    because the option values are cosh_ids, not display text. We
+    resolve via the pre-built name→id lookups passed in from the
+    router.
+
+    `cosh_lookups` shape:
+      {
+        "common_name": {"cyantraniliprole": "<cosh_id>", ...},
+        "itk_name":     {"chilli-ginger-garlic extracts": "<cosh_id>", ...},
+        "formulation":  {"od": "<cosh_id>", "wettable powder (wp)": "<cosh_id>", ...},
+        "application_method": {"foliar spray": "<cosh_id>", ...},
+        "dosage_unit":  {"ml/l": "<cosh_id>", ...},
+      }
+    All keys lowercased + trimmed. Lookup returns None if unresolved;
+    element still stored with its raw value so the SE sees + can
+    manually re-pick in the modal.
+
+    OR_GROUP / AND_GROUP elements NOT persisted (per Phase 3 rework
+    decision — group semantics are per-stage and don't survive
+    the collapse).
     """
+    spec = L2_ELEMENT_RULES.get(l2_id) if l2_id else None
+    spec_field_names = {f.name for f in spec.fields} if spec else None
+
     els: list[Element] = []
     order = 0
-    def add(element_type: str, value: Optional[str]) -> None:
+
+    def add(element_type: str, value: Optional[str], cosh_ref: Optional[str] = None) -> None:
         nonlocal order
-        if not value:
+        if not value and not cosh_ref:
+            return
+        # If we have an L2 spec, only emit fields the spec accepts.
+        # Without a spec (unresolved L2 — rare), emit everything the
+        # library has so nothing's lost.
+        if spec_field_names is not None and element_type not in spec_field_names:
             return
         els.append(Element(
             element_type=element_type,
             value=value,
+            cosh_ref=cosh_ref,
             display_order=order,
         ))
         order += 1
 
-    # Order matches typical farmer-facing render:
-    # Name first, then strength, then formulation, then dose+method,
-    # then free-text (instructions / description for INFO rows).
-    add("COMMON_NAME", lib.common_name_of_input)
-    add("AI_CONCENTRATION", lib.ai_concentration)
-    add("FORMULATION", lib.formulation_type)
-    add("DOSAGE", lib.dosage_qty)
-    add("DOSAGE_UNIT", lib.dosage_unit)
-    add("APPLICATION_METHOD", lib.application_method)
-    # INSTRUCTION rows carry their prose in general_information, not
-    # in a per-practice Instructions cell — map to DESCRIPTION.
-    if lib.l0 == "General Information":
-        add("DESCRIPTION", lib.general_information)
-    else:
-        add("DESCRIPTION", lib.instructions)
+    def lookup(bucket: str, text: Optional[str]) -> Optional[str]:
+        if not text:
+            return None
+        return cosh_lookups.get(bucket, {}).get(text.strip().lower())
 
-    # 2026-12-04: OR_GROUP / AND_GROUP elements NOT persisted. User
-    # decided (Phase 3 rework) to drop stage-aware timelines in
-    # favour of collapsed-per-timing + dedup. OR/AND groups are
-    # per-stage semantics that don't survive collapse; the SE
-    # re-establishes alternative relations in the DRAFT edit UI if
-    # they want them.
+    # ── Name field: ITK_NAME for ITKs, COMMON_NAME for everything else
+    if lib.common_name_of_input:
+        # The L2 spec tells us which name field applies.
+        if spec_field_names and "ITK_NAME" in spec_field_names:
+            add("ITK_NAME", lib.common_name_of_input,
+                cosh_ref=lookup("itk_name", lib.common_name_of_input))
+        else:
+            add("COMMON_NAME", lib.common_name_of_input,
+                cosh_ref=lookup("common_name", lib.common_name_of_input))
+
+    # ── AI concentration (cascade field — leave as plain value; the
+    # modal's cosh_cascade dropdown filters by COMMON_NAME at edit
+    # time).
+    if lib.ai_concentration:
+        add("AI_CONCENTRATION", lib.ai_concentration)
+
+    # ── Formulation. Two shapes exist across L2s:
+    #     - FORMULATION (cosh-backed) on CHEMICAL_PESTICIDES etc.
+    #     - FORMULATION_AI_CONC (free textbox) on MICROBIAL/
+    #       BOTANICAL_PESTICIDES — combines formulation + AI as
+    #       one string.
+    if lib.formulation_type:
+        add("FORMULATION", lib.formulation_type,
+            cosh_ref=lookup("formulation", lib.formulation_type))
+    # Textbox variant — concatenate formulation + AI into one display
+    # string. Only emits when the L2 spec has FORMULATION_AI_CONC.
+    if lib.formulation_type or lib.ai_concentration:
+        parts = [p for p in (lib.formulation_type, lib.ai_concentration) if p]
+        add("FORMULATION_AI_CONC", " · ".join(parts))
+
+    # ── Dosage + dosage unit
+    if lib.dosage_qty:
+        add("DOSAGE", lib.dosage_qty)
+    if lib.dosage_unit:
+        add("DOSAGE_UNIT", lib.dosage_unit,
+            cosh_ref=lookup("dosage_unit", lib.dosage_unit))
+
+    # ── Application method
+    if lib.application_method:
+        add("APPLICATION_METHOD", lib.application_method,
+            cosh_ref=lookup("application_method", lib.application_method))
+
+    # ── Free text — depends on L0 bucket + L2 spec
+    if lib.l0 == "General Information":
+        # GENERAL_INSTRUCTIONS spec has TITLE (mandatory) + optional
+        # INSTRUCTIONS. Library's general_information is the prose —
+        # put a short snippet in TITLE and the full text in
+        # INSTRUCTIONS so both are seeded.
+        gi = lib.general_information or ""
+        if gi:
+            # First 60 chars as a summary title; full text in body.
+            title = gi if len(gi) <= 60 else gi[:57].rstrip() + "…"
+            add("TITLE", title)
+            add("INSTRUCTIONS", gi)
+    else:
+        add("INSTRUCTIONS", lib.instructions)
+
     return els
 
 
@@ -253,6 +397,12 @@ async def compose_recommendations_from_library(
             )
         )).scalars().all()
     }
+
+    # Pre-build Cosh name→id lookups once per compose. The modal's
+    # Cosh-backed dropdowns bind to cosh_id values; without this
+    # resolution the elements would store only free-text values and
+    # the dropdowns would render blank at edit time.
+    cosh_lookups = await _build_cosh_lookups(db)
 
     # 2026-12-04: Phase 3 pivot — RootsTalk's existing model has no
     # formal stage dimension on Timeline (confirmed with user: single
@@ -351,7 +501,7 @@ async def compose_recommendations_from_library(
                 )
                 db.add(practice)
                 await db.flush()
-                for el in _make_elements_for_practice(lib):
+                for el in _make_elements_for_practice(lib, l2_id, cosh_lookups):
                     el.practice_id = practice.id
                     db.add(el)
                 pr_count += 1
