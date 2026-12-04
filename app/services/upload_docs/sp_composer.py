@@ -131,12 +131,12 @@ def _make_elements_for_practice(
     else:
         add("DESCRIPTION", lib.instructions)
 
-    # Stash OR / AND group ints so Slice 6's Move UX can preserve
-    # or break them deliberately. Zero (standalone) → skipped.
-    if lib.or_group and lib.or_group >= 1:
-        add("OR_GROUP", str(lib.or_group))
-    if lib.and_group and lib.and_group >= 1:
-        add("AND_GROUP", str(lib.and_group))
+    # 2026-12-04: OR_GROUP / AND_GROUP elements NOT persisted. User
+    # decided (Phase 3 rework) to drop stage-aware timelines in
+    # favour of collapsed-per-timing + dedup. OR/AND groups are
+    # per-stage semantics that don't survive collapse; the SE
+    # re-establishes alternative relations in the DRAFT edit UI if
+    # they want them.
     return els
 
 
@@ -192,6 +192,33 @@ async def compose_recommendations_from_library(
         )).scalars().all()
     }
 
+    # 2026-12-04: Phase 3 pivot — RootsTalk's existing model has no
+    # formal stage dimension on Timeline (confirmed with user: single
+    # flat timeline list per SPRecommendation). Rather than retrofit
+    # stage support, we collapse selections across stages into one
+    # Timeline per (problem, timing). Within each (problem, timing)
+    # bucket we dedup practices by the same signature the normaliser's
+    # `duplicate_input_in_bucket` warning uses:
+    #     (L2 lower, Common Name lower, Dosage Qty, Dosage Unit)
+    # OR/AND groups are dropped on collapse — their "pick one of these
+    # alternatives" semantics are inherently per-stage context, and
+    # merging across stages invalidates them. The SE can re-establish
+    # OR relations manually in the DRAFT edit UI.
+    def _dedup_sig(lib: SpecificProblemPractice) -> tuple:
+        return (
+            (lib.l2 or "").strip().lower(),
+            (lib.common_name_of_input or "").strip().lower(),
+            (lib.dosage_qty or "").strip(),
+            (lib.dosage_unit or "").strip().lower(),
+            # L0 participates — a "General Information" row with the
+            # same empty-ish substance signature as an Input row
+            # (unlikely but possible) shouldn't dedup against it.
+            (lib.l0 or "").strip(),
+            # For General Information rows: include the prose text so
+            # genuinely-different GIs don't collapse into one.
+            (lib.general_information or "").strip().lower(),
+        )
+
     for p in problems:
         problem_name = p["problem_name"]
         problem_cosh_id = await _resolve_problem_cosh_id(
@@ -211,43 +238,58 @@ async def compose_recommendations_from_library(
         db.add(sp)
         await db.flush()  # materialise sp.id for FK references below
 
-        tl_count = 0
-        pr_count = 0
+        # Collapse all stages into a flat {timing: [practice_ids]}
+        # map for this problem, deduping by signature as we go.
+        by_timing: dict[str, dict[tuple, str]] = {}
         for s in p.get("stages", []):
-            stage = s["stage"]
             for t in s.get("timings", []):
                 timing = t["timing"]
-                from_v, to_v = _parse_timing(timing)
-                tl = Timeline(
-                    sp_recommendation_id=sp.id,
-                    name=f"{stage} · {timing}",
-                    from_type="DAYS_AFTER_DETECTION",
-                    from_value=from_v,
-                    to_value=to_v,
-                )
-                db.add(tl)
-                await db.flush()
-                tl_count += 1
-                for order, pid in enumerate(t.get("practice_ids", [])):
+                bucket = by_timing.setdefault(timing, {})
+                for pid in t.get("practice_ids", []):
                     lib = lib_by_id.get(pid)
                     if lib is None:
-                        # Library row deleted between selection and
-                        # confirm — skip this practice but keep going.
                         continue
-                    l0 = _L0_MAP.get(lib.l0 or "", PracticeL0.INPUT)
-                    practice = Practice(
-                        timeline_id=tl.id,
-                        l0_type=l0,
-                        l1_type=lib.l1,
-                        l2_type=lib.l2,
-                        display_order=order,
-                    )
-                    db.add(practice)
-                    await db.flush()
-                    for el in _make_elements_for_practice(lib):
-                        el.practice_id = practice.id
-                        db.add(el)
-                    pr_count += 1
+                    sig = _dedup_sig(lib)
+                    # First-win on dedup — if an identical practice
+                    # has already been added from an earlier stage,
+                    # skip it. Preserves one representative row.
+                    bucket.setdefault(sig, pid)
+
+        tl_count = 0
+        pr_count = 0
+        for timing in by_timing:
+            uniq_pids = list(by_timing[timing].values())
+            if not uniq_pids:
+                continue
+            from_v, to_v = _parse_timing(timing)
+            tl = Timeline(
+                sp_recommendation_id=sp.id,
+                name=timing,
+                from_type="DAYS_AFTER_DETECTION",
+                from_value=from_v,
+                to_value=to_v,
+            )
+            db.add(tl)
+            await db.flush()
+            tl_count += 1
+            for order, pid in enumerate(uniq_pids):
+                lib = lib_by_id.get(pid)
+                if lib is None:
+                    continue
+                l0 = _L0_MAP.get(lib.l0 or "", PracticeL0.INPUT)
+                practice = Practice(
+                    timeline_id=tl.id,
+                    l0_type=l0,
+                    l1_type=lib.l1,
+                    l2_type=lib.l2,
+                    display_order=order,
+                )
+                db.add(practice)
+                await db.flush()
+                for el in _make_elements_for_practice(lib):
+                    el.practice_id = practice.id
+                    db.add(el)
+                pr_count += 1
 
         created.append({
             "sp_id": sp.id,
