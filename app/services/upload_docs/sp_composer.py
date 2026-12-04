@@ -37,9 +37,13 @@ from typing import Any, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from collections import defaultdict
+
 from app.modules.advisory.models import (
-    Element, Practice, PracticeL0, SPRecommendation, Timeline,
+    Element, Practice, PracticeL0, Relation, RelationType,
+    SPRecommendation, Timeline,
 )
+from app.services.relations import encode_role
 from app.modules.sync.models import CoshCoreItem
 from app.modules.upload_docs.models import SpecificProblemPractice
 from app.services.cosh_options_view import (
@@ -193,6 +197,105 @@ async def _build_cosh_lookups(db: AsyncSession) -> dict[str, dict[str, str]]:
         "application_method": build(await fetch("application_methods")),
         "dosage_unit": build(await fetch("units_data")),
     }
+
+
+async def _build_relations_for_timeline(
+    db: AsyncSession,
+    timeline_id: str,
+    practice_meta: list[dict],
+) -> None:
+    """Materialise OR / AND Relations from the library rows' or_group /
+    and_group ints, mapping each Practice's `relation_id` + `relation_role`.
+
+    Earlier Phase 3 pivot dropped relations on compose because the
+    then-current design collapsed across stages — leaving OR groups
+    ambiguous. After hiding the stage axis entirely (2026-12-04), the
+    library returns ONE representative per (problem, timing, signature),
+    so the surviving OR/AND group memberships ARE unambiguous and
+    should round-trip into the SpRecommendation.
+
+    `practice_meta` shape, one entry per Practice just created for
+    this timeline:
+        {"practice": Practice, "or_group": int, "and_group": int}
+
+    Encoding (per app/services/relations.py — "PART_n__OPT_m__POS_p"):
+      - OR group with k simple alternatives (each stands alone):
+          PART_1, OPT_1..k, POS_1 each
+      - OR group with a combo-alternative (BT+Jaggery as one option,
+        Spinosad as another): members sharing an and_group under the
+        same or_group collapse into ONE option with POS_1..N
+      - Pure AND bundle (and_group>=1 without a shared OR group):
+        one Relation(AND), PART_1, OPT_1, POS_1..N
+
+    Degenerate groups (single member) are skipped — a "pick one of
+    one" or "apply one together" contributes no information.
+    """
+    # Partition practices by or_group / and_group.
+    or_groups: dict[int, list[dict]] = defaultdict(list)
+    and_only: dict[int, list[dict]] = defaultdict(list)
+    for m in practice_meta:
+        og = int(m.get("or_group") or 0)
+        ag = int(m.get("and_group") or 0)
+        if og >= 1:
+            or_groups[og].append(m)
+        elif ag >= 1:
+            and_only[ag].append(m)
+
+    # ── OR relations (possibly with nested AND combo-options)
+    for og, members in or_groups.items():
+        # Group by and_group WITHIN this OR. and_group=0 members are
+        # each their own option; and_group>=1 members pool into one
+        # option per distinct and_group.
+        by_and: dict[int, list[dict]] = defaultdict(list)
+        for m in members:
+            ag = int(m.get("and_group") or 0)
+            by_and[ag].append(m)
+
+        options: list[list[dict]] = []
+        for ag, pool in by_and.items():
+            if ag == 0:
+                # Each practice is its own option.
+                for m in pool:
+                    options.append([m])
+            else:
+                # AND-bundle members fold into a single option with
+                # multiple positions.
+                options.append(pool)
+
+        if len(options) < 2:
+            # OR with one option = degenerate (user picked only one
+            # alternative). Not worth a Relation row.
+            continue
+
+        rel = Relation(
+            timeline_id=timeline_id,
+            relation_type=RelationType.OR,
+        )
+        db.add(rel)
+        await db.flush()
+
+        for opt_idx, positions in enumerate(options, start=1):
+            for pos_idx, m in enumerate(positions, start=1):
+                m["practice"].relation_id = rel.id
+                m["practice"].relation_role = encode_role(
+                    part=1, option=opt_idx, position=pos_idx,
+                )
+
+    # ── Pure AND relations (and_group with no OR partner)
+    for ag, members in and_only.items():
+        if len(members) < 2:
+            continue  # AND of one = just one practice, no bundle
+        rel = Relation(
+            timeline_id=timeline_id,
+            relation_type=RelationType.AND,
+        )
+        db.add(rel)
+        await db.flush()
+        for pos_idx, m in enumerate(members, start=1):
+            m["practice"].relation_id = rel.id
+            m["practice"].relation_role = encode_role(
+                part=1, option=1, position=pos_idx,
+            )
 
 
 async def _build_l2_common_name_lookup(
@@ -652,6 +755,10 @@ async def compose_recommendations_from_library(
             db.add(tl)
             await db.flush()
             tl_count += 1
+            # Track per-practice metadata so we can build OR/AND
+            # Relations after all Practice rows for this timeline
+            # are in the session.
+            tl_practice_meta: list[dict] = []
             for order, pid in enumerate(uniq_pids):
                 lib = lib_by_id.get(pid)
                 if lib is None:
@@ -675,7 +782,19 @@ async def compose_recommendations_from_library(
                 ):
                     el.practice_id = practice.id
                     db.add(el)
+                tl_practice_meta.append({
+                    "practice": practice,
+                    "or_group": lib.or_group,
+                    "and_group": lib.and_group,
+                })
                 pr_count += 1
+            # Build OR / AND Relations from library group memberships.
+            # Must run AFTER all Practice rows are flushed (relations
+            # reference practice ids). Mutates practice.relation_id +
+            # relation_role in-place; the surrounding commit catches them.
+            await _build_relations_for_timeline(
+                db, tl.id, tl_practice_meta,
+            )
 
         created.append({
             "sp_id": sp.id,
