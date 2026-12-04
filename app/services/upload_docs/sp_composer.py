@@ -42,6 +42,9 @@ from app.modules.advisory.models import (
 )
 from app.modules.sync.models import CoshCoreItem
 from app.modules.upload_docs.models import SpecificProblemPractice
+from app.services.cosh_options_view import (
+    list_ai_concentrations, list_formulations,
+)
 from app.services.l2_element_rules import L2_ELEMENT_RULES
 from app.services.practice_taxonomy import TAXONOMY
 
@@ -192,6 +195,40 @@ async def _build_cosh_lookups(db: AsyncSession) -> dict[str, dict[str, str]]:
     }
 
 
+async def _build_ai_lookup_for_common_names(
+    db: AsyncSession,
+    common_name_cosh_ids: set[str],
+    l2_type: str = "CHEMICAL_PESTICIDES",
+) -> dict[tuple[str, str], str]:
+    """AI concentration cosh_ids are SCOPED per common_name (unlike
+    the global formulations core). Call the cascade endpoint once per
+    distinct common_name to build a {(cn_cosh_id, ai_name_lower):
+    ai_cosh_id} lookup.
+
+    Why this matters (2026-12-04 bug): the SP edit modal has an
+    AI ↔ Formulation cross-filter that passes the current AI as a
+    `ai_concentration=X` query param on the formulation cascade. If
+    X is the raw text "10.26" (not a cosh_id), the backend filter
+    returns an empty formulation list → the modal's auto-clear rule
+    wipes our FORMULATION cosh_ref → user sees blank. Resolving AI
+    to its real cosh_id up front avoids the whole mess.
+    """
+    out: dict[tuple[str, str], str] = {}
+    for cn_id in common_name_cosh_ids:
+        if not cn_id:
+            continue
+        opts = await list_ai_concentrations(
+            db, common_name_cosh_id=cn_id,
+            trade_name_cosh_id=None, l2_type=l2_type,
+            formulation_cosh_id=None,
+        )
+        for o in opts:
+            name = (o.get("name") or "").strip().lower()
+            if name:
+                out[(cn_id, name)] = o["cosh_id"]
+    return out
+
+
 async def _resolve_problem_cosh_id(
     db: AsyncSession, crop_name_en: str, problem_name: str,
 ) -> Optional[str]:
@@ -222,6 +259,7 @@ def _make_elements_for_practice(
     lib: SpecificProblemPractice,
     l2_id: Optional[str],
     cosh_lookups: dict[str, dict[str, str]],
+    ai_lookup: dict[tuple[str, str], str],
 ) -> list[Element]:
     """Build Element rows from a library practice, mapped to the
     canonical element_type names the L2 spec expects.
@@ -296,11 +334,23 @@ def _make_elements_for_practice(
             add("COMMON_NAME", lib.common_name_of_input,
                 cosh_ref=lookup("common_name", lib.common_name_of_input))
 
-    # ── AI concentration (cascade field — leave as plain value; the
-    # modal's cosh_cascade dropdown filters by COMMON_NAME at edit
-    # time).
+    # ── AI concentration. Scoped per common_name — look up the
+    # cosh_id via ai_lookup keyed on (common_name_cosh_id, ai_text).
+    # Critical: must set cosh_ref here (not just value), because the
+    # modal's AI ↔ Formulation cross-filter passes this value as a
+    # `ai_concentration=X` query param on the formulation cascade,
+    # which expects a cosh_id. If it's raw text, cascade returns
+    # empty → formulation cosh_ref gets cleared → user sees blank.
     if lib.ai_concentration:
-        add("AI_CONCENTRATION", lib.ai_concentration)
+        ai_cn_id = None
+        if lib.common_name_of_input:
+            ai_cn_id = cosh_lookups.get("common_name", {}).get(
+                lib.common_name_of_input.strip().lower()
+            )
+        ai_ref = ai_lookup.get(
+            (ai_cn_id or "", lib.ai_concentration.strip().lower())
+        ) if ai_cn_id else None
+        add("AI_CONCENTRATION", lib.ai_concentration, cosh_ref=ai_ref)
 
     # ── Formulation. Two shapes exist across L2s:
     #     - FORMULATION (cosh-backed) on CHEMICAL_PESTICIDES etc.
@@ -404,6 +454,22 @@ async def compose_recommendations_from_library(
     # the dropdowns would render blank at edit time.
     cosh_lookups = await _build_cosh_lookups(db)
 
+    # AI concentrations are scoped per common_name. Collect every
+    # distinct common_name we're going to need, then batch-call the
+    # cascade once per name. Avoids the modal's AI ↔ Formulation
+    # cross-filter wiping our FORMULATION cosh_ref on load.
+    cn_cosh_ids_needed: set[str] = set()
+    for lib in lib_by_id.values():
+        if lib.common_name_of_input:
+            cn_id = cosh_lookups["common_name"].get(
+                lib.common_name_of_input.strip().lower()
+            )
+            if cn_id:
+                cn_cosh_ids_needed.add(cn_id)
+    ai_lookup = await _build_ai_lookup_for_common_names(
+        db, cn_cosh_ids_needed,
+    )
+
     # 2026-12-04: Phase 3 pivot — RootsTalk's existing model has no
     # formal stage dimension on Timeline (confirmed with user: single
     # flat timeline list per SPRecommendation). Rather than retrofit
@@ -501,7 +567,9 @@ async def compose_recommendations_from_library(
                 )
                 db.add(practice)
                 await db.flush()
-                for el in _make_elements_for_practice(lib, l2_id, cosh_lookups):
+                for el in _make_elements_for_practice(
+                    lib, l2_id, cosh_lookups, ai_lookup,
+                ):
                     el.practice_id = practice.id
                     db.add(el)
                 pr_count += 1
