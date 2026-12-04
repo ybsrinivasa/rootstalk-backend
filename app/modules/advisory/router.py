@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import selectinload
@@ -9549,6 +9550,102 @@ async def delete_sp_element(
     await _delete_practice_element(
         db, practice=practice, element_model=Element, element_id=element_id,
     )
+
+
+class _MovePracticeRequest(BaseModel):
+    target_timeline_id: str
+
+
+@router.patch(
+    "/client/{client_id}/sp-recommendations/{sp_id}/practices/{practice_id}/move",
+)
+async def move_sp_practice(
+    client_id: str,
+    sp_id: str,
+    practice_id: str,
+    request: _MovePracticeRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Move a practice from its current timeline to another timeline
+    inside the same SP recommendation. Phase 3 Slice 6 (2026-12-04).
+
+    Validation:
+      - SP must be in DRAFT (mirrors every other SP mutation gate).
+      - Target timeline must belong to this SP.
+      - Practice's current timeline must also belong to this SP (we
+        look it up transitively from practice.timeline_id).
+      - Source and target must differ — same-timeline "move" is a no-op
+        and we 422 to surface the UI bug rather than silently accept.
+
+    Side-effects:
+      - practice.timeline_id ← target.id
+      - practice.display_order ← one past the max existing in target
+        (lands at the bottom; user can further reorder later).
+      - Any `OR_GROUP` / `AND_GROUP` elements on this practice are
+        DELETED. These groups are per-timeline semantics ("pick one
+        of these alternatives in this same window") and don't
+        survive relocation. Caller is warned in the Move dialog.
+    """
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    await _assert_sp_draft(db, sp_id, client_id=client_id)
+
+    practice = (await db.execute(
+        select(Practice).where(Practice.id == practice_id)
+    )).scalar_one_or_none()
+    if practice is None:
+        raise HTTPException(status_code=404, detail="Practice not found.")
+
+    source_tl = (await db.execute(
+        select(Timeline).where(Timeline.id == practice.timeline_id)
+    )).scalar_one_or_none()
+    if source_tl is None or source_tl.sp_recommendation_id != sp_id:
+        raise HTTPException(
+            status_code=404,
+            detail="Practice does not belong to this SP recommendation.",
+        )
+
+    target_tl = (await db.execute(
+        select(Timeline).where(Timeline.id == request.target_timeline_id)
+    )).scalar_one_or_none()
+    if target_tl is None or target_tl.sp_recommendation_id != sp_id:
+        raise HTTPException(
+            status_code=404,
+            detail="Target timeline does not belong to this SP recommendation.",
+        )
+
+    if target_tl.id == source_tl.id:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "same_timeline",
+                "message": "Target timeline is the same as the current one.",
+            },
+        )
+
+    # Compute next display_order in target.
+    next_order = (await db.execute(
+        select(func.coalesce(func.max(Practice.display_order), -1) + 1)
+        .where(Practice.timeline_id == target_tl.id)
+    )).scalar_one()
+
+    # Drop group memberships — they're per-timeline semantics.
+    await db.execute(
+        delete(Element).where(
+            Element.practice_id == practice.id,
+            Element.element_type.in_(("OR_GROUP", "AND_GROUP")),
+        )
+    )
+
+    practice.timeline_id = target_tl.id
+    practice.display_order = next_order
+    await db.commit()
+    await db.refresh(practice)
+    return {
+        "id": practice.id,
+        "timeline_id": practice.timeline_id,
+        "display_order": practice.display_order,
+    }
 
 
 @router.delete("/client/{client_id}/sp-recommendations/{sp_id}/timelines/{tl_id}", status_code=204)
