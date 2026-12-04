@@ -10,7 +10,7 @@ All endpoints SA-gated.
 """
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, Form
-from sqlalchemy import select, desc, update as sa_update
+from sqlalchemy import case, select, desc, update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -557,28 +557,39 @@ async def cp_get_library_for_crop(
         { crop: {cosh_id, name_en},
           problems: [{
             name,
-            stages: [{
-              stage,  # SEEDLING | VEGETATIVE | REPRODUCTIVE | ...
-              timings: [{
-                timing,  # "0 to 5 days", etc.
-                practices: [{...the row...}]
-              }]
+            timings: [{
+              timing,  # "0 to 5 days", etc.
+              practices: [{...the row...}]
             }]
           }]
         }
 
-    Practices are returned in source-row order within their timing
-    so OR/AND sequence integrity is preserved for the UI. Returns
-    empty `problems` list if the crop isn't published.
+    2026-12-04: stage axis dropped per user call ("the moment the SE
+    sees multiple stages, he might panic"). Practices are deduped
+    across stages within each (problem, timing) bucket using the
+    same signature the composer uses. First-seen wins — SQL sorts
+    by stage life-cycle order (SEEDLING → VEGETATIVE → REPRODUCTIVE
+    via the _stage_rank CASE), so the earliest-stage row is kept as
+    the representative. Returns empty `problems` list if the crop
+    isn't published.
     """
     await _assert_can_view_client_advisory(db, current_user.id, client_id)
+
+    # Order rows by stage LIFE-CYCLE (not alphabetic) so first-seen
+    # dedup keeps the earliest-stage representative.
+    _stage_rank = case(
+        (SpecificProblemPractice.stage == "SEEDLING", 0),
+        (SpecificProblemPractice.stage == "VEGETATIVE", 1),
+        (SpecificProblemPractice.stage == "REPRODUCTIVE", 2),
+        else_=99,
+    )
     rows = (await db.execute(
         select(SpecificProblemPractice)
         .where(SpecificProblemPractice.crop_cosh_id == crop_cosh_id)
         .order_by(
             SpecificProblemPractice.problem_name,
-            SpecificProblemPractice.stage,
             SpecificProblemPractice.timing,
+            _stage_rank,
             SpecificProblemPractice.source_row,
         )
     )).scalars().all()
@@ -587,26 +598,34 @@ async def cp_get_library_for_crop(
     from app.services.i18n_cosh import resolve_names_by_cosh_id
     name_by_id = await resolve_names_by_cosh_id(db, [crop_cosh_id], "en")
 
-    # Group — insertion-order-preserving because the SELECT is
-    # already sorted by (problem, stage, timing, source_row).
+    # Dedup signature — must mirror sp_composer._dedup_sig so the
+    # browse view matches the composed SpRecommendation 1:1.
+    def _sig(r: SpecificProblemPractice) -> tuple:
+        return (
+            (r.l2 or "").strip().lower(),
+            (r.common_name_of_input or "").strip().lower(),
+            (r.dosage_qty or "").strip(),
+            (r.dosage_unit or "").strip().lower(),
+            (r.l0 or "").strip(),
+            (r.general_information or "").strip().lower(),
+        )
+
+    # Problem → Timing → list of deduped practice dicts.
     problems: dict = {}
     for r in rows:
-        p = problems.setdefault(r.problem_name, {"name": r.problem_name, "stages": {}})
-        stage_key = r.stage or "(no stage)"
-        s = p["stages"].setdefault(stage_key, {"stage": stage_key, "timings": {}})
+        p = problems.setdefault(r.problem_name, {
+            "name": r.problem_name, "timings": {}, "_seen_sigs": {},
+        })
         timing_key = r.timing or "(no timing)"
-        t = s["timings"].setdefault(timing_key, {"timing": timing_key, "practices": []})
+        t = p["timings"].setdefault(timing_key, {"timing": timing_key, "practices": []})
+        # First-seen wins on dedup — identical practice from a later
+        # stage is skipped.
+        sig_key = (timing_key, _sig(r))
+        if sig_key in p["_seen_sigs"]:
+            continue
+        p["_seen_sigs"][sig_key] = True
         t["practices"].append(_practice_out(r))
 
-    # Sort keys for life-cycle-correct display.
-    # Stages follow the crop's growth order, not alphabetic.
-    _stage_order = {
-        "SEEDLING": 0, "VEGETATIVE": 1, "REPRODUCTIVE": 2,
-    }
-    def _stage_sort_key(stage_name: str) -> tuple:
-        return (_stage_order.get(stage_name, 99), stage_name)
-    # Timings are strings like "0 to 5 days", "10 to 15 days". Sort
-    # by the leading integer so 5-10 comes before 10-15.
     def _timing_sort_key(timing_name: str) -> tuple:
         import re as _re
         m = _re.match(r"\s*(\d+)", timing_name)
@@ -615,17 +634,11 @@ async def cp_get_library_for_crop(
     def _flatten():
         out = []
         for p in problems.values():
-            stages_sorted = sorted(
-                p["stages"].values(), key=lambda s: _stage_sort_key(s["stage"]),
+            timings_sorted = sorted(
+                p["timings"].values(),
+                key=lambda t: _timing_sort_key(t["timing"]),
             )
-            stages_list = []
-            for s in stages_sorted:
-                timings_sorted = sorted(
-                    s["timings"].values(),
-                    key=lambda t: _timing_sort_key(t["timing"]),
-                )
-                stages_list.append({"stage": s["stage"], "timings": timings_sorted})
-            out.append({"name": p["name"], "stages": stages_list})
+            out.append({"name": p["name"], "timings": timings_sorted})
         return out
 
     return {
