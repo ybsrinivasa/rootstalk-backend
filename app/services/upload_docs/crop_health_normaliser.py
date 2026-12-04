@@ -254,6 +254,21 @@ def _fuzzy_match(
     return scored[:top_n]
 
 
+# Common ITK ingredients the SE community uses routinely but that
+# Cosh's itk_data catalog doesn't carry yet. Matched locally so the
+# report doesn't flag them as gaps; downstream composer will still
+# store them as free-text (no cosh_ref) and SE can manually add to
+# Cosh via a parallel request. Extend as new well-known ITKs appear.
+# Case-insensitive match; normalised against `_trim` output.
+# User call 2026-12-04: "Hing (= asafoetida) and Turmeric should be
+# treated as jaggery" — add aliases + common companion items.
+_LOCAL_COMMON_NAME_ALLOWLIST = frozenset({
+    "hing", "asafoetida", "asafetida",
+    "turmeric",
+    "jaggery",
+})
+
+
 def _combo_match(needle: str, catalog_lower: dict[str, str]) -> bool:
     """Combo-pesticide tolerant match. Library carries bare combo
     names like "Famoxadone + Cymoxanil"; Cosh's common_names_of_inputs
@@ -952,6 +967,14 @@ def _cosh_match(
                 # match the library's bare "Famoxadone + Cymoxanil".
                 # Credits the row as matched for the report and the
                 # downstream composer's lookups.
+                matched += 1
+                p["_notes"].append(f"{col}: matched")
+            elif (col == COL_COMMON_NAME
+                  and v.strip().lower() in _LOCAL_COMMON_NAME_ALLOWLIST):
+                # Common ITK ingredients not in Cosh's itk_data yet —
+                # accepted as matched locally so the report stays clean.
+                # Add to Cosh when possible; this allowlist is the
+                # short-term workaround.
                 matched += 1
                 p["_notes"].append(f"{col}: matched")
             else:
