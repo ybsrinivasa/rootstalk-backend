@@ -42,6 +42,7 @@ from app.modules.advisory.models import (
 )
 from app.modules.sync.models import CoshCoreItem
 from app.modules.upload_docs.models import SpecificProblemPractice
+from app.services.practice_taxonomy import TAXONOMY
 
 
 # Map library L0 string → Practice.l0_type enum value.
@@ -50,6 +51,67 @@ _L0_MAP = {
     "Non-Input": PracticeL0.NON_INPUT,
     "General Information": PracticeL0.INSTRUCTION,
 }
+
+
+def _resolve_taxonomy_id(label: Optional[str], candidate_ids: list[str]) -> Optional[str]:
+    """Map a library's free-text L1/L2 label to the corresponding
+    canonical taxonomy id (UPPER_SNAKE_CASE) used by the SP edit
+    modal's dropdown. Returns None if no match — caller stores NULL,
+    which keeps the practice saveable but makes the modal's L1/L2
+    dropdown show "pick L1/L2" placeholder until the user resolves
+    manually.
+
+    Matching tolerates:
+      - Case: "Pesticides" vs "PESTICIDES"
+      - Spaces → underscores: "Chemical Pesticides" → "CHEMICAL_PESTICIDES"
+      - Plural ↔ singular: library's "Pesticides" (L1) matches
+        taxonomy's "PESTICIDE" (singular L1); library's "ITK" matches
+        taxonomy's "ITKS".
+
+    Discovered 2026-12-04 — composer was writing library label text
+    directly, breaking the Edit Practice modal's pre-fill (it does a
+    strict id equality check against the taxonomy).
+    """
+    if not label:
+        return None
+    needle = label.strip().upper().replace(" ", "_").replace("-", "_")
+    # Exact match first.
+    if needle in candidate_ids:
+        return needle
+    # Singular ↔ plural drift.
+    if needle.endswith("S") and needle[:-1] in candidate_ids:
+        return needle[:-1]
+    if (needle + "S") in candidate_ids:
+        return needle + "S"
+    return None
+
+
+def _resolve_l1_l2(
+    l0_enum: PracticeL0, l1_label: Optional[str], l2_label: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve library L1 + L2 labels to the canonical taxonomy IDs.
+    Scoped by L0 so we don't match (say) a PESTICIDE L2 under a
+    NON_INPUT L0. L2 candidates further scoped by resolved L1.
+
+    Fallback: if the resolved L0's taxonomy has only ONE L1 choice
+    (today: INSTRUCTION's GENERAL), use it even when the library's
+    label text doesn't textually match. Same single-child rule for
+    L2. Covers the INSTRUCTION case where library rows say
+    "Information / Information" but taxonomy says "GENERAL /
+    GENERAL_INSTRUCTIONS".
+    """
+    l0_key = l0_enum.value  # "INPUT" | "NON_INPUT" | "INSTRUCTION" | "MEDIA"
+    l1_candidates = list(TAXONOMY.get(l0_key, {}).keys())
+    l1_id = _resolve_taxonomy_id(l1_label, l1_candidates)
+    if l1_id is None and len(l1_candidates) == 1:
+        l1_id = l1_candidates[0]
+    if l1_id is None:
+        return (None, None)
+    l2_candidates = TAXONOMY[l0_key][l1_id]
+    l2_id = _resolve_taxonomy_id(l2_label, l2_candidates)
+    if l2_id is None and len(l2_candidates) == 1:
+        l2_id = l2_candidates[0]
+    return (l1_id, l2_id)
 
 
 # "0 to 5 days" → (0, 5). "10 to 15 days" → (10, 15). None if unparseable.
@@ -277,11 +339,14 @@ async def compose_recommendations_from_library(
                 if lib is None:
                     continue
                 l0 = _L0_MAP.get(lib.l0 or "", PracticeL0.INPUT)
+                # Map library's label text → canonical taxonomy IDs so
+                # the SP edit modal can pre-fill the L1/L2 dropdowns.
+                l1_id, l2_id = _resolve_l1_l2(l0, lib.l1, lib.l2)
                 practice = Practice(
                     timeline_id=tl.id,
                     l0_type=l0,
-                    l1_type=lib.l1,
-                    l2_type=lib.l2,
+                    l1_type=l1_id,
+                    l2_type=l2_id,
                     display_order=order,
                 )
                 db.add(practice)
