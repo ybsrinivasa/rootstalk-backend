@@ -43,7 +43,7 @@ from app.modules.advisory.models import (
 from app.modules.sync.models import CoshCoreItem
 from app.modules.upload_docs.models import SpecificProblemPractice
 from app.services.cosh_options_view import (
-    list_ai_concentrations, list_formulations,
+    list_ai_concentrations, list_common_names_for_l2, list_formulations,
 )
 from app.services.l2_element_rules import L2_ELEMENT_RULES
 from app.services.practice_taxonomy import TAXONOMY
@@ -195,6 +195,80 @@ async def _build_cosh_lookups(db: AsyncSession) -> dict[str, dict[str, str]]:
     }
 
 
+async def _build_l2_common_name_lookup(
+    db: AsyncSession, l2_types: set[str],
+) -> dict[str, list[dict]]:
+    """For each L2 type, return the actual eligibility-list of
+    common_names that this L2's dropdown shows. Needed because some
+    L2s (BOTANICAL_PESTICIDES, MICROBIAL_PESTICIDES, etc.) don't
+    carry the bare common_name — they only list variants like
+    'Azadirachtin 1 EC', 'Azadirachtin 0.03 EC', ... Composing with
+    the bare cosh_ref produces an empty dropdown even though the
+    name clearly exists in Cosh.
+    """
+    out: dict[str, list[dict]] = {}
+    for l2 in l2_types:
+        if not l2:
+            continue
+        try:
+            opts = await list_common_names_for_l2(db, l2_type=l2)
+        except Exception:
+            opts = []
+        out[l2] = opts
+    return out
+
+
+def _resolve_common_name_for_l2(
+    l2_options: list[dict],
+    common_name_text: str,
+    ai_text: Optional[str],
+    formulation_text: Optional[str],
+    bare_cosh_id: Optional[str],
+) -> Optional[str]:
+    """Pick the best cosh_id from the L2's eligibility list for the
+    SA library row's (common_name, AI, formulation) triplet.
+
+    Strategy:
+      1. If the bare cosh_id is in the eligibility list, use it (works
+         for L2s like CHEMICAL_PESTICIDES where the bare name IS the
+         eligibility entry).
+      2. Otherwise try to match a variant constructed from
+         "{common_name} {ai} {formulation}" (e.g. "Azadirachtin 1 EC").
+      3. If that doesn't match exactly, fall back to the first variant
+         whose name starts with the common_name AND contains both the
+         AI token and the formulation token.
+      4. Otherwise None.
+    """
+    if not l2_options:
+        return None
+    opt_by_id = {o["cosh_id"]: o for o in l2_options}
+    # (1) Bare passes eligibility?
+    if bare_cosh_id and bare_cosh_id in opt_by_id:
+        return bare_cosh_id
+
+    cn_lower = common_name_text.strip().lower()
+    ai_lower = (ai_text or "").strip().lower()
+    form_lower = (formulation_text or "").strip().lower()
+
+    # (2) Exact "Name AI Formulation" construction.
+    if ai_lower and form_lower:
+        needle = f"{cn_lower} {ai_lower} {form_lower}"
+        for o in l2_options:
+            if (o.get("name") or "").strip().lower() == needle:
+                return o["cosh_id"]
+
+    # (3) Partial match — name startswith common_name AND contains
+    # both AI and formulation tokens.
+    if ai_lower and form_lower:
+        for o in l2_options:
+            name = (o.get("name") or "").strip().lower()
+            if name.startswith(cn_lower) and ai_lower in name and form_lower in name:
+                return o["cosh_id"]
+
+    # (4) No luck.
+    return None
+
+
 async def _build_ai_lookup_for_common_names(
     db: AsyncSession,
     common_name_cosh_ids: set[str],
@@ -260,6 +334,7 @@ def _make_elements_for_practice(
     l2_id: Optional[str],
     cosh_lookups: dict[str, dict[str, str]],
     ai_lookup: dict[tuple[str, str], str],
+    l2_common_name_options: list[dict],
 ) -> list[Element]:
     """Build Element rows from a library practice, mapped to the
     canonical element_type names the L2 spec expects.
@@ -331,8 +406,21 @@ def _make_elements_for_practice(
             add("ITK_NAME", lib.common_name_of_input,
                 cosh_ref=lookup("itk_name", lib.common_name_of_input))
         else:
-            add("COMMON_NAME", lib.common_name_of_input,
-                cosh_ref=lookup("common_name", lib.common_name_of_input))
+            # Prefer the L2 eligibility list over the flat common_name
+            # lookup: some L2s (BOTANICAL/MICROBIAL pesticides) carry
+            # variant-named entries ("Azadirachtin 1 EC") rather than
+            # bare common_names, and the bare cosh_ref would render as
+            # a blank dropdown. _resolve_common_name_for_l2 picks the
+            # variant matching the row's AI + formulation.
+            bare_id = lookup("common_name", lib.common_name_of_input)
+            cn_ref = _resolve_common_name_for_l2(
+                l2_common_name_options,
+                lib.common_name_of_input,
+                lib.ai_concentration,
+                lib.formulation_type,
+                bare_id,
+            ) or bare_id
+            add("COMMON_NAME", lib.common_name_of_input, cosh_ref=cn_ref)
 
     # ── AI concentration. Scoped per common_name — look up the
     # cosh_id via ai_lookup keyed on (common_name_cosh_id, ai_text).
@@ -454,6 +542,20 @@ async def compose_recommendations_from_library(
     # the dropdowns would render blank at edit time.
     cosh_lookups = await _build_cosh_lookups(db)
 
+    # Per-L2 common-name eligibility list. Some L2s (BOTANICAL_PESTICIDES,
+    # MICROBIAL_PESTICIDES) carry variant-named common_names like
+    # "Azadirachtin 1 EC" rather than the bare "Azadirachtin" — the
+    # dropdown only shows variants. We need to pick the variant
+    # matching the library row's AI + formulation at compose time or
+    # the modal's Common Name dropdown renders blank.
+    l2_types_needed: set[str] = set()
+    for lib in lib_by_id.values():
+        l0 = _L0_MAP.get(lib.l0 or "", PracticeL0.INPUT)
+        _, l2_id = _resolve_l1_l2(l0, lib.l1, lib.l2)
+        if l2_id:
+            l2_types_needed.add(l2_id)
+    l2_cn_lookup = await _build_l2_common_name_lookup(db, l2_types_needed)
+
     # AI concentrations are scoped per common_name. Collect every
     # distinct common_name we're going to need, then batch-call the
     # cascade once per name. Avoids the modal's AI ↔ Formulation
@@ -569,6 +671,7 @@ async def compose_recommendations_from_library(
                 await db.flush()
                 for el in _make_elements_for_practice(
                     lib, l2_id, cosh_lookups, ai_lookup,
+                    l2_cn_lookup.get(l2_id or "", []) if l2_id else [],
                 ):
                     el.practice_id = practice.id
                     db.add(el)
