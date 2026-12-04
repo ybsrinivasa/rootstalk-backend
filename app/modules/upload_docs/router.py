@@ -33,6 +33,9 @@ from app.services.upload_docs.crop_health_normaliser import (
 from app.services.upload_docs.library_importer import (
     _rebuild_library_for_crop,
 )
+from app.services.upload_docs.sp_composer import (
+    compose_recommendations_from_library,
+)
 
 router = APIRouter(tags=["Upload Documents"])
 
@@ -632,6 +635,73 @@ async def cp_get_library_for_crop(
         },
         "problems": _flatten(),
     }
+
+
+from pydantic import BaseModel
+
+
+class _ComposeTiming(BaseModel):
+    timing: str
+    practice_ids: list[str]
+
+
+class _ComposeStage(BaseModel):
+    stage: str
+    timings: list[_ComposeTiming]
+
+
+class _ComposeProblem(BaseModel):
+    problem_name: str
+    stages: list[_ComposeStage]
+
+
+class _ComposePayload(BaseModel):
+    crop_cosh_id: str
+    problems: list[_ComposeProblem]
+
+
+@router.post("/client/{client_id}/advisory-library/compose", status_code=201)
+async def cp_compose_from_library(
+    client_id: str,
+    payload: _ComposePayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Write selected library practices into DRAFT SpRecommendations.
+
+    One SpRecommendation per problem that resolves against Cosh
+    `biological_names`. Problems that don't resolve are returned in
+    `unresolved_problems` so the UI can surface them — the write for
+    other problems still succeeds (partial success, not all-or-nothing,
+    because unresolved problems may be fixed by a Cosh update later
+    without the user needing to redo the whole selection).
+    """
+    # Edit-scope gate — same roles that can author SP today.
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+
+    # Resolve the crop name once for the problem-name lookup.
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    name_by_id = await resolve_names_by_cosh_id(db, [payload.crop_cosh_id], "en")
+    crop_name_en = name_by_id.get(payload.crop_cosh_id)
+    if not crop_name_en:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "crop_not_found",
+                "message": "Could not resolve the crop's English name from Cosh.",
+            },
+        )
+
+    result = await compose_recommendations_from_library(
+        db,
+        client_id=client_id,
+        crop_cosh_id=payload.crop_cosh_id,
+        crop_name_en=crop_name_en,
+        problems=[p.model_dump() for p in payload.problems],
+    )
+    await db.commit()
+    return result
 
 
 def _practice_out(r: SpecificProblemPractice) -> dict:
