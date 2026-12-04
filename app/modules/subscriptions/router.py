@@ -9440,15 +9440,22 @@ async def get_practice_brands_author(
     only. Empty brand list surfaces as-is — that IS the actionable
     feedback ("nothing for this chemistry, please add").
     """
-    from app.modules.advisory.models import Practice, Package, Timeline
+    from app.modules.advisory.models import (
+        Practice, Package, Timeline, SPRecommendation, PGRecommendation,
+    )
     from app.modules.advisory.router import (
         _assert_sa_or_cm, _assert_can_view_client_advisory,
     )
     from app.services.bl07_brand_options import get_brand_options
     from fastapi import HTTPException
 
-    # Practice → Timeline → Package → client_id. Practice itself has no
-    # direct package_id; the FK chain goes via Timeline.
+    # Practice → Timeline → polymorphic parent → client_id.
+    # Timeline is UCAT-polymorphic (Batch 39O): exactly one of
+    # package_id / sp_recommendation_id / pg_recommendation_id /
+    # standard_response_id is set. Pre-2026-12-04 this endpoint only
+    # handled Package — SP/PG/SR practices 404'd with "Package not
+    # found". Phase 3's Advisory Library lands users in SP flows
+    # where they need Brands too.
     practice = (await db.execute(
         select(Practice).where(Practice.id == practice_id)
     )).scalar_one_or_none()
@@ -9459,28 +9466,58 @@ async def get_practice_brands_author(
     )).scalar_one_or_none()
     if timeline is None:
         raise HTTPException(status_code=404, detail="Timeline not found")
-    package = (await db.execute(
-        select(Package).where(Package.id == timeline.package_id)
-    )).scalar_one_or_none()
-    if package is None:
-        raise HTTPException(status_code=404, detail="Package not found")
+
+    # Resolve parent → client_id for the auth check.
+    parent_client_id: Optional[str] = None
+    if timeline.package_id:
+        package = (await db.execute(
+            select(Package).where(Package.id == timeline.package_id)
+        )).scalar_one_or_none()
+        if package is None:
+            raise HTTPException(status_code=404, detail="Package not found")
+        parent_client_id = package.client_id
+    elif timeline.sp_recommendation_id:
+        sp = (await db.execute(
+            select(SPRecommendation).where(
+                SPRecommendation.id == timeline.sp_recommendation_id,
+            )
+        )).scalar_one_or_none()
+        if sp is None:
+            raise HTTPException(
+                status_code=404, detail="SP recommendation not found",
+            )
+        parent_client_id = sp.client_id
+    elif timeline.pg_recommendation_id:
+        pg = (await db.execute(
+            select(PGRecommendation).where(
+                PGRecommendation.id == timeline.pg_recommendation_id,
+            )
+        )).scalar_one_or_none()
+        if pg is None:
+            raise HTTPException(
+                status_code=404, detail="PG recommendation not found",
+            )
+        parent_client_id = pg.client_id
+    else:
+        # standard_response_id or dangling Timeline — allow SA/CM only.
+        parent_client_id = None
 
     # Auth: try SA/CM first (universal). If that fails, fall through
-    # to client-scoped SE/CA/CM-EDIT check when the package has a
-    # client. Global packages (client_id=NULL) allow SA/CM only.
+    # to client-scoped SE/CA/CM-EDIT check when the parent has a
+    # client. Global / parentless practices allow SA/CM only.
     is_sa_or_cm = True
     try:
         await _assert_sa_or_cm(db, current_user)
     except HTTPException:
         is_sa_or_cm = False
     if not is_sa_or_cm:
-        if not package.client_id:
+        if not parent_client_id:
             raise HTTPException(
                 status_code=403,
                 detail={"code": "practice_brands_forbidden"},
             )
         await _assert_can_view_client_advisory(
-            db, current_user.id, package.client_id,
+            db, current_user.id, parent_client_id,
         )
 
     # Reuse the dealer-side query. SE users have no DealerRelationships,
