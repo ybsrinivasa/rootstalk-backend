@@ -207,64 +207,101 @@ async def _build_relations_for_timeline(
     """Materialise OR / AND Relations from the library rows' or_group /
     and_group ints, mapping each Practice's `relation_id` + `relation_role`.
 
-    Earlier Phase 3 pivot dropped relations on compose because the
-    then-current design collapsed across stages — leaving OR groups
-    ambiguous. After hiding the stage axis entirely (2026-12-04), the
-    library returns ONE representative per (problem, timing, signature),
-    so the surviving OR/AND group memberships ARE unambiguous and
-    should round-trip into the SpRecommendation.
+    SE convention (settled Phase 1, confirmed again 2026-12-04):
+      - OR GROUP: sequential ordinal within a RUN. A run of consecutive
+        rows (in source-row order within a timing) with or_group values
+        1, 2, 3, ..., N forms ONE OR group of N alternative members.
+        or_group=0 (or blank) terminates a run; or_group=1 after a
+        higher value implicitly ends the previous run and starts a
+        new one. Each number is the member's ordinal, NOT a group ID.
+      - AND GROUP: same number = same AND bundle (group ID semantics,
+        NOT ordinal). Can coexist with an OR context ("combo-alternative"
+        pattern: BT and Jaggery both OR=1 AND=1 means they're one
+        combo as alternative 1 of an OR group).
 
-    `practice_meta` shape, one entry per Practice just created for
-    this timeline:
-        {"practice": Practice, "or_group": int, "and_group": int}
+    My first-cut relation code grouped by or_group NUMBER as if it
+    were a group ID → Propineb (or=1) and Copper Oxychloride (or=2)
+    at Anthracnose 5-10 days got filed as two separate degenerate
+    groups of one, neither becoming a Relation. Fixed here by
+    walking runs.
 
-    Encoding (per app/services/relations.py — "PART_n__OPT_m__POS_p"):
-      - OR group with k simple alternatives (each stands alone):
-          PART_1, OPT_1..k, POS_1 each
-      - OR group with a combo-alternative (BT+Jaggery as one option,
-        Spinosad as another): members sharing an and_group under the
-        same or_group collapse into ONE option with POS_1..N
-      - Pure AND bundle (and_group>=1 without a shared OR group):
-        one Relation(AND), PART_1, OPT_1, POS_1..N
+    `practice_meta` is in the frontend's practice_ids order, which
+    reflects the library backend's (problem, timing, stage_rank,
+    source_row) ordering — so after dedup the surviving reps are in
+    the right order for run detection.
 
-    Degenerate groups (single member) are skipped — a "pick one of
-    one" or "apply one together" contributes no information.
+    Role encoding per app/services/relations.py — PART_n__OPT_m__POS_p.
     """
-    # Partition practices by or_group / and_group.
-    or_groups: dict[int, list[dict]] = defaultdict(list)
-    and_only: dict[int, list[dict]] = defaultdict(list)
+    def _ag_of(m: dict) -> int:
+        try:
+            return int(m.get("and_group") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _og_of(m: dict) -> int:
+        try:
+            return int(m.get("or_group") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    # Walk in order, extract OR runs. A run is a maximal sequence of
+    # consecutive members whose or_group is 1, 2, 3, ..., N.
+    runs: list[list[dict]] = []
+    current: list[dict] = []
+    expected = 1
     for m in practice_meta:
-        og = int(m.get("or_group") or 0)
-        ag = int(m.get("and_group") or 0)
-        if og >= 1:
-            or_groups[og].append(m)
-        elif ag >= 1:
-            and_only[ag].append(m)
+        og = _og_of(m)
+        if og == 0:
+            # Terminator.
+            if current:
+                runs.append(current); current = []; expected = 1
+            continue
+        if og == 1 and current:
+            # Reset to 1 after any prior value → close previous run,
+            # start fresh with this as the new run's first member.
+            runs.append(current); current = []; expected = 1
+        if og == expected:
+            current.append(m)
+            expected += 1
+        else:
+            # Broken sequence (gap / dup / decrease). Close whatever
+            # we have; treat this row as standalone for now.
+            if current:
+                runs.append(current); current = []; expected = 1
+    if current:
+        runs.append(current)
 
-    # ── OR relations (possibly with nested AND combo-options)
-    for og, members in or_groups.items():
-        # Group by and_group WITHIN this OR. and_group=0 members are
-        # each their own option; and_group>=1 members pool into one
-        # option per distinct and_group.
-        by_and: dict[int, list[dict]] = defaultdict(list)
-        for m in members:
-            ag = int(m.get("and_group") or 0)
-            by_and[ag].append(m)
+    # Track which practices are "claimed" by an OR relation so pure
+    # AND bundles only cover the remainder.
+    or_claimed_ids: set[str] = set()
 
+    for run in runs:
+        if len(run) < 2:
+            # Degenerate — one alt with no partners. Caller decided
+            # earlier (Phase 1) that or_group=1 alone should've been
+            # or_group=0; we don't create a relation, just let it
+            # render as a standalone practice.
+            continue
+
+        # Within the run, AND-bundle members (same and_group ≥ 1)
+        # collapse into a single option. and_group=0 members each
+        # stand as their own option. Order of options follows first
+        # appearance of each distinct and_group / each standalone.
         options: list[list[dict]] = []
-        for ag, pool in by_and.items():
-            if ag == 0:
-                # Each practice is its own option.
-                for m in pool:
-                    options.append([m])
+        and_to_opt_idx: dict[int, int] = {}
+        for m in run:
+            ag = _ag_of(m)
+            if ag >= 1 and ag in and_to_opt_idx:
+                options[and_to_opt_idx[ag]].append(m)
             else:
-                # AND-bundle members fold into a single option with
-                # multiple positions.
-                options.append(pool)
+                options.append([m])
+                if ag >= 1:
+                    and_to_opt_idx[ag] = len(options) - 1
 
         if len(options) < 2:
-            # OR with one option = degenerate (user picked only one
-            # alternative). Not worth a Relation row.
+            # The whole run turned out to be one AND bundle — not
+            # really an OR relation, more a pure AND. Skip here;
+            # the pure-AND pass below will catch it.
             continue
 
         rel = Relation(
@@ -280,11 +317,20 @@ async def _build_relations_for_timeline(
                 m["practice"].relation_role = encode_role(
                     part=1, option=opt_idx, position=pos_idx,
                 )
+                or_claimed_ids.add(m["practice"].id)
 
-    # ── Pure AND relations (and_group with no OR partner)
-    for ag, members in and_only.items():
+    # Pure AND relations: members with and_group ≥ 1 that aren't
+    # already captured by an OR relation. Grouped by and_group
+    # number (ID semantics).
+    and_groups: dict[int, list[dict]] = defaultdict(list)
+    for m in practice_meta:
+        ag = _ag_of(m)
+        if ag >= 1 and m["practice"].id not in or_claimed_ids:
+            and_groups[ag].append(m)
+
+    for ag, members in and_groups.items():
         if len(members) < 2:
-            continue  # AND of one = just one practice, no bundle
+            continue
         rel = Relation(
             timeline_id=timeline_id,
             relation_type=RelationType.AND,
