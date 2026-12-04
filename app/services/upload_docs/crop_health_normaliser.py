@@ -254,6 +254,67 @@ def _fuzzy_match(
     return scored[:top_n]
 
 
+def _combo_match(needle: str, catalog_lower: dict[str, str]) -> bool:
+    """Combo-pesticide tolerant match. Library carries bare combo
+    names like "Famoxadone + Cymoxanil"; Cosh's common_names_of_inputs
+    decorates them with AI% and formulation ("Famoxadone 16.6% +
+    Cymoxanil 22.1% SC"). Exact lowercase match fails even though the
+    chemistry is the same.
+
+    Rule: if the needle contains "+", split into chemical names
+    (strip AI/percent/formulation tokens off each), then check for
+    any catalog entry where EVERY needle chemical appears as a
+    word-boundary token in order. Order-preserving to avoid false
+    positives like "Mancozeb + Metalaxyl" → matching "Metalaxyl +
+    Mancozeb". Case-insensitive.
+    """
+    if "+" not in needle:
+        return False
+    # Extract bare chemical names from the needle: split on "+",
+    # strip each, drop AI% suffixes if the user already put them
+    # there (unlikely but defensive).
+    parts = [p.strip().lower() for p in needle.split("+")]
+    parts = [p for p in parts if p]  # drop empties
+    if len(parts) < 2:
+        return False
+    # Strip any trailing numbers/percent off each part so "Famoxadone
+    # 16.6" normalises to "famoxadone". Keeps the match robust whether
+    # the library row carries AI% or not.
+    def _bare(p: str) -> str:
+        toks = p.split()
+        bare_toks = []
+        for t in toks:
+            # Drop pure number tokens and %-ended tokens.
+            if t.replace(".", "").replace("%", "").isdigit():
+                continue
+            if t.endswith("%") and t[:-1].replace(".", "").isdigit():
+                continue
+            bare_toks.append(t)
+        return " ".join(bare_toks).strip()
+
+    bare_parts = [_bare(p) for p in parts]
+    bare_parts = [p for p in bare_parts if p]
+    if len(bare_parts) < 2:
+        return False
+
+    # Scan catalog for an entry containing all bare_parts in order.
+    import re as _re
+    for key in catalog_lower:
+        pos = 0
+        ok = True
+        for bp in bare_parts:
+            # Word-boundary find to avoid partial token matches
+            # ("mancozeb" inside "mancozeb-foo").
+            m = _re.search(r"\b" + _re.escape(bp) + r"\b", key[pos:])
+            if not m:
+                ok = False
+                break
+            pos += m.end()
+        if ok:
+            return True
+    return False
+
+
 # ── Auto-correction helpers ─────────────────────────────────────────
 
 def _trim(s: Any) -> str:
@@ -883,6 +944,14 @@ def _cosh_match(
                 continue
             total_rows_with_value += 1
             if v.lower() in catalog_lower:
+                matched += 1
+                p["_notes"].append(f"{col}: matched")
+            elif _combo_match(v, catalog_lower):
+                # Combo-pesticide tolerance (2026-12-04): Cosh entries
+                # like "Famoxadone 16.6% + Cymoxanil 22.1% SC" should
+                # match the library's bare "Famoxadone + Cymoxanil".
+                # Credits the row as matched for the report and the
+                # downstream composer's lookups.
                 matched += 1
                 p["_notes"].append(f"{col}: matched")
             else:
