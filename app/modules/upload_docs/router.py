@@ -595,14 +595,33 @@ async def cp_get_library_for_crop(
         t = s["timings"].setdefault(timing_key, {"timing": timing_key, "practices": []})
         t["practices"].append(_practice_out(r))
 
-    # Flatten dicts → ordered lists.
+    # Sort keys for life-cycle-correct display.
+    # Stages follow the crop's growth order, not alphabetic.
+    _stage_order = {
+        "SEEDLING": 0, "VEGETATIVE": 1, "REPRODUCTIVE": 2,
+    }
+    def _stage_sort_key(stage_name: str) -> tuple:
+        return (_stage_order.get(stage_name, 99), stage_name)
+    # Timings are strings like "0 to 5 days", "10 to 15 days". Sort
+    # by the leading integer so 5-10 comes before 10-15.
+    def _timing_sort_key(timing_name: str) -> tuple:
+        import re as _re
+        m = _re.match(r"\s*(\d+)", timing_name)
+        return (int(m.group(1)) if m else 10**6, timing_name)
+
     def _flatten():
         out = []
         for p in problems.values():
+            stages_sorted = sorted(
+                p["stages"].values(), key=lambda s: _stage_sort_key(s["stage"]),
+            )
             stages_list = []
-            for s in p["stages"].values():
-                timings_list = list(s["timings"].values())
-                stages_list.append({"stage": s["stage"], "timings": timings_list})
+            for s in stages_sorted:
+                timings_sorted = sorted(
+                    s["timings"].values(),
+                    key=lambda t: _timing_sort_key(t["timing"]),
+                )
+                stages_list.append({"stage": s["stage"], "timings": timings_sorted})
             out.append({"name": p["name"], "stages": stages_list})
         return out
 
