@@ -238,6 +238,15 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
         "Thiamethoxam 1.25% + Fipronil 1.25% + Chlorantraniliprole 0.60% GR",
     "fluxametamide + flonicamid + abamectin":
         "Fluxametamide 5% + Flonicamid 15% + Abamectin 1.5% ME",
+    "pyrifluquinazon + buprofezin":
+        "Pyrifluquinazon 6% + Buprofezin 30% SC",
+    "nitenpyram + pymetrozine":
+        "Nitenpyram 20% + Pymetrozine 60% WG",
+    # Note: "Tetraniliprole + Lambda-cyhalothrin" in CIBRC is already
+    # in the post-substring form (CIBRC happens to use the Cosh
+    # hyphenation here); exact alias just decorates it.
+    "tetraniliprole + lambda-cyhalothrin":
+        "Tetraniliprole 16% + Lambda-cyhalothrin 10% OD",
     # ── Known no-commercial-brand (DO NOT alias, DO NOT delete)
     # Some CIBRC-registered label-claim combos have no commercial
     # product in the market, so Cosh doesn't catalogue them — the
