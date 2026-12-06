@@ -236,6 +236,8 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     # after Isoprothiolane+Fipronil).
     "chlorantraniliprole + thiamethoxam + fipronil":
         "Thiamethoxam 1.25% + Fipronil 1.25% + Chlorantraniliprole 0.60% GR",
+    "fluxametamide + flonicamid + abamectin":
+        "Fluxametamide 5% + Flonicamid 15% + Abamectin 1.5% ME",
     # ── Known no-commercial-brand (DO NOT alias, DO NOT delete)
     # Some CIBRC-registered label-claim combos have no commercial
     # product in the market, so Cosh doesn't catalogue them — the
