@@ -149,6 +149,21 @@ _CROP_ALIASES: dict[str, str] = {
 }
 
 
+# ── Dosage unit alias map ────────────────────────────────────────────
+# CIBRC appends "of water" / uses per-tree, per-sucker — Cosh's
+# canonical forms drop the "of water" suffix and use "/plant" for
+# any per-plant scope. Applied to both a.i. Dosage Unit and
+# Formulation Dosage Unit columns during row auto-correction.
+# Case-insensitive match on the trimmed value.
+_DOSAGE_UNIT_ALIASES: dict[str, str] = {
+    "ml/l of water": "ml/L",
+    "g/l of water": "g/L",
+    "g/tree": "g/plant",
+    "ml/tree": "ml/plant",
+    "g/sucker": "g/plant",
+}
+
+
 # ── Pest alias / expansion map ───────────────────────────────────────
 # CIBRC's pest names drift from Cosh's biological_names catalog. Three
 # correction patterns per the SE's audit on 2026-12-06:
@@ -518,6 +533,22 @@ def normalise_cibrc_insecticide_xlsx(
                         "reason": "pest_prefix_followed_crop_alias",
                     })
                     corrected[COL_PEST] = new_pest
+
+        # Dosage unit canonicalisation — strip CIBRC's "of water"
+        # suffixes, map "/tree" and "/sucker" scopes to "/plant".
+        # Applies to both the a.i. Dosage Unit and Formulation Dosage
+        # Unit columns.
+        for du_col in (COL_AI_DOSAGE_UNIT, COL_FORM_DOSAGE_UNIT):
+            raw_du = _trim(corrected.get(du_col))
+            if raw_du:
+                canon_du = _DOSAGE_UNIT_ALIASES.get(raw_du.lower())
+                if canon_du and canon_du != raw_du:
+                    auto_corrections.append({
+                        "row": row_idx, "field": du_col,
+                        "from": raw_du, "to": canon_du,
+                        "reason": "dosage_unit_alias",
+                    })
+                    corrected[du_col] = canon_du
 
         # Pest-name alias + expansion (after crop-prefix rewrite so
         # suffix extraction uses the canonical crop). May yield
