@@ -185,6 +185,10 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
         "Fipronil 5% + Isoprothiolane 28% EC",
     "chlorpyriphos + alphacypermethrin":
         "Chlorpyriphos 16% + Alphacypermethrin 1% EC",
+    "bifenthrin + thiamethoxam":
+        "Bifenthrin 10% + Thiamethoxam 5% SE",
+    "beta-cyfluthrin + imidacloprid":
+        "Beta-cyfluthrin 8.49% + Imidacloprid 19.81% OD",
 }
 
 
