@@ -229,6 +229,18 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     # (lowercase 'b'). Lower-cased key handles that.
     "cartap hydrochloride + emamectin benzoate":
         "Cartap Hydrochloride 7.5% + Emamectin Benzoate 0.25% GR",
+    "cartap hydrochloride + buprofezin":
+        "Cartap Hydrochloride 50% + Buprofezin 10% WP",
+    # ── Known no-commercial-brand (DO NOT alias, DO NOT delete)
+    # Some CIBRC-registered label-claim combos have no commercial
+    # product in the market, so Cosh doesn't catalogue them — the
+    # Cosh Common Name match will stay unmatched for these and
+    # that's correct. Documenting them here so future audits of
+    # unmatched entries don't waste time looking for an alias.
+    # User call 2026-12-06:
+    #   - "Lambda-cyhalothrin + Lufenuron" (3 rows post-substring
+    #     normalisation from "Lambda cyhalothrin + Lufenuron") —
+    #     no commercial brand.
 }
 
 
