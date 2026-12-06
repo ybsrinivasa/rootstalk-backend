@@ -147,6 +147,145 @@ _CROP_ALIASES: dict[str, str] = {
 }
 
 
+# ── Pest alias / expansion map ───────────────────────────────────────
+# CIBRC's pest names drift from Cosh's biological_names catalog. Three
+# correction patterns per the SE's audit on 2026-12-06:
+#   (1) Scoped rename — one CIBRC pest → one Cosh canonical, scoped by
+#       crop (same "Jassid" might mean different pest in a different
+#       crop; be explicit).
+#   (2) Global rename — the renaming applies regardless of crop
+#       (e.g. "Jassids" → "Leaf hoppers" everywhere).
+#   (3) One-to-many expansion — CIBRC lumps several pests into one row
+#       ("Cotton - bollworms"); Cosh wants each separately. We
+#       duplicate the input row, one output per expanded pest,
+#       preserving every other column verbatim.
+#
+# Extend any of these three as new CIBRC drift surfaces.
+# Keys are lowercased + trimmed with trailing punctuation stripped so
+# messy variants like "Fruit borer -" collapse to the canonical bucket.
+
+# (1) Scoped rename: (crop_canonical_lower, raw_pest_suffix_key) →
+#     canonical pest suffix.
+_PEST_ALIASES: dict[tuple[str, str], str] = {
+    # ── Rice family (user audit 2026-12-06)
+    ("rice", "yellow stem borer"): "Stem borer",
+    ("rice", "brown plant hopper"): "Plant Hopper/Brown Plant Hopper",
+    ("rice", "green leaf hopper"): "Leaf hopper",
+    ("rice", "plant"): "Plant Hopper",       # observed truncated spelling
+    ("rice", "hoppers"): "Leaf hopper",      # observed truncated spelling
+    # ── Brinjal — 7 variants all mean Shoot and Fruit Borer
+    ("brinjal", "fruit"): "Shoot and Fruit Borer",
+    ("brinjal", "fruit borer"): "Shoot and Fruit Borer",
+    ("brinjal", "fruit and"): "Shoot and Fruit Borer",
+    ("brinjal", "shoot"): "Shoot and Fruit Borer",
+    ("brinjal", "shoot borer"): "Shoot and Fruit Borer",
+    ("brinjal", "shoot and fruit borer"): "Shoot and Fruit Borer",
+    # ── Cotton pluralisation
+    ("cotton", "aphids"): "Aphid",
+}
+
+# (2) Global rename: raw suffix key → canonical suffix, regardless of crop.
+_PEST_ALIASES_GLOBAL: dict[str, str] = {
+    "jassid": "Leaf hopper",
+    "jassids": "Leaf hoppers",
+}
+
+# (3) One → many expansion: (crop_canonical_lower, raw_pest_suffix_key)
+#     → list of canonical pest suffixes. One input row becomes len(list)
+#     output rows.
+_PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
+    ("cotton", "bollworms"): [
+        "American Bollworm",
+        "Pink Bollworm",
+        "Spiny Bollworm",
+        "Spotted Bollworm",
+    ],
+    ("cotton", "bollworm"): [
+        "American Bollworm",
+        "Pink Bollworm",
+        "Spiny Bollworm",
+        "Spotted Bollworm",
+    ],
+}
+
+
+def _pest_suffix_key(raw_pest: str, canonical_crop: str) -> Optional[str]:
+    """Extract the pest-name suffix (text after '{crop} - '), lowered
+    and stripped of trailing punctuation. Returns None if the pest
+    name doesn't start with the crop prefix (defensive)."""
+    if not raw_pest or not canonical_crop:
+        return None
+    prefix = f"{canonical_crop} - "
+    if not raw_pest.lower().startswith(prefix.lower()):
+        return None
+    suffix = raw_pest[len(prefix):].strip()
+    # Strip trailing punctuation (seen "Brinjal - Fruit borer -")
+    suffix = re.sub(r"[\s\-,:;]+$", "", suffix)
+    return suffix.lower()
+
+
+def _apply_pest_aliases_and_expand(
+    row: dict, row_idx: int, canonical_crop: str,
+) -> tuple[list[dict], list[dict]]:
+    """Returns (output_rows, auto_correction_records). Normally one
+    output row; MAY return multiple if the pest expands.
+    """
+    raw_pest = _trim(row.get(COL_PEST))
+    suffix_key = _pest_suffix_key(raw_pest, canonical_crop)
+    if suffix_key is None:
+        return ([row], [])
+    crop_key = canonical_crop.strip().lower()
+    corrections: list[dict] = []
+
+    # (3) Expansion first — produces multiple rows.
+    exps = _PEST_EXPANSIONS.get((crop_key, suffix_key))
+    if exps:
+        out: list[dict] = []
+        for exp in exps:
+            new_row = dict(row)
+            new_pest = f"{canonical_crop} - {exp}"
+            new_row[COL_PEST] = new_pest
+            out.append(new_row)
+            corrections.append({
+                "row": row_idx, "field": COL_PEST,
+                "from": raw_pest, "to": new_pest,
+                "reason": "pest_expansion",
+            })
+        return (out, corrections)
+
+    # (1) Scoped rename.
+    scoped = _PEST_ALIASES.get((crop_key, suffix_key))
+    if scoped is not None:
+        new_pest = f"{canonical_crop} - {scoped}"
+        if new_pest != raw_pest:
+            new_row = dict(row)
+            new_row[COL_PEST] = new_pest
+            corrections.append({
+                "row": row_idx, "field": COL_PEST,
+                "from": raw_pest, "to": new_pest,
+                "reason": "pest_alias_scoped",
+            })
+            return ([new_row], corrections)
+        return ([row], [])
+
+    # (2) Global rename.
+    glob = _PEST_ALIASES_GLOBAL.get(suffix_key)
+    if glob is not None:
+        new_pest = f"{canonical_crop} - {glob}"
+        if new_pest != raw_pest:
+            new_row = dict(row)
+            new_row[COL_PEST] = new_pest
+            corrections.append({
+                "row": row_idx, "field": COL_PEST,
+                "from": raw_pest, "to": new_pest,
+                "reason": "pest_alias_global",
+            })
+            return ([new_row], corrections)
+        return ([row], [])
+
+    return ([row], [])
+
+
 def _canonicalise_crop(raw: str) -> tuple[Optional[str], bool]:
     """Returns (canonical_name_or_None, was_rewritten).
     canonical_name_or_None is None if we can't/shouldn't try to map
@@ -368,10 +507,18 @@ def normalise_cibrc_insecticide_xlsx(
                     })
                     corrected[COL_PEST] = new_pest
 
-        # Row-level validation
-        _validate_row(row_idx, corrected, errors, warnings)
+        # Pest-name alias + expansion (after crop-prefix rewrite so
+        # suffix extraction uses the canonical crop). May yield
+        # multiple rows for expansion cases ("bollworms" → 4 rows).
+        expanded_rows, pest_corrections = _apply_pest_aliases_and_expand(
+            corrected, row_idx, _trim(corrected.get(COL_CROP)),
+        )
+        auto_corrections.extend(pest_corrections)
 
-        processed.append({"row": row_idx, "data": corrected, "_notes": []})
+        # Row-level validation + processed-list insertion per expanded row.
+        for expanded in expanded_rows:
+            _validate_row(row_idx, expanded, errors, warnings)
+            processed.append({"row": row_idx, "data": expanded, "_notes": []})
 
     # Cosh match pass
     cosh_match = _cosh_match_report(
