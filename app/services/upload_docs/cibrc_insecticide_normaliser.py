@@ -141,8 +141,10 @@ _CROP_ALIASES: dict[str, str] = {
     "tobacco (nursery)": "Tobacco",
     "tomato nursery": "Tomato",
     "okra (seed treatment)": "Okra",
-    # "Beans" and "Green Pea" are ambiguous — map Green Pea → Pea,
-    # leave bare "Beans" unresolved for user to disambiguate.
+    # Beans → French Bean (user call 2026-12-06 — the SE confirmed
+    # CIBRC's bare "Beans" maps to the French Bean entry in Cosh).
+    "beans": "French Bean",
+    # Green Pea → Pea
     "green pea": "Pea",
 }
 
@@ -180,14 +182,18 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("brinjal", "shoot"): "Shoot and Fruit Borer",
     ("brinjal", "shoot borer"): "Shoot and Fruit Borer",
     ("brinjal", "shoot and fruit borer"): "Shoot and Fruit Borer",
-    # ── Cotton pluralisation
-    ("cotton", "aphids"): "Aphid",
+    # ── Chickpea
+    ("chickpea", "pod borer"): "Pod Borer / Helicoverpa Caterpillar",
+    # Cotton Aphids handled globally — see _PEST_ALIASES_GLOBAL below.
 }
 
 # (2) Global rename: raw suffix key → canonical suffix, regardless of crop.
 _PEST_ALIASES_GLOBAL: dict[str, str] = {
     "jassid": "Leaf hopper",
     "jassids": "Leaf hoppers",
+    # Plural → singular Cosh canonicals (user call 2026-12-06).
+    "aphids": "Aphid",
+    "whiteflies": "Whitefly",
 }
 
 # (3) One → many expansion: (crop_canonical_lower, raw_pest_suffix_key)
@@ -205,6 +211,12 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
         "Pink Bollworm",
         "Spiny Bollworm",
         "Spotted Bollworm",
+    ],
+    # Chilli Mites — Cosh splits into two slash-form entries, one for
+    # spider mites, one for yellow mites.
+    ("chilli", "mites"): [
+        "Mite/Spider Mite",
+        "Mite/Yellow Mite",
     ],
 }
 
