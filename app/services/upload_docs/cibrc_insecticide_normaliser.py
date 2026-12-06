@@ -149,6 +149,45 @@ _CROP_ALIASES: dict[str, str] = {
 }
 
 
+# ── Common Name of Input alias map ───────────────────────────────────
+# CIBRC often writes combo chemistries as bare molecule names
+# ("Acetamiprid + Chlorpyrifos"); Cosh carries them decorated with
+# AI% + formulation ("Acetamiprid 0.4% + Chlorpyrifos 20% EC"). Also
+# covers spelling drift (Ethofenoprox → Etofenprox, Lambda cyhalothrin
+# → Lambda-cyhalothrin) and Cosh's slash-form canonicals
+# (Flumite → Flumite / Flufenzine). User maintains this dict as new
+# CIBRC releases surface more drift.
+_COMMON_NAME_ALIASES: dict[str, str] = {
+    # ── Spelling fixes (user audit 2026-12-06)
+    "ethofenoprox": "Etofenprox",
+    "lambda cyhalothrin": "Lambda-cyhalothrin",
+    # ── Slash-form Cosh canonicals
+    "flumite": "Flumite / Flufenzine",
+    # ── Combo bare → combo decorated. One-to-one mapping; each entry
+    # represents ONE specific CIBRC-registered product (AI% +
+    # formulation uniquely identifies it).
+    "cyantraniliprole + diafenthiuron + diafenthiuron + diafenthiuron":
+        "Cyantraniliprole 7.3% + Diafenthiuron 36.4% SC",
+    # CIBRC spells this "Chlorpyriphos" (ph); user wrote "Chlorpyrifos"
+    # in the alias instruction on 2026-12-06 — likely a slip since the
+    # parallel Alphacypermethrin combo also uses "Chlorpyriphos". Both
+    # the key and value use "ph" for consistency; flip if Cosh
+    # catalogues it differently.
+    "acetamiprid + chlorpyriphos":
+        "Acetamiprid 0.4% + Chlorpyriphos 20% EC",
+    "flubendiamide + kresoxim methyl":
+        "Flubendiamide 7.5% + Kresoxim-methyl 37.5% SC",
+    "flonicamid + fipronil":
+        "Flonicamid 20% + Fipronil 8% SC",
+    # Note: Cosh orders this one Fipronil-first even though CIBRC
+    # lists it Isoprothiolane-first.
+    "isoprothiolane + fipronil":
+        "Fipronil 5% + Isoprothiolane 28% EC",
+    "chlorpyriphos + alphacypermethrin":
+        "Chlorpyriphos 16% + Alphacypermethrin 1% EC",
+}
+
+
 # ── Application method alias map ─────────────────────────────────────
 # CIBRC's application method vocab drifts from Cosh's. Applied during
 # row auto-correction on the Application Method column. Case-insensitive.
@@ -573,6 +612,21 @@ def normalise_cibrc_insecticide_xlsx(
                     "reason": "application_method_alias",
                 })
                 corrected[COL_APPLICATION_METHOD] = canon_am
+
+        # Common Name of Input canonicalisation — CIBRC's bare combo
+        # names ("A + B") → Cosh's decorated form ("A X% + B Y% EC"),
+        # plus spelling/slash-form fixes. Trigger before the Cosh match
+        # pass so exact-string match will hit.
+        raw_cn = _trim(corrected.get(COL_COMMON_NAME))
+        if raw_cn:
+            canon_cn = _COMMON_NAME_ALIASES.get(raw_cn.lower())
+            if canon_cn and canon_cn != raw_cn:
+                auto_corrections.append({
+                    "row": row_idx, "field": COL_COMMON_NAME,
+                    "from": raw_cn, "to": canon_cn,
+                    "reason": "common_name_alias",
+                })
+                corrected[COL_COMMON_NAME] = canon_cn
 
         # Pest-name alias + expansion (after crop-prefix rewrite so
         # suffix extraction uses the canonical crop). May yield
