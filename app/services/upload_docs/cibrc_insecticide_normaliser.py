@@ -231,6 +231,11 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
         "Cartap Hydrochloride 7.5% + Emamectin Benzoate 0.25% GR",
     "cartap hydrochloride + buprofezin":
         "Cartap Hydrochloride 50% + Buprofezin 10% WP",
+    # CIBRC orders this one Chlorantraniliprole-first; Cosh canonical
+    # orders Thiamethoxam-first (second instance of this kind of swap,
+    # after Isoprothiolane+Fipronil).
+    "chlorantraniliprole + thiamethoxam + fipronil":
+        "Thiamethoxam 1.25% + Fipronil 1.25% + Chlorantraniliprole 0.60% GR",
     # ── Known no-commercial-brand (DO NOT alias, DO NOT delete)
     # Some CIBRC-registered label-claim combos have no commercial
     # product in the market, so Cosh doesn't catalogue them — the
