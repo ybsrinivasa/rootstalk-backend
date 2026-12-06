@@ -24,6 +24,7 @@ from app.modules.upload_docs.models import (
     SpecificProblemPractice,
     KNOWN_DOC_TYPES,
     DOC_TYPE_CROP_HEALTH_ADVISORY,
+    DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
     STATUS_UPLOADED,
     STATUS_SUPERSEDED,
 )
@@ -32,6 +33,9 @@ from app.services.upload_docs.crop_health_normaliser import (
 )
 from app.services.upload_docs.library_importer import (
     _rebuild_library_for_crop,
+)
+from app.services.upload_docs.cibrc_insecticide_normaliser import (
+    normalise_cibrc_insecticide_xlsx,
 )
 from app.services.upload_docs.sp_composer import (
     compose_recommendations_from_library,
@@ -305,6 +309,192 @@ async def upload_crop_health_doc(
         uploaded_by_user_id=current_user.id,
         uploaded_at=datetime.now(timezone.utc),
         original_filename=file.filename or "unnamed.xlsx",
+        original_s3_url=orig_res["url"],
+        normalised_s3_url=norm_res["url"],
+        report_json=report,
+        summary_json=report.get("summary", {}),
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return _doc_out(row)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Label Claim · Insecticides — upload / list / history (Phase 4 Slice 1,
+# 2026-12-06).
+#
+# Unlike CROP_HEALTH_ADVISORY (one xlsx per crop), CIBRC Label Claim
+# docs are one master xlsx spanning every crop. So:
+#   - No crop_cosh_id on the upload — it's always NULL on the row
+#   - Supersede semantics key on (doc_type, crop_cosh_id=NULL)
+#   - List endpoint returns at most one current document
+#   - History shows all versions
+#
+# Uses the same `UploadedDocument` table + `_doc_out` serializer +
+# shared publish/unpublish/download endpoints (which are keyed on
+# doc_id and work regardless of doc_type).
+# ═══════════════════════════════════════════════════════════════════════
+
+@router.get("/admin/upload-docs/label-claim-insecticide")
+async def list_label_claim_insecticide_docs(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sa(current_user)
+    rows = (await db.execute(
+        select(UploadedDocument).where(
+            UploadedDocument.doc_type == DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+            UploadedDocument.status == STATUS_UPLOADED,
+        ).order_by(UploadedDocument.uploaded_at.desc())
+    )).scalars().all()
+    return [_doc_out(d) for d in rows]
+
+
+@router.get("/admin/upload-docs/label-claim-insecticide/history")
+async def list_label_claim_insecticide_history(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sa(current_user)
+    rows = (await db.execute(
+        select(UploadedDocument).where(
+            UploadedDocument.doc_type == DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+        ).order_by(desc(UploadedDocument.version))
+    )).scalars().all()
+    return [_doc_out(d) for d in rows]
+
+
+@router.post("/admin/upload-docs/label-claim-insecticide", status_code=201)
+async def upload_label_claim_insecticide(
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Upload a new CIBRC Insecticides Label Claim xlsx.
+
+    Single shot:
+      1. Supersedes the current UPLOADED row for
+         (LABEL_CLAIM_INSECTICIDE, crop=NULL) if any.
+      2. Stores original to S3 (immutable).
+      3. Runs CIBRC Insecticide normaliser → report + normalised xlsx.
+      4. Stores normalised to S3.
+      5. Writes UploadedDocument row with everything inline.
+    """
+    _require_sa(current_user)
+
+    base_ct = (file.content_type or "").split(";", 1)[0].strip()
+    if base_ct not in XLSX_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "wrong_content_type",
+                "message": (
+                    f"Expected .xlsx file; got {file.content_type!r}. "
+                    "Please upload an Excel workbook."
+                ),
+            },
+        )
+    raw = await file.read()
+    if len(raw) > MAX_XLSX_SIZE:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "file_too_large",
+                "message": f"File exceeds {MAX_XLSX_SIZE // (1024*1024)} MB cap.",
+            },
+        )
+
+    # Fetch Cosh reference catalogs for the match report. Crops use
+    # the dedicated Cosh view (biological_names-derived); pests use
+    # biological_names directly (same core_type that drives SP
+    # recommendations).
+    from app.services.cosh_crop_view import list_crops
+    cosh_crops_list = await list_crops(db)
+    cosh_crop_names = {c.get("name_en") for c in cosh_crops_list if c.get("name_en")}
+
+    cosh_pests = await _fetch_cosh_catalog(db, "biological_names")
+    cosh_common = (
+        await _fetch_cosh_catalog(
+            db, "common_names_of_inputs", expand_npk_aliases=True,
+        )
+    ) | (
+        await _fetch_cosh_catalog(db, "itk_data")
+    )
+    cosh_appl = await _fetch_cosh_catalog(db, "application_methods")
+    cosh_unit = await _fetch_cosh_catalog(db, "units_data")
+    cosh_form = await _fetch_cosh_catalog(
+        db, "formulations", expand_paren_aliases=True,
+    )
+
+    try:
+        normalised_bytes, report = normalise_cibrc_insecticide_xlsx(
+            raw,
+            cosh_crop_names=cosh_crop_names,
+            cosh_pest_names=cosh_pests,
+            cosh_common_names=cosh_common,
+            cosh_application_methods=cosh_appl,
+            cosh_dosage_units=cosh_unit,
+            cosh_formulations=cosh_form,
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "normaliser_failed",
+                "message": f"Could not read the xlsx: {e}",
+            },
+        )
+
+    from app.modules.media.router import upload_to_s3
+    orig_wrapper = _BytesUpload(
+        raw,
+        file.filename or "cibrc_insecticides.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    orig_res = await upload_to_s3(
+        orig_wrapper, folder="upload-docs/label-claim-insecticide/original",
+        allowed_types={"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+        max_size_bytes=MAX_XLSX_SIZE,
+    )
+    base = (file.filename or "cibrc_insecticides.xlsx").rsplit(".", 1)[0]
+    norm_wrapper = _BytesUpload(
+        normalised_bytes,
+        f"{base}_normalised.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    norm_res = await upload_to_s3(
+        norm_wrapper, folder="upload-docs/label-claim-insecticide/normalised",
+        allowed_types={"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+        max_size_bytes=MAX_XLSX_SIZE,
+    )
+
+    # Supersede the current UPLOADED row (crop_cosh_id IS NULL).
+    current = (await db.execute(
+        select(UploadedDocument).where(
+            UploadedDocument.doc_type == DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+            UploadedDocument.crop_cosh_id.is_(None),
+            UploadedDocument.status == STATUS_UPLOADED,
+        )
+    )).scalars().first()
+    if current is not None:
+        current.status = STATUS_SUPERSEDED
+    latest_version = (await db.execute(
+        select(UploadedDocument.version).where(
+            UploadedDocument.doc_type == DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+            UploadedDocument.crop_cosh_id.is_(None),
+        ).order_by(desc(UploadedDocument.version)).limit(1)
+    )).scalar_one_or_none()
+    next_version = (latest_version or 0) + 1
+
+    row = UploadedDocument(
+        doc_type=DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+        crop_cosh_id=None,
+        version=next_version,
+        status=STATUS_UPLOADED,
+        uploaded_by_user_id=current_user.id,
+        uploaded_at=datetime.now(timezone.utc),
+        original_filename=file.filename or "cibrc_insecticides.xlsx",
         original_s3_url=orig_res["url"],
         normalised_s3_url=norm_res["url"],
         report_json=report,

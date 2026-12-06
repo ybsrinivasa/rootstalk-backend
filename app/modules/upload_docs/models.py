@@ -47,7 +47,13 @@ def _new_uuid():
 # types can ship without a schema change; this constant set is for
 # static lookup + route-level validation.
 DOC_TYPE_CROP_HEALTH_ADVISORY = "CROP_HEALTH_ADVISORY"
-KNOWN_DOC_TYPES = frozenset({DOC_TYPE_CROP_HEALTH_ADVISORY})
+DOC_TYPE_LABEL_CLAIM_INSECTICIDE = "LABEL_CLAIM_INSECTICIDE"
+# Future: LABEL_CLAIM_FUNGICIDE, LABEL_CLAIM_HERBICIDE, etc. Add as
+# the SA team starts uploading each chemistry-class file.
+KNOWN_DOC_TYPES = frozenset({
+    DOC_TYPE_CROP_HEALTH_ADVISORY,
+    DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+})
 
 # Status enum. Only two values in v1 — UPLOADED (the live one) and
 # SUPERSEDED (replaced by a newer upload). Soft-delete via a new

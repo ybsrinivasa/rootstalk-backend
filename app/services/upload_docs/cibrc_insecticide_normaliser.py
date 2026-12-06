@@ -1,0 +1,593 @@
+"""CIBRC Insecticides Label Claim xlsx normaliser.
+
+Companion to `crop_health_normaliser.py` but for a different source
+document type — CIBRC-published Major Uses of Pesticides (Insecticides).
+Unlike the agri-team Crop Health Advisory file which is one xlsx per
+crop with stage/timing structure, this is ONE master xlsx spanning
+every crop CIBRC has certified. Each row is a single (chemistry,
+crop, pest) approval with regulatory metadata (dosage, waiting
+period, application method, etc.). No OR/AND groups, no timing bands.
+
+Columns (confirmed against RootsTalk_CIBRCInsecticides_Full (8).xlsx):
+    Common Name of Input       — chemistry name (single OR "A + B" combo)
+    Product Type               — "Single" | "Combination"
+    a.i. (%)                   — numeric; combos carry "N + M"
+    Formulation Type           — EC, SC, CG, DT, WP, etc.
+    Crop Name                  — 100+ variants, many spelling drifts
+    Pest Name                  — "{Crop} - {Pest}" format
+    a.i. Dosage                — numeric, optional
+    a.i. Dosage Unit           — e.g. "g/acre"
+    Formulation Dosage         — numeric, PRIMARY dosage field
+    Formulation Dosage Unit    — e.g. "ml/L of water"
+    Application Method         — 8-value vocab
+    Waiting Period (days)      — int, optional
+    Volume per plant           — optional
+    Volume per plant unit      — optional
+    Dosage Note                — free-text notes on dosage computation
+
+Pipeline mirrors crop_health_normaliser:
+    1. Row-level auto-corrections (trim, crop-name alias canonicalise)
+    2. Row validation (vocab + required + numeric)
+    3. Skip-silent for multi-crop / junk rows (flagged in report)
+    4. Cosh match report (crop, pest, common_name with combo tolerance,
+       formulation, application_method, dosage_unit)
+    5. Write normalised xlsx preserving all columns + an appended
+       `_cosh_match_notes` column
+"""
+from __future__ import annotations
+
+import io
+import re
+from collections import Counter, defaultdict
+from typing import Any, Optional
+
+from openpyxl import Workbook, load_workbook
+
+
+# ── Column constants (match xlsx headers exactly) ───────────────────
+
+COL_COMMON_NAME = "Common Name of Input"
+COL_PRODUCT_TYPE = "Product Type"
+COL_AI_CONC = "a.i. (%)"
+COL_FORMULATION = "Formulation Type"
+COL_CROP = "Crop Name"
+COL_PEST = "Pest Name"
+COL_AI_DOSAGE = "a.i. Dosage"
+COL_AI_DOSAGE_UNIT = "a.i. Dosage Unit"
+COL_FORM_DOSAGE = "Formulation Dosage"
+COL_FORM_DOSAGE_UNIT = "Formulation Dosage Unit"
+COL_APPLICATION_METHOD = "Application Method"
+COL_WAITING_PERIOD = "Waiting Period (days)"
+COL_VOLUME_PER_PLANT = "Volume per plant"
+COL_VOLUME_PER_PLANT_UNIT = "Volume per plant unit"
+COL_DOSAGE_NOTE = "Dosage Note"
+
+LIVE_COLS = [
+    COL_COMMON_NAME, COL_PRODUCT_TYPE, COL_AI_CONC, COL_FORMULATION,
+    COL_CROP, COL_PEST, COL_AI_DOSAGE, COL_AI_DOSAGE_UNIT,
+    COL_FORM_DOSAGE, COL_FORM_DOSAGE_UNIT, COL_APPLICATION_METHOD,
+    COL_WAITING_PERIOD, COL_VOLUME_PER_PLANT, COL_VOLUME_PER_PLANT_UNIT,
+    COL_DOSAGE_NOTE,
+]
+
+NOTES_COL = "_cosh_match_notes"
+
+REQUIRED_COLS = (
+    COL_COMMON_NAME, COL_PRODUCT_TYPE, COL_CROP, COL_PEST,
+    COL_FORM_DOSAGE, COL_FORM_DOSAGE_UNIT, COL_APPLICATION_METHOD,
+)
+
+ALLOWED_PRODUCT_TYPES = frozenset({"Single", "Combination"})
+
+
+# ── Crop alias map ───────────────────────────────────────────────────
+# CIBRC's doc has spelling drift that doesn't exist in Cosh. Maps raw
+# library text (lowercased, whitespace-normalised) → Cosh canonical
+# name. Extend as new variants appear in later CIBRC releases.
+
+_CROP_ALIASES: dict[str, str] = {
+    # Rice family — 7+ spellings all → "Rice"
+    "paddy": "Rice",
+    "paddy (rice)": "Rice",
+    "paddy(rice)": "Rice",
+    "paddy ( rice)": "Rice",
+    "rice (paddy)": "Rice",
+    "transplanted rice": "Rice",
+    "rice-nursery": "Rice",
+    "rice nursery": "Rice",
+    # Millet / Sorghum
+    "bajra": "Pearl Millet",
+    "sorghum": "Jowar",
+    # Red gram / Pigeon pea family
+    "red gram": "Pigeon Pea",
+    "redgram": "Pigeon Pea",
+    "red gram (tur or arhar)": "Pigeon Pea",
+    "red gram (arhar/tur)": "Pigeon Pea",
+    "pigeon pea or redgram (arhar/tur)": "Pigeon Pea",
+    "pigeon pea (tur/arhar)": "Pigeon Pea",
+    "pigeon pea (red gram/arhar/tu r)": "Pigeon Pea",
+    "pigeon pea (red gram/arhar/tur)": "Pigeon Pea",
+    "arhar": "Pigeon Pea",
+    "tur": "Pigeon Pea",
+    # Chickpea family
+    "bengal gram": "Chickpea",
+    "chick pea": "Chickpea",
+    "gram": "Chickpea",
+    # Black gram
+    "blackgram": "Black Gram",
+    # Chilli variants (incl. typo with backtick)
+    "chilli`": "Chilli",
+    "chilies": "Chilli",
+    "chili": "Chilli",
+    # Pluralisations / typos
+    "gherkins": "Gherkin",
+    "mandarins": "Mandarin",
+    "peaches": "Peach",
+    "barely": "Barley",   # typo in CIBRC
+    "soyabean": "Soybean",
+    "ground nut": "Groundnut",
+    "bittergourd": "Bitter Gourd",
+    "ridgegourd": "Ridge Gourd",
+    # Other vernacular
+    "bhindi": "Okra",
+    "bhindi (okra)": "Okra",
+    "okra (bhindi)": "Okra",
+    "lady's finger": "Okra",
+    "ladyfinger": "Okra",
+    "eggplant": "Brinjal",
+    "peanut": "Groundnut",
+    # Scope-qualified → canonical (strip the parenthetical scope note)
+    "rose (ornamental)": "Rose",
+    "tobacco (nursery)": "Tobacco",
+    "tomato nursery": "Tomato",
+    "okra (seed treatment)": "Okra",
+    # "Beans" and "Green Pea" are ambiguous — map Green Pea → Pea,
+    # leave bare "Beans" unresolved for user to disambiguate.
+    "green pea": "Pea",
+}
+
+
+def _canonicalise_crop(raw: str) -> tuple[Optional[str], bool]:
+    """Returns (canonical_name_or_None, was_rewritten).
+    canonical_name_or_None is None if we can't/shouldn't try to map
+    (multi-crop or junk — caller should skip the row)."""
+    if not raw:
+        return (None, False)
+    trimmed = raw.strip()
+    low = trimmed.lower()
+
+    # Skip multi-crop rows (comma / "&" separated lists) and junk
+    # (sentence-form strings — CIBRC's own doc mixes these in).
+    if "," in trimmed or "&" in trimmed:
+        return (None, False)
+    if re.match(r"^\s*for\s+", trimmed, re.IGNORECASE):
+        return (None, False)
+    if re.match(r"^\s*\(", trimmed):
+        return (None, False)
+    if low == "public health":
+        return (None, False)
+
+    # Alias lookup
+    if low in _CROP_ALIASES:
+        return (_CROP_ALIASES[low], low != _CROP_ALIASES[low].lower())
+
+    return (trimmed, False)
+
+
+# ── Helpers ──────────────────────────────────────────────────────────
+
+def _trim(s: Any) -> str:
+    if s is None:
+        return ""
+    return str(s).strip()
+
+
+def _is_numeric_possibly_combo(v: Any) -> bool:
+    """Accepts bare numbers and 'N + M [+ K ...]' combo strings."""
+    s = _trim(v)
+    if not s:
+        return True  # empty = skip the check
+    parts = [p.strip() for p in s.split("+")]
+    for p in parts:
+        try:
+            float(p)
+        except (ValueError, TypeError):
+            return False
+    return True
+
+
+def _is_numeric(v: Any) -> bool:
+    s = _trim(v)
+    if not s:
+        return True
+    try:
+        float(s)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _is_int(v: Any) -> bool:
+    s = _trim(v)
+    if not s:
+        return True
+    try:
+        f = float(s)
+        return f == int(f)
+    except (ValueError, TypeError):
+        return False
+
+
+# ── Combo-pesticide match (mirrors crop_health_normaliser._combo_match) ─
+
+def _combo_match(needle: str, catalog_lower: set[str] | dict[str, Any]) -> bool:
+    """For a bare combo like 'Imidacloprid + Lambda-cyhalothrin', match
+    any catalog entry where every bare chemical appears as a
+    word-boundary token IN ORDER (so 'A + B' doesn't false-match 'B + A').
+    """
+    if "+" not in needle:
+        return False
+    parts = [p.strip().lower() for p in needle.split("+") if p.strip()]
+    if len(parts) < 2:
+        return False
+
+    def _bare(p: str) -> str:
+        toks = p.split()
+        bare_toks = []
+        for t in toks:
+            if t.replace(".", "").replace("%", "").isdigit():
+                continue
+            if t.endswith("%") and t[:-1].replace(".", "").isdigit():
+                continue
+            bare_toks.append(t)
+        return " ".join(bare_toks).strip()
+
+    bare_parts = [_bare(p) for p in parts if _bare(p)]
+    if len(bare_parts) < 2:
+        return False
+
+    for key in catalog_lower:
+        pos = 0
+        ok = True
+        for bp in bare_parts:
+            m = re.search(r"\b" + re.escape(bp) + r"\b", key[pos:])
+            if not m:
+                ok = False
+                break
+            pos += m.end()
+        if ok:
+            return True
+    return False
+
+
+# ── Main entry point ─────────────────────────────────────────────────
+
+def normalise_cibrc_insecticide_xlsx(
+    raw_bytes: bytes,
+    *,
+    cosh_crop_names: set[str],           # canonical crop names
+    cosh_pest_names: set[str],           # biological_names (already "Crop - Pest")
+    cosh_common_names: set[str],
+    cosh_application_methods: set[str],
+    cosh_dosage_units: set[str],
+    cosh_formulations: set[str],
+) -> tuple[bytes, dict]:
+    """Returns (normalised_xlsx_bytes, report_dict).
+
+    Report shape:
+        {
+            summary: {row_count, kept, skipped,
+                      error_count, warning_count, auto_correction_count},
+            errors: [...],
+            warnings: [...],
+            skipped: [...],
+            auto_corrections: [...],
+            cosh_match: {col_label: {rows_with_value, matched, unmatched,
+                                     match_pct, unmatched_values: [...]}}
+        }
+    """
+    try:
+        wb = load_workbook(io.BytesIO(raw_bytes), data_only=True)
+    except Exception as e:
+        return _empty_result(f"Could not open xlsx: {e}")
+
+    # Expect either a single sheet or a "Insecticides" sheet specifically.
+    ws = wb["Insecticides"] if "Insecticides" in wb.sheetnames else wb.active
+    if ws is None or ws.max_row < 2:
+        return _empty_result("xlsx has no data rows.")
+
+    headers = [c.value for c in ws[1]]
+    missing = [c for c in LIVE_COLS if c not in headers]
+    if missing:
+        return _empty_result(f"Missing required columns: {missing}")
+
+    # Build lower-case Cosh lookup sets for case-insensitive matching.
+    cosh_crop_lower = {c.lower() for c in cosh_crop_names}
+    cosh_pest_lower = {c.lower() for c in cosh_pest_names}
+    cosh_common_lower = {c.lower() for c in cosh_common_names}
+    cosh_app_lower = {c.lower() for c in cosh_application_methods}
+    cosh_du_lower = {c.lower() for c in cosh_dosage_units}
+    cosh_form_lower = {c.lower() for c in cosh_formulations}
+
+    raw_rows = list(ws.iter_rows(min_row=2, values_only=True))
+    processed: list[dict] = []
+    errors: list[dict] = []
+    warnings: list[dict] = []
+    skipped: list[dict] = []
+    auto_corrections: list[dict] = []
+
+    for row_idx, raw_row in enumerate(raw_rows, start=2):
+        row = {headers[i]: v for i, v in enumerate(raw_row) if i < len(headers)}
+        if not any(_trim(v) for v in row.values()):
+            continue  # fully blank row
+
+        # Per-row auto-corrections (whitespace trim) — skip reporting
+        # pure-whitespace trims; they're noisy.
+        corrected: dict = {}
+        for k, v in row.items():
+            if v is None:
+                corrected[k] = None
+            else:
+                corrected[k] = str(v).strip() if isinstance(v, str) else v
+
+        # Crop canonicalisation (alias check + multi-crop/junk skip)
+        raw_crop = _trim(corrected.get(COL_CROP))
+        canonical, rewritten = _canonicalise_crop(raw_crop)
+        if canonical is None:
+            skipped.append({
+                "row": row_idx,
+                "reason": "multi_crop_or_junk",
+                "crop": raw_crop,
+                "message": (
+                    f"Crop {raw_crop!r} is a multi-crop list / "
+                    f"non-crop text — skipped."
+                ),
+            })
+            continue
+        if canonical != raw_crop:
+            auto_corrections.append({
+                "row": row_idx, "field": COL_CROP,
+                "from": raw_crop, "to": canonical,
+                "reason": ("crop_alias" if rewritten
+                           else "crop_whitespace_canonicalised"),
+            })
+            corrected[COL_CROP] = canonical
+            # Pest Name carries the SAME crop variant as a prefix
+            # ("Rice (Paddy) - Yellow stem borer"). Rewrite the prefix
+            # to match the canonical crop so the pest_format check +
+            # downstream Cosh biological_names resolution both work.
+            raw_pest = _trim(corrected.get(COL_PEST))
+            old_prefix = f"{raw_crop} - "
+            if raw_pest.lower().startswith(old_prefix.lower()):
+                new_pest = f"{canonical} - {raw_pest[len(old_prefix):]}"
+                if new_pest != raw_pest:
+                    auto_corrections.append({
+                        "row": row_idx, "field": COL_PEST,
+                        "from": raw_pest, "to": new_pest,
+                        "reason": "pest_prefix_followed_crop_alias",
+                    })
+                    corrected[COL_PEST] = new_pest
+
+        # Row-level validation
+        _validate_row(row_idx, corrected, errors, warnings)
+
+        processed.append({"row": row_idx, "data": corrected, "_notes": []})
+
+    # Cosh match pass
+    cosh_match = _cosh_match_report(
+        processed,
+        cosh_crop_lower=cosh_crop_lower,
+        cosh_pest_lower=cosh_pest_lower,
+        cosh_common_lower=cosh_common_lower,
+        cosh_app_lower=cosh_app_lower,
+        cosh_du_lower=cosh_du_lower,
+        cosh_form_lower=cosh_form_lower,
+    )
+
+    # Unresolved crops also count as skip candidates — a row whose crop
+    # isn't in Cosh's crop list can't be surfaced in CP (CP picker is
+    # keyed on cosh crop_id). Emit a warning but DON'T drop from the
+    # normalised file — Cosh ops may catch up later.
+    for p in processed:
+        crop = _trim(p["data"].get(COL_CROP)).lower()
+        if crop and crop not in cosh_crop_lower:
+            warnings.append({
+                "row": p["row"], "field": COL_CROP,
+                "rule": "crop_not_in_cosh",
+                "message": (
+                    f"Crop {p['data'].get(COL_CROP)!r} is not in the "
+                    f"Cosh crops catalog. Add to the alias map in "
+                    f"cibrc_insecticide_normaliser.py or ask Cosh ops "
+                    f"to catalogue it. Row will not surface in CP "
+                    f"until this resolves."
+                ),
+            })
+
+    normalised_bytes = _write_normalised_xlsx(processed, headers)
+
+    summary = {
+        "row_count": len(raw_rows),
+        "kept": len(processed),
+        "skipped": len(skipped),
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "auto_correction_count": len(auto_corrections),
+    }
+    return (
+        normalised_bytes,
+        {
+            "summary": summary,
+            "errors": errors,
+            "warnings": warnings,
+            "skipped": skipped,
+            "auto_corrections": auto_corrections,
+            "cosh_match": cosh_match,
+        },
+    )
+
+
+# ── Validation ───────────────────────────────────────────────────────
+
+def _validate_row(
+    row_num: int, row: dict,
+    errors: list[dict], warnings: list[dict],
+) -> None:
+    def err(field: str, rule: str, message: str) -> None:
+        errors.append({"row": row_num, "field": field, "rule": rule, "message": message})
+
+    def warn(field: str, rule: str, message: str) -> None:
+        warnings.append({"row": row_num, "field": field, "rule": rule, "message": message})
+
+    for col in REQUIRED_COLS:
+        if not _trim(row.get(col)):
+            err(col, "required_missing", f"'{col}' is required.")
+
+    pt = _trim(row.get(COL_PRODUCT_TYPE))
+    if pt and pt not in ALLOWED_PRODUCT_TYPES:
+        err(COL_PRODUCT_TYPE, "vocab_product_type",
+            f"Product Type {pt!r} not in {sorted(ALLOWED_PRODUCT_TYPES)}.")
+
+    # Pest Name format check — expect "{Crop} - {Pest}" matching the
+    # Crop Name column. Gives Cosh biological_names resolution a shot.
+    crop = _trim(row.get(COL_CROP))
+    pest = _trim(row.get(COL_PEST))
+    if crop and pest and not pest.lower().startswith(f"{crop.lower()} - "):
+        errors.append({
+            "row": row_num, "field": COL_PEST,
+            "rule": "pest_format",
+            "message": (
+                f"Pest Name {pest!r} doesn't start with '{crop} - '. "
+                f"Cosh biological_names resolution expects the "
+                f"'{{Crop}} - {{Pest}}' format."
+            ),
+        })
+
+    # Numerics — allow premix combo format for a.i. (%). Also
+    # tolerate "?" as a CIBRC placeholder for unknown AI% (seen on
+    # ~10 rows in the 2026-12 dataset) — warning not error.
+    ai_raw = _trim(row.get(COL_AI_CONC))
+    if ai_raw == "?":
+        warn(COL_AI_CONC, "ai_unknown",
+             "a.i. (%) marked '?' — CIBRC placeholder for unknown. "
+             "Row preserved; SE should verify from upstream source.")
+    elif not _is_numeric_possibly_combo(ai_raw):
+        err(COL_AI_CONC, "numeric",
+            f"a.i. (%) must be numeric (or 'N + M' for combos). "
+            f"Got {row.get(COL_AI_CONC)!r}.")
+    if not _is_numeric(row.get(COL_AI_DOSAGE)):
+        err(COL_AI_DOSAGE, "numeric",
+            f"a.i. Dosage must be numeric. Got {row.get(COL_AI_DOSAGE)!r}.")
+    if not _is_numeric(row.get(COL_FORM_DOSAGE)):
+        err(COL_FORM_DOSAGE, "numeric",
+            f"Formulation Dosage must be numeric. "
+            f"Got {row.get(COL_FORM_DOSAGE)!r}.")
+    if not _is_int(row.get(COL_WAITING_PERIOD)):
+        err(COL_WAITING_PERIOD, "integer",
+            f"Waiting Period must be an integer number of days. "
+            f"Got {row.get(COL_WAITING_PERIOD)!r}.")
+
+
+# ── Cosh match report ────────────────────────────────────────────────
+
+def _cosh_match_report(
+    processed: list[dict],
+    *,
+    cosh_crop_lower: set[str],
+    cosh_pest_lower: set[str],
+    cosh_common_lower: set[str],
+    cosh_app_lower: set[str],
+    cosh_du_lower: set[str],
+    cosh_form_lower: set[str],
+) -> dict:
+    """Four match sub-reports: Crop, Pest, Common Name, misc Cosh."""
+    specs = [
+        (COL_CROP, cosh_crop_lower, False),
+        (COL_PEST, cosh_pest_lower, False),
+        (COL_COMMON_NAME, cosh_common_lower, True),   # combo-match enabled
+        (COL_APPLICATION_METHOD, cosh_app_lower, False),
+        (COL_FORM_DOSAGE_UNIT, cosh_du_lower, False),
+        (COL_FORMULATION, cosh_form_lower, False),
+    ]
+    out: dict = {}
+    for col, catalog_lower, allow_combo in specs:
+        total = 0
+        matched = 0
+        unmatched_counter: Counter = Counter()
+        unmatched_rows: dict = defaultdict(list)
+        for p in processed:
+            v = _trim(p["data"].get(col))
+            if not v:
+                continue
+            total += 1
+            v_low = v.lower()
+            if v_low in catalog_lower:
+                matched += 1
+                p["_notes"].append(f"{col}: matched")
+            elif allow_combo and _combo_match(v, catalog_lower):
+                matched += 1
+                p["_notes"].append(f"{col}: matched")
+            else:
+                unmatched_counter[v] += 1
+                unmatched_rows[v].append(p["row"])
+                p["_notes"].append(f"{col}: unmatched")
+        unmatched_list = []
+        for value, cnt in unmatched_counter.most_common():
+            unmatched_list.append({
+                "value": value,
+                "row_count": cnt,
+                "rows": unmatched_rows[value][:10],
+            })
+        out[col] = {
+            "rows_with_value": total,
+            "matched": matched,
+            "unmatched": total - matched,
+            "match_pct": (
+                round(100 * matched / total, 1) if total else None
+            ),
+            "unmatched_values": unmatched_list,
+        }
+    return out
+
+
+# ── Normalised xlsx writer ───────────────────────────────────────────
+
+def _write_normalised_xlsx(processed: list[dict], src_headers: list) -> bytes:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Insecticides"
+
+    # Preserve the original header order + append the notes column.
+    all_headers = [h for h in src_headers if h]
+    if NOTES_COL not in all_headers:
+        all_headers.append(NOTES_COL)
+    ws.append(all_headers)
+
+    for p in processed:
+        d = p["data"]
+        row_out = []
+        for h in all_headers:
+            if h == NOTES_COL:
+                row_out.append(" | ".join(p.get("_notes", [])))
+            else:
+                row_out.append(d.get(h))
+        ws.append(row_out)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _empty_result(reason: str) -> tuple[bytes, dict]:
+    wb = Workbook()
+    ws = wb.active
+    ws.append(LIVE_COLS + [NOTES_COL])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue(), {
+        "summary": {
+            "row_count": 0, "kept": 0, "skipped": 0,
+            "error_count": 1, "warning_count": 0, "auto_correction_count": 0,
+        },
+        "errors": [{"row": None, "field": None, "rule": "file_error", "message": reason}],
+        "warnings": [], "skipped": [], "auto_corrections": [], "cosh_match": {},
+    }
