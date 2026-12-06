@@ -619,6 +619,25 @@ def normalise_cibrc_insecticide_xlsx(
             else:
                 corrected[k] = str(v).strip() if isinstance(v, str) else v
 
+        # Common Name junk skip — CIBRC occasionally has data-entry
+        # garbage in the Common Name column (e.g. literal ",", 2 rows
+        # for Paddy/Rice stem borer + leaf folder in the 2026-12
+        # dataset). No way to recover a molecule from pure punctuation,
+        # so skip silently like multi-crop rows.
+        raw_cn_for_skip = _trim(corrected.get(COL_COMMON_NAME))
+        if raw_cn_for_skip and not re.search(r"[A-Za-z]", raw_cn_for_skip):
+            skipped.append({
+                "row": row_idx,
+                "reason": "common_name_junk",
+                "common_name": raw_cn_for_skip,
+                "message": (
+                    f"Common Name of Input {raw_cn_for_skip!r} contains "
+                    f"no alphabetic characters — data-entry garbage, "
+                    f"skipped."
+                ),
+            })
+            continue
+
         # Crop canonicalisation (alias check + multi-crop/junk skip)
         raw_crop = _trim(corrected.get(COL_CROP))
         canonical, rewritten = _canonicalise_crop(raw_crop)
