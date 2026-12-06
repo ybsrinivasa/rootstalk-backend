@@ -149,30 +149,60 @@ _CROP_ALIASES: dict[str, str] = {
 }
 
 
-# ── Common Name of Input alias map ───────────────────────────────────
+# ── Common Name of Input substring rewrites ──────────────────────────
+# Case-insensitive regex substitutions applied to Common Name BEFORE
+# the exact-alias lookup below. Use these for spelling normalisations
+# that need to apply WHEREVER the molecule name appears — as a
+# standalone, inside a combo, or in any permutation. Exact-match
+# aliases only handle one specific permutation.
+#
+# Each entry is (compiled_pattern, replacement, correction_reason).
+# Replacement always wins on casing — e.g. "CHLORPYRIFOS" and
+# "chlorpyrifos" both become "Chlorpyriphos".
+_COMMON_NAME_SUBSTRING_REWRITES: list[tuple[re.Pattern, str, str]] = [
+    # 2026-12-06: user call — treat all "Chlorpyrifos" (no 'h') as
+    # "Chlorpyriphos" (with 'h'). CIBRC is inconsistent: 56 rows use
+    # the -fos spelling, 11 use -phos. Cosh uses -phos exclusively.
+    (
+        re.compile(r"chlorpyrifos", re.IGNORECASE),
+        "Chlorpyriphos",
+        "common_name_chlorpyrifos_to_chlorpyriphos",
+    ),
+    # 2026-12-06: user call — all Lambda cyhalothrin variants
+    # canonicalise to "Lambda-cyhalothrin". Covers "Lambda cyhalothrin"
+    # (space), "Lambda-Cyhalothrin" (capital C), "lambda cyhalothrin"
+    # (all lower), etc. 25 rows across 7 variant spellings.
+    (
+        re.compile(r"lambda[\s\-]?cyhalothrin", re.IGNORECASE),
+        "Lambda-cyhalothrin",
+        "common_name_lambda_cyhalothrin_canonical",
+    ),
+]
+
+
+# ── Common Name of Input exact-match alias map ───────────────────────
+# Applied AFTER the substring rewrites above, so keys reference the
+# POST-rewrite form (e.g. "profenofos + lambda-cyhalothrin", not
+# "profenofos + lambda cyhalothrin"). Lookup is case-insensitive.
+#
 # CIBRC often writes combo chemistries as bare molecule names
 # ("Acetamiprid + Chlorpyrifos"); Cosh carries them decorated with
-# AI% + formulation ("Acetamiprid 0.4% + Chlorpyrifos 20% EC"). Also
-# covers spelling drift (Ethofenoprox → Etofenprox, Lambda cyhalothrin
-# → Lambda-cyhalothrin) and Cosh's slash-form canonicals
-# (Flumite → Flumite / Flufenzine). User maintains this dict as new
-# CIBRC releases surface more drift.
+# AI% + formulation ("Acetamiprid 0.4% + Chlorpyriphos 20% EC"). Also
+# covers isolated spelling drift (Ethofenoprox → Etofenprox) and
+# Cosh's slash-form canonicals (Flumite → Flumite / Flufenzine).
 _COMMON_NAME_ALIASES: dict[str, str] = {
     # ── Spelling fixes (user audit 2026-12-06)
     "ethofenoprox": "Etofenprox",
-    "lambda cyhalothrin": "Lambda-cyhalothrin",
+    # Note: "Lambda cyhalothrin" (standalone, 4 rows) is handled by the
+    # substring rewrite above — no exact alias needed.
     # ── Slash-form Cosh canonicals
     "flumite": "Flumite / Flufenzine",
     # ── Combo bare → combo decorated. One-to-one mapping; each entry
     # represents ONE specific CIBRC-registered product (AI% +
-    # formulation uniquely identifies it).
+    # formulation uniquely identifies it). Keys match the POST-substring
+    # form of the Common Name.
     "cyantraniliprole + diafenthiuron + diafenthiuron + diafenthiuron":
         "Cyantraniliprole 7.3% + Diafenthiuron 36.4% SC",
-    # CIBRC spells this "Chlorpyriphos" (ph); user wrote "Chlorpyrifos"
-    # in the alias instruction on 2026-12-06 — likely a slip since the
-    # parallel Alphacypermethrin combo also uses "Chlorpyriphos". Both
-    # the key and value use "ph" for consistency; flip if Cosh
-    # catalogues it differently.
     "acetamiprid + chlorpyriphos":
         "Acetamiprid 0.4% + Chlorpyriphos 20% EC",
     "flubendiamide + kresoxim methyl":
@@ -189,6 +219,16 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
         "Bifenthrin 10% + Thiamethoxam 5% SE",
     "beta-cyfluthrin + imidacloprid":
         "Beta-cyfluthrin 8.49% + Imidacloprid 19.81% OD",
+    # Keyed on post-substring form — CIBRC writes
+    # "Profenofos + Lambda Cyhalothrin"; substring rewrite converts
+    # to "Profenofos + Lambda-cyhalothrin"; this exact alias then
+    # decorates with AI% + formulation.
+    "profenofos + lambda-cyhalothrin":
+        "Profenofos 40% + Lambda-cyhalothrin 1.5% EC",
+    # CIBRC writes "Cartap Hydrochloride + Emamectin benzoate"
+    # (lowercase 'b'). Lower-cased key handles that.
+    "cartap hydrochloride + emamectin benzoate":
+        "Cartap Hydrochloride 7.5% + Emamectin Benzoate 0.25% GR",
 }
 
 
@@ -617,12 +657,33 @@ def normalise_cibrc_insecticide_xlsx(
                 })
                 corrected[COL_APPLICATION_METHOD] = canon_am
 
-        # Common Name of Input canonicalisation — CIBRC's bare combo
-        # names ("A + B") → Cosh's decorated form ("A X% + B Y% EC"),
-        # plus spelling/slash-form fixes. Trigger before the Cosh match
-        # pass so exact-string match will hit.
+        # Common Name of Input canonicalisation — two-stage:
+        #   (a) Substring rewrites (chlorpyrifos→chlorpyriphos, all
+        #       Lambda cyhalothrin variants → Lambda-cyhalothrin) —
+        #       apply wherever the molecule name appears, including
+        #       inside combos.
+        #   (b) Exact alias lookup (combo bare → combo decorated,
+        #       isolated spelling fixes) — operates on the
+        #       post-substring value.
+        # Both run before the Cosh match pass so exact-string match
+        # can hit the Cosh catalog.
         raw_cn = _trim(corrected.get(COL_COMMON_NAME))
         if raw_cn:
+            # (a) Substring rewrites — may chain if multiple patterns
+            # match (e.g. "Chlorpyrifos + Lambda cyhalothrin" would
+            # fire both).
+            for pattern, replacement, reason in _COMMON_NAME_SUBSTRING_REWRITES:
+                if pattern.search(raw_cn):
+                    new_cn = pattern.sub(replacement, raw_cn)
+                    if new_cn != raw_cn:
+                        auto_corrections.append({
+                            "row": row_idx, "field": COL_COMMON_NAME,
+                            "from": raw_cn, "to": new_cn,
+                            "reason": reason,
+                        })
+                        corrected[COL_COMMON_NAME] = new_cn
+                        raw_cn = new_cn
+            # (b) Exact alias lookup on the post-substring value.
             canon_cn = _COMMON_NAME_ALIASES.get(raw_cn.lower())
             if canon_cn and canon_cn != raw_cn:
                 auto_corrections.append({
