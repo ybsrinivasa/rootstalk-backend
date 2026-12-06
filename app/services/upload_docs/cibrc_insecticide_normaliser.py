@@ -149,6 +149,18 @@ _CROP_ALIASES: dict[str, str] = {
 }
 
 
+# ── Application method alias map ─────────────────────────────────────
+# CIBRC's application method vocab drifts from Cosh's. Applied during
+# row auto-correction on the Application Method column. Case-insensitive.
+_APPLICATION_METHOD_ALIASES: dict[str, str] = {
+    # User call 2026-12-06 — CIBRC writes "Nursery Seedling Drench",
+    # Cosh canonical is "Seedling Dip". Accept the shorter variant
+    # too since the SE may rephrase in future releases.
+    "seedling drench": "Seedling Dip",
+    "nursery seedling drench": "Seedling Dip",
+}
+
+
 # ── Dosage unit alias map ────────────────────────────────────────────
 # CIBRC appends "of water" / uses per-tree, per-sucker — Cosh's
 # canonical forms drop the "of water" suffix and use "/plant" for
@@ -549,6 +561,18 @@ def normalise_cibrc_insecticide_xlsx(
                         "reason": "dosage_unit_alias",
                     })
                     corrected[du_col] = canon_du
+
+        # Application method canonicalisation.
+        raw_am = _trim(corrected.get(COL_APPLICATION_METHOD))
+        if raw_am:
+            canon_am = _APPLICATION_METHOD_ALIASES.get(raw_am.lower())
+            if canon_am and canon_am != raw_am:
+                auto_corrections.append({
+                    "row": row_idx, "field": COL_APPLICATION_METHOD,
+                    "from": raw_am, "to": canon_am,
+                    "reason": "application_method_alias",
+                })
+                corrected[COL_APPLICATION_METHOD] = canon_am
 
         # Pest-name alias + expansion (after crop-prefix rewrite so
         # suffix extraction uses the canonical crop). May yield
