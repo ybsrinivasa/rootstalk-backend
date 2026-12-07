@@ -324,6 +324,20 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # downstream library de-dupes on (crop, pest, chemical, dosage).
     ("rice", "white"): "White Backed Plant Hopper",
     ("rice", "backed plant hopper"): "White Backed Plant Hopper",
+    # ── Cotton bollworm family (user audit 2026-12-07):
+    # Four Cosh canonicals exist — American/Pink/Spiny/Spotted Bollworm.
+    # Egyptian bollworm is another name for Spotted bollworm (per user).
+    # Rows 739-742 + 745 in the current xlsx are TRUNCATED versions
+    # (CIBRC dropped the suffix): "Spotted"/"Spiny"/"Pink"/"American"
+    # on their own as pest names. Direct aliases to the full canonical.
+    # Note: "boll worm" / "boll worms" variants are handled upstream
+    # by _PEST_SUBSTRING_REWRITES (collapse to Bollworm / Bollworms),
+    # so aliases key on the collapsed form.
+    ("cotton", "spotted"): "Spotted Bollworm",
+    ("cotton", "spiny"): "Spiny Bollworm",
+    ("cotton", "pink"): "Pink Bollworm",
+    ("cotton", "american"): "American Bollworm",
+    ("cotton", "egyptian bollworm"): "Spotted Bollworm",
     # ── Brinjal — 7 variants all mean Shoot and Fruit Borer
     ("brinjal", "fruit"): "Shoot and Fruit Borer",
     ("brinjal", "fruit borer"): "Shoot and Fruit Borer",
@@ -335,6 +349,29 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("chickpea", "pod borer"): "Pod Borer / Helicoverpa Caterpillar",
     # Cotton Aphids handled globally — see _PEST_ALIASES_GLOBAL below.
 }
+
+
+# ── Pest name substring rewrites ─────────────────────────────────────
+# Case-insensitive regex substitutions applied to the Pest Name BEFORE
+# the alias/expansion lookup. Collapses CIBRC's whole-document
+# spelling drift (e.g. "boll worm" with space → "Bollworm") so that
+# downstream aliases + expansions + Cosh match all see one canonical
+# form. Mirrors the _COMMON_NAME_SUBSTRING_REWRITES mechanism.
+_PEST_SUBSTRING_REWRITES: list[tuple[re.Pattern, str, str]] = [
+    # "boll worms" (plural first, so the singular rule below doesn't
+    # partial-match it) → "Bollworms". Captures ~20 rows across Cotton
+    # Pink/Spotted/American + bare "Boll worms" / "Boll Worms" variants.
+    (
+        re.compile(r"\bboll\s+worms\b", re.IGNORECASE),
+        "Bollworms",
+        "pest_boll_worms_canonical",
+    ),
+    (
+        re.compile(r"\bboll\s+worm\b", re.IGNORECASE),
+        "Bollworm",
+        "pest_boll_worm_canonical",
+    ),
+]
 
 # (2) Global rename: raw suffix key → canonical suffix, regardless of crop.
 _PEST_ALIASES_GLOBAL: dict[str, str] = {
@@ -361,15 +398,32 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
         "Spiny Bollworm",
         "Spotted Bollworm",
     ],
-    # CIBRC typo observed 2026-12-07 at row 624: "Boll worms" (space
-    # inserted inside Bollworms). Same expansion target as bollworms.
-    ("cotton", "boll worms"): [
+    # NOTE: "boll worm" / "boll worms" variants no longer need their
+    # own expansions — `_PEST_SUBSTRING_REWRITES` collapses them to
+    # "Bollworm"/"Bollworms" upstream, which then hit the two
+    # expansions above. Keeping the `("cotton", "boll worm")` /
+    # `("cotton", "boll worms")` entries here would be dead code.
+    #
+    # "Bollworm complex" and "Bollworms complex" are CIBRC suffixes
+    # meaning "all four bollworms together" (observed 2026-12-07).
+    # Expand like bare Bollworm(s).
+    ("cotton", "bollworm complex"): [
         "American Bollworm",
         "Pink Bollworm",
         "Spiny Bollworm",
         "Spotted Bollworm",
     ],
-    ("cotton", "boll worm"): [
+    ("cotton", "bollworms complex"): [
+        "American Bollworm",
+        "Pink Bollworm",
+        "Spiny Bollworm",
+        "Spotted Bollworm",
+    ],
+    # Multi-pest compound cell observed in CIBRC xlsx; preserve all
+    # four bollworms + the scientific name is just an alias for
+    # American Bollworm (= Helicoverpa armigera), so the 4-expansion
+    # covers it without creating a duplicate.
+    ("cotton", "bollworms- helicoverpa armigera"): [
         "American Bollworm",
         "Pink Bollworm",
         "Spiny Bollworm",
@@ -394,8 +448,9 @@ def _pest_suffix_key(raw_pest: str, canonical_crop: str) -> Optional[str]:
     if not raw_pest.lower().startswith(prefix.lower()):
         return None
     suffix = raw_pest[len(prefix):].strip()
-    # Strip trailing punctuation (seen "Brinjal - Fruit borer -")
-    suffix = re.sub(r"[\s\-,:;]+$", "", suffix)
+    # Strip trailing punctuation (seen "Brinjal - Fruit borer -",
+    # "Cotton - Bollworm.", "Cotton - Bollworm:" in the current dataset)
+    suffix = re.sub(r"[\s\-,:;.]+$", "", suffix)
     return suffix.lower()
 
 
@@ -579,14 +634,23 @@ def _depluralize_last_word(s: str) -> Optional[str]:
 
 _WS_RE = re.compile(r"\s+")
 _SLASH_SPLIT_RE = re.compile(r"\s*/\s*")
+_TRAIL_PUNCT_RE = re.compile(r"[\s\-,:;.]+$")
+
+
+def _clean_alt(alt: str) -> str:
+    """Strip trailing whitespace + punctuation from an alternative.
+    Matches the semantics of `_pest_suffix_key`'s trailing-punct strip
+    so `"Cotton - Pink Bollworm:"` and `"Cotton - Pink Bollworm"` land
+    on the same token."""
+    return _TRAIL_PUNCT_RE.sub("", alt).strip()
 
 
 def _match_tokens(name: str) -> set[str]:
     """Canonical lookup tokens for a crop/pest/common-name value.
-    Handles slash-separated alternatives and plural/singular tolerance.
-    For 'Crop - Pest' names, slash-splitting applies only to the pest
-    portion (crop stays stable so Chilli/Mite doesn't bleed into a
-    non-Chilli entry).
+    Handles slash-separated alternatives, trailing-punctuation drift,
+    and plural/singular tolerance. For 'Crop - Pest' names, slash-split
+    applies only to the pest portion (crop stays stable so Chilli/Mite
+    doesn't bleed into a non-Chilli entry).
     """
     name = _WS_RE.sub(" ", name.strip()).lower()
     if not name:
@@ -599,6 +663,9 @@ def _match_tokens(name: str) -> set[str]:
         alts = [p.strip() for p in _SLASH_SPLIT_RE.split(pest) if p.strip()]
         out: set[str] = set()
         for alt in alts:
+            alt = _clean_alt(alt)
+            if not alt:
+                continue
             out.add(f"{crop} - {alt}")
             dep = _depluralize_last_word(alt)
             if dep and dep != alt:
@@ -608,6 +675,9 @@ def _match_tokens(name: str) -> set[str]:
     alts = [p.strip() for p in _SLASH_SPLIT_RE.split(name) if p.strip()]
     out = set()
     for alt in alts:
+        alt = _clean_alt(alt)
+        if not alt:
+            continue
         out.add(alt)
         dep = _depluralize_last_word(alt)
         if dep and dep != alt:
@@ -848,8 +918,28 @@ def normalise_cibrc_insecticide_xlsx(
                 })
                 corrected[COL_COMMON_NAME] = canon_cn
 
-        # Pest-name alias + expansion (after crop-prefix rewrite so
-        # suffix extraction uses the canonical crop). May yield
+        # Pest-name substring rewrites — collapse CIBRC spelling
+        # drift ("boll worm" → "Bollworm", etc.) BEFORE the alias +
+        # expansion lookup so keys in those dicts can reference the
+        # canonical form. Runs on the full "{Crop} - {Pest}" value;
+        # the regex word boundaries prevent crop-name collisions.
+        raw_pest = _trim(corrected.get(COL_PEST))
+        if raw_pest:
+            for pattern, replacement, reason in _PEST_SUBSTRING_REWRITES:
+                if pattern.search(raw_pest):
+                    new_pest = pattern.sub(replacement, raw_pest)
+                    if new_pest != raw_pest:
+                        auto_corrections.append({
+                            "row": row_idx, "field": COL_PEST,
+                            "from": raw_pest, "to": new_pest,
+                            "reason": reason,
+                        })
+                        corrected[COL_PEST] = new_pest
+                        raw_pest = new_pest
+
+        # Pest-name alias + expansion (after crop-prefix rewrite + the
+        # substring rewrites above, so suffix extraction uses the
+        # canonical crop AND canonical pest spelling). May yield
         # multiple rows for expansion cases ("bollworms" → 4 rows).
         expanded_rows, pest_corrections = _apply_pest_aliases_and_expand(
             corrected, row_idx, _trim(corrected.get(COL_CROP)),
