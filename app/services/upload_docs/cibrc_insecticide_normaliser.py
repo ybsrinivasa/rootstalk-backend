@@ -443,6 +443,15 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("castor", "shoot borer"): "Shoot and Capsule Borer",
     ("castor", "capsule borer"): "Shoot and Capsule Borer",
 
+    # ── Tea Mosquito Bug (user call 2026-12-07): Cosh canonical is
+    # "Tea - Tea Mosquito Bug" (the crop prefix is repeated inside the
+    # pest name because "Tea Mosquito Bug" is the common name of the
+    # specific insect — Helopeltis antonii). CIBRC's bare "Mosquito
+    # bug" needs the "Tea" repeated. Variants that already start with
+    # "Tea " match Cosh via case-insensitive tolerance; only the bare
+    # forms need aliasing here (8 rows).
+    ("tea", "mosquito bug"): "Tea Mosquito Bug",
+
     # ── Mango Leaf Hoppers family (user call 2026-12-07): Cosh
     # canonical is "Mango - Leaf Hoppers" (plural). CIBRC has many
     # variants that all refer to the same pest complex (mainly
