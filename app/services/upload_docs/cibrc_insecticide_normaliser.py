@@ -348,6 +348,40 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # ── Chickpea
     ("chickpea", "pod borer"): "Pod Borer / Helicoverpa Caterpillar",
     # Cotton Aphids handled globally — see _PEST_ALIASES_GLOBAL below.
+
+    # ── Scientific-name → per-crop canonical (user call 2026-12-07
+    # confirmed; mappings derived from Cosh biological_names probe).
+    # Helicoverpa armigera is called different things in different
+    # crops, so these are scoped not global.
+    ("chilli", "helicoverpa armigera"): "Fruit Borer",
+    ("tomato", "helicoverpa armigera"): "Fruit Borer",
+    ("soybean", "helicoverpa armigera"): "Pod Borer/Helicoverpa Caterpillar",
+    ("groundnut", "helicoverpa armigera"): "Gram Pod Borer/Helicoverpa Caterpillar",
+    ("groundnut", "american bollworm"): "Gram Pod Borer/Helicoverpa Caterpillar",
+    ("okra", "helicoverpa armigera"): "Fruit Borer/Helicoverpa Caterpillar",
+    # Observed compound cell "Okra - fruit borer- Earias vitella" (1
+    # row, 2026-12-07). Earias vitella = Spotted Bollworm in Cotton,
+    # but Okra doesn't have a Bollworm canonical — it's folded into
+    # Fruit Borer. Lower-cased with embedded dash per `_pest_suffix_key`.
+    ("okra", "fruit borer- earias vitella"): "Fruit Borer/Helicoverpa Caterpillar",
+    # CIBRC "Red gram" canonicalises to "Pigeon Pea" upstream via
+    # `_CROP_ALIASES`; scoped alias here keys on the canonical.
+    ("pigeon pea", "helicoverpa armigera"): "Helicoverpa Caterpillar/Gram Pod Borer",
+    ("cauliflower", "helicoverpa armigera"): "Helicoverpa Caterpillar",
+    # "Cauliflower - American boll worm" → (boll-worm substring collapses
+    # to "American Bollworm") → scoped alias to the Cosh canonical.
+    ("cauliflower", "american bollworm"): "Helicoverpa Caterpillar",
+    # Cotton scientific names. American Bollworm handled; Cosh's
+    # canonical for Cotton is "American Bollworm / Helicoverpa
+    # Caterpillar" so slash-tolerance in `_match_tokens` will catch
+    # either half of the alias output.
+    ("cotton", "helicoverpa armigera"): "American Bollworm",
+    ("cotton", "pectinophora gossypiella"): "Pink Bollworm",
+    ("cotton", "earias vitella"): "Spotted Bollworm",
+    # Trailing "and" observed on "Soybean - Helicoverpa armigera and"
+    # (1 row, 2026-12-07). Trailing-punct strip doesn't catch "and";
+    # specific scoped alias.
+    ("soybean", "helicoverpa armigera and"): "Pod Borer/Helicoverpa Caterpillar",
 }
 
 
