@@ -889,6 +889,153 @@ async def cp_composed_state(
     }
 
 
+@router.get("/client/{client_id}/advisory-library/composed-state-by-crop")
+async def cp_composed_state_by_crop(
+    client_id: str,
+    crop_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Bulk composed-state for ALL (pest, timeline) tuples under a
+    crop. Drives the Advisory Library picker's "Added" marking —
+    it needs to check every row in a Problem/Timing tree against
+    the current DRAFT, not just one (pest, timeline) combo like the
+    Label Claim picker does.
+
+    Also used indirectly by any future picker that wants a crop-wide
+    continuity signal.
+
+    Response shape:
+        {
+            composed: [{
+                problem_name,        # resolved from SpRec.specific_problem
+                                     # _cosh_id → biological_names.en with
+                                     # the "{Crop} - " prefix stripped,
+                                     # so it matches AL library's
+                                     # `problem_name` string directly
+                problem_cosh_id,     # also surfaced for LC consumers
+                timeline_band,       # Timeline.name (e.g. "0 to 5 days")
+                practice_id,
+                source,              # ADVISORY_LIBRARY | LABEL_CLAIM | null
+                dedup_key: {common_name, ai_concentration,
+                            formulation_type, application_method},
+                relation_id, relation_type,
+            }]
+        }
+    """
+    from app.modules.advisory.models import (
+        Element, Practice, Relation, SPRecommendation, Timeline,
+    )
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+
+    sps = (await db.execute(
+        select(SPRecommendation).where(
+            SPRecommendation.client_id == client_id,
+            SPRecommendation.crop_cosh_id == crop_cosh_id,
+            SPRecommendation.status == "DRAFT",
+        )
+    )).scalars().all()
+    if not sps:
+        return {"composed": []}
+
+    # Group sps by (specific_problem_cosh_id). If any pest has
+    # multiple DRAFTs (shouldn't happen after the find-or-create fix
+    # + cleanup migration, but defensive), prefer the newest.
+    sp_by_pest: dict[str, SPRecommendation] = {}
+    for sp in sps:
+        prev = sp_by_pest.get(sp.specific_problem_cosh_id)
+        if prev is None or (sp.created_at or 0) > (prev.created_at or 0):
+            sp_by_pest[sp.specific_problem_cosh_id] = sp
+
+    sp_ids = [sp.id for sp in sp_by_pest.values()]
+    pest_cosh_ids = list(sp_by_pest.keys())
+
+    # Resolve pest_cosh_ids to names, then strip "{Crop} - " prefix
+    # to align with AL library's `problem_name` shape.
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    crop_name_map = await resolve_names_by_cosh_id(db, [crop_cosh_id], "en")
+    crop_name = (crop_name_map.get(crop_cosh_id) or "").strip()
+    crop_prefix = f"{crop_name} - "
+    pest_name_map = await resolve_names_by_cosh_id(db, pest_cosh_ids, "en")
+    problem_name_by_pest: dict[str, str] = {}
+    for pid, full in pest_name_map.items():
+        full = (full or "").strip()
+        problem_name_by_pest[pid] = (
+            full[len(crop_prefix):] if full.startswith(crop_prefix) else full
+        )
+
+    # All Timelines + Practices + Elements + Relations for these SpRecs
+    # in bulk.
+    timelines = (await db.execute(
+        select(Timeline).where(Timeline.sp_recommendation_id.in_(sp_ids))
+    )).scalars().all()
+    if not timelines:
+        return {"composed": []}
+    tl_by_id = {t.id: t for t in timelines}
+    tl_ids = [t.id for t in timelines]
+
+    practices = (await db.execute(
+        select(Practice).where(Practice.timeline_id.in_(tl_ids))
+    )).scalars().all()
+    if not practices:
+        return {"composed": []}
+    practice_ids = [p.id for p in practices]
+
+    elements = (await db.execute(
+        select(Element).where(Element.practice_id.in_(practice_ids))
+    )).scalars().all()
+    els_by_practice: dict[str, dict[str, str]] = {}
+    for el in elements:
+        bucket = els_by_practice.setdefault(el.practice_id, {})
+        if el.element_type not in bucket:
+            bucket[el.element_type] = el.value or ""
+
+    relation_ids = {p.relation_id for p in practices if p.relation_id}
+    rel_by_id: dict[str, Relation] = {}
+    if relation_ids:
+        rel_by_id = {
+            r.id: r for r in (await db.execute(
+                select(Relation).where(Relation.id.in_(relation_ids))
+            )).scalars().all()
+        }
+
+    sp_by_id = {sp.id: sp for sp in sp_by_pest.values()}
+    composed = []
+    for p in practices:
+        tl = tl_by_id.get(p.timeline_id)
+        if tl is None:
+            continue
+        sp = sp_by_id.get(tl.sp_recommendation_id)
+        if sp is None:
+            continue
+        els = els_by_practice.get(p.id, {})
+        rel_type = None
+        if p.relation_id:
+            rel = rel_by_id.get(p.relation_id)
+            if rel is not None:
+                rel_type = (
+                    rel.relation_type.value
+                    if hasattr(rel.relation_type, "value")
+                    else str(rel.relation_type)
+                )
+        composed.append({
+            "problem_name": problem_name_by_pest.get(sp.specific_problem_cosh_id, ""),
+            "problem_cosh_id": sp.specific_problem_cosh_id,
+            "timeline_band": tl.name,
+            "practice_id": p.id,
+            "source": p.source,
+            "dedup_key": {
+                "common_name": els.get("COMMON_NAME") or "",
+                "ai_concentration": els.get("AI_CONCENTRATION") or "",
+                "formulation_type": els.get("FORMULATION") or "",
+                "application_method": els.get("APPLICATION_METHOD") or "",
+            },
+            "relation_id": p.relation_id,
+            "relation_type": rel_type,
+        })
+    return {"composed": composed}
+
+
 @router.get("/client/{client_id}/advisory-library/{crop_cosh_id}")
 async def cp_get_library_for_crop(
     client_id: str,
