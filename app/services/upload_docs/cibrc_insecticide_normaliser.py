@@ -465,6 +465,8 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("tea", "tea looper"): "Semilooper",   # redundant prefix
     # "Hopper caterpillar" is also Semilooper per user.
     ("tea", "hopper caterpillar"): "Semilooper",
+    # Generic "Caterpillar" on Tea = Semilooper per user 2026-12-07.
+    ("tea", "caterpillar"): "Semilooper",
     # Redundant prefix: "Tea - Tea Thrips" → "Tea - Thrips"
     ("tea", "tea thrips"): "Thrips",
 
