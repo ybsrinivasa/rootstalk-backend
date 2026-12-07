@@ -51,6 +51,7 @@ from app.services.upload_docs.cibrc_insecticide_normaliser import (
     COL_VOLUME_PER_PLANT, COL_VOLUME_PER_PLANT_UNIT, COL_WAITING_PERIOD,
     NOTES_COL, _match_tokens,
 )
+import re
 
 
 COSH_BIOLOGICAL_NAMES = "biological_names"
@@ -123,28 +124,39 @@ async def _build_biological_name_lookup(
     return out
 
 
-async def _build_common_name_lookup(
+async def _build_common_name_lookups(
     db: AsyncSession,
-) -> dict[str, str]:
-    """`{match_token: cosh_id}` for ACTIVE common_names_of_inputs.
-    These tend not to have 'Crop - X' shape (they're bare molecule
-    names like 'Chlorpyriphos' or combo 'Acetamiprid 0.4% + Chlorpyriphos
-    20% EC'), so `_match_tokens` splits on '/' only."""
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Returns two lookups for common_names_of_inputs:
+    - token_lookup: `{match_token: cosh_id}` — for fast exact-token
+      intersect. Covers 99% of clean rows after the alias+substring
+      canonicalisation pass.
+    - catalog_lower: `{full_name_lower: cosh_id}` — for the combo-match
+      fallback. CIBRC often lists a combo as bare molecule names
+      ("Lambda-cyhalothrin + Lufenuron") that no single Cosh entry
+      exact-matches as a token, but the decorated combo entries in
+      Cosh ("Lambda-cyhalothrin 5% + Lufenuron 40% WDG") contain
+      all the bare parts as word-boundary tokens IN ORDER. The
+      match report uses `_combo_match` for exactly this case; the
+      importer needs the parallel capability to return the matched
+      cosh_id."""
     rows = (await db.execute(
         select(CoshCoreItem).where(
             CoshCoreItem.core_type == COSH_COMMON_NAMES_OF_INPUTS,
             CoshCoreItem.status == "active",
         )
     )).scalars().all()
-    out: dict[str, str] = {}
+    token_lookup: dict[str, str] = {}
+    catalog_lower: dict[str, str] = {}
     for row in rows:
         tr = row.translations or {}
         name = (tr.get("en") or tr.get("English") or "").strip()
         if not name:
             continue
         for token in _match_tokens(name):
-            out.setdefault(token, row.cosh_id)
-    return out
+            token_lookup.setdefault(token, row.cosh_id)
+        catalog_lower.setdefault(name.lower(), row.cosh_id)
+    return token_lookup, catalog_lower
 
 
 async def _build_crop_lookup(db: AsyncSession) -> dict[str, str]:
@@ -175,6 +187,69 @@ def _resolve_by_tokens(
         hit = token_lookup.get(token)
         if hit:
             return hit
+    return None
+
+
+def _bare_combo_parts(needle: str) -> list[str]:
+    """Strip percentages / dosage decorations from each '+' part of a
+    combo name. "Acetamiprid 0.4% + Chlorpyriphos 20% EC" →
+    ["acetamiprid", "chlorpyriphos ec"]. Returns [] if `needle` has
+    no '+' or fewer than 2 parts after stripping."""
+    if "+" not in needle:
+        return []
+    parts = [p.strip().lower() for p in needle.split("+") if p.strip()]
+    if len(parts) < 2:
+        return []
+    out = []
+    for p in parts:
+        toks = p.split()
+        bare = []
+        for t in toks:
+            # Drop numeric-only or percentage tokens
+            if t.replace(".", "").replace("%", "").isdigit():
+                continue
+            if t.endswith("%") and t[:-1].replace(".", "").isdigit():
+                continue
+            bare.append(t)
+        joined = " ".join(bare).strip()
+        if joined:
+            out.append(joined)
+    return out if len(out) >= 2 else []
+
+
+def _resolve_common_name(
+    name: Optional[str],
+    token_lookup: dict[str, str],
+    catalog_lower: dict[str, str],
+) -> Optional[str]:
+    """Common-name resolution with combo fallback. First tries exact-
+    token intersect (fast dict lookup); on miss, if `name` looks like
+    a bare combo ("A + B [+ C]"), scans catalog for a decorated entry
+    containing every bare chemical as a word-boundary token IN ORDER
+    (so "A + B" doesn't false-match an entry listed "B + A"). Returns
+    the first matching cosh_id, or None if neither path hits.
+
+    Mirrors the two-step logic in `_cosh_match_report` where Common
+    Name is the one column that has `allow_combo=True`."""
+    hit = _resolve_by_tokens(name, token_lookup)
+    if hit:
+        return hit
+    if not name:
+        return None
+    bare_parts = _bare_combo_parts(name)
+    if not bare_parts:
+        return None
+    for key, cosh_id in catalog_lower.items():
+        pos = 0
+        ok = True
+        for bp in bare_parts:
+            m = re.search(r"\b" + re.escape(bp) + r"\b", key[pos:])
+            if not m:
+                ok = False
+                break
+            pos += m.end()
+        if ok:
+            return cosh_id
     return None
 
 
@@ -270,7 +345,7 @@ async def _rebuild_library_for_label_claim(
     # 4. Build Cosh lookup tables ONCE for the full ingest.
     crop_lookup = await _build_crop_lookup(db)
     bio_name_lookup = await _build_biological_name_lookup(db)
-    common_name_lookup = await _build_common_name_lookup(db)
+    common_name_lookup, common_name_catalog = await _build_common_name_lookups(db)
 
     # 5. Materialise library rows.
     now = datetime.now(timezone.utc)
@@ -289,7 +364,9 @@ async def _rebuild_library_for_label_claim(
             pest_cosh_id=_resolve_by_tokens(pest_raw, bio_name_lookup),
             pest_name_raw=(pest_raw or "")[:255] or None,
             common_name_of_input=(common_raw or "")[:255] or None,
-            common_name_cosh_id=_resolve_by_tokens(common_raw, common_name_lookup),
+            common_name_cosh_id=_resolve_common_name(
+                common_raw, common_name_lookup, common_name_catalog,
+            ),
             ai_concentration=_s(d.get(COL_AI_CONC)),
             formulation_type=_s(d.get(COL_FORMULATION)),
             ai_dosage=_dec(d.get(COL_AI_DOSAGE)),
