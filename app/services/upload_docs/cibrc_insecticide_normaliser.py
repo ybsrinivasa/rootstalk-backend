@@ -358,6 +358,10 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("brinjal", "shoot"): "Shoot and Fruit Borer",
     ("brinjal", "shoot borer"): "Shoot and Fruit Borer",
     ("brinjal", "shoot and fruit borer"): "Shoot and Fruit Borer",
+    # Epilachna is the scientific genus for Hadda Beetle. "Epilachna
+    # grub" = the larval stage of the same pest. Cosh canonical is
+    # "Brinjal - Hadda Beetle". User call 2026-12-07.
+    ("brinjal", "epilachna grub"): "Hadda Beetle",
     # ── Chickpea
     ("chickpea", "pod borer"): "Pod Borer / Helicoverpa Caterpillar",
     # Cotton Aphids handled globally — see _PEST_ALIASES_GLOBAL below.
@@ -427,10 +431,13 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # Borer" (combined) for both crops. Standalone "Capsule Borer" was
     # removed from Cosh; standalone "Shoot Borer" still exists on
     # Cardamom but any CIBRC variant maps to the combined canonical
-    # per user intent.
+    # per user intent. Panicle (borer) on Cardamom is also the same
+    # pest per user (2026-12-07 follow-up).
     ("cardamom", "shoot"): "Shoot and Capsule Borer",
     ("cardamom", "shoot borer"): "Shoot and Capsule Borer",
     ("cardamom", "capsule borer"): "Shoot and Capsule Borer",
+    ("cardamom", "panicle"): "Shoot and Capsule Borer",
+    ("cardamom", "panicle borer"): "Shoot and Capsule Borer",
     # Castor — forward-looking (not in current xlsx but CIBRC may add)
     ("castor", "shoot"): "Shoot and Capsule Borer",
     ("castor", "shoot borer"): "Shoot and Capsule Borer",
@@ -534,6 +541,22 @@ _PEST_SUBSTRING_REWRITES: list[tuple[re.Pattern, str, str]] = [
         re.compile(r"\bsemi\s+looper\b", re.IGNORECASE),
         "Semilooper",
         "pest_semilooper_canonical",
+    ),
+    # "whitegrub" / "whitegrubs" (no space) → "White Grub" / "White
+    # Grubs". 1 row observed (Groundnut - Whitegrub); applied globally
+    # so future CIBRC releases pick up any crop with this form.
+    # Cosh's canonicals are slash-form "{Crop} - Root Grub/White Grub",
+    # which the slash-tolerance in `_match_tokens` already matches
+    # once the spaces are restored.
+    (
+        re.compile(r"\bwhitegrubs\b", re.IGNORECASE),
+        "White Grubs",
+        "pest_whitegrub_canonical",
+    ),
+    (
+        re.compile(r"\bwhitegrub\b", re.IGNORECASE),
+        "White Grub",
+        "pest_whitegrub_canonical",
     ),
     # "white flies" / "white fly" (CIBRC splits with a space) → collapse
     # to Cosh's canonical single-word form. Plural first to avoid the
