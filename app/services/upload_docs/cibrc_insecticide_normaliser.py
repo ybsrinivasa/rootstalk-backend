@@ -362,6 +362,14 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("chickpea", "pod borer"): "Pod Borer / Helicoverpa Caterpillar",
     # Cotton Aphids handled globally — see _PEST_ALIASES_GLOBAL below.
 
+    # ── Pigeon Pea pod-borer family (user call 2026-12-07): bare
+    # "Spotted" is a truncation of Spotted Pod Borer. Scientific name
+    # "Maruca vitrata" = Spotted Pod Borer. The three canonicals are
+    # Gram/Spotted/Spiny Pod Borer; generic "Pod borer" expands to all
+    # three (handled in _PEST_EXPANSIONS below).
+    ("pigeon pea", "spotted"): "Spotted Pod Borer",
+    ("pigeon pea", "maruca vitrata"): "Spotted Pod Borer",
+
     # ── Scientific-name → per-crop canonical (user call 2026-12-07
     # confirmed; mappings derived from Cosh biological_names probe).
     # Helicoverpa armigera is called different things in different
@@ -541,6 +549,21 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
         "Pink Bollworm",
         "Spiny Bollworm",
         "Spotted Bollworm",
+    ],
+    # ── Pigeon Pea pod-borer family (user call 2026-12-07): generic
+    # "Pod borer" / "Pod borer complex" → 3 canonicals. CIBRC uses
+    # many Red gram / Pigeon pea crop spellings but `_CROP_ALIASES`
+    # canonicalises them all to "Pigeon Pea" upstream, so the keys
+    # here are scoped to "pigeon pea".
+    ("pigeon pea", "pod borer"): [
+        "Helicoverpa Caterpillar/Gram Pod Borer",
+        "Spotted Pod Borer",
+        "Spiny Pod Borer",
+    ],
+    ("pigeon pea", "pod borer complex"): [
+        "Helicoverpa Caterpillar/Gram Pod Borer",
+        "Spotted Pod Borer",
+        "Spiny Pod Borer",
     ],
     # Chilli Mites — Cosh splits into two slash-form entries, one for
     # spider mites, one for yellow mites.
