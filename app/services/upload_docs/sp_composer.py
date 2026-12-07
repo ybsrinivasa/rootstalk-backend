@@ -34,7 +34,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from collections import defaultdict
@@ -757,15 +757,31 @@ async def compose_recommendations_from_library(
             unresolved.append(problem_name)
             continue
 
-        sp = SPRecommendation(
-            specific_problem_cosh_id=problem_cosh_id,
-            client_id=client_id,
-            crop_cosh_id=crop_cosh_id,
-            status="DRAFT",
-            version=1,
-        )
-        db.add(sp)
-        await db.flush()  # materialise sp.id for FK references below
+        # Find-or-create the DRAFT SpRec for (client, crop, problem).
+        # Earlier behaviour was "always create new DRAFT" — that broke
+        # the moment two picker sources (Advisory Library + CIBRC
+        # Label Claim) wanted to co-exist for the same (client, crop,
+        # problem). With find-or-create, both composers converge on
+        # the same SpRec and the SP display page sees the complete
+        # picture. User audit 2026-12-07.
+        sp = (await db.execute(
+            select(SPRecommendation).where(
+                SPRecommendation.client_id == client_id,
+                SPRecommendation.crop_cosh_id == crop_cosh_id,
+                SPRecommendation.specific_problem_cosh_id == problem_cosh_id,
+                SPRecommendation.status == "DRAFT",
+            ).order_by(desc(SPRecommendation.created_at)).limit(1)
+        )).scalars().first()
+        if sp is None:
+            sp = SPRecommendation(
+                specific_problem_cosh_id=problem_cosh_id,
+                client_id=client_id,
+                crop_cosh_id=crop_cosh_id,
+                status="DRAFT",
+                version=1,
+            )
+            db.add(sp)
+            await db.flush()  # materialise sp.id for FK references below
 
         # Collapse all stages into a flat {timing: [practice_ids]}
         # map for this problem, deduping by signature as we go.
@@ -790,22 +806,43 @@ async def compose_recommendations_from_library(
             uniq_pids = list(by_timing[timing].values())
             if not uniq_pids:
                 continue
-            from_v, to_v = _parse_timing(timing)
-            tl = Timeline(
-                sp_recommendation_id=sp.id,
-                name=timing,
-                from_type="DAYS_AFTER_DETECTION",
-                from_value=from_v,
-                to_value=to_v,
-            )
-            db.add(tl)
-            await db.flush()
-            tl_count += 1
+            # Find-or-create Timeline for this (sp, timing). Earlier
+            # behaviour was always-create, which would produce two
+            # "0 to 5 days" bands when Label Claim and Advisory Library
+            # both target the same timing on the same SpRec. User
+            # audit 2026-12-07.
+            tl = (await db.execute(
+                select(Timeline).where(
+                    Timeline.sp_recommendation_id == sp.id,
+                    Timeline.name == timing,
+                ).limit(1)
+            )).scalars().first()
+            if tl is None:
+                from_v, to_v = _parse_timing(timing)
+                tl = Timeline(
+                    sp_recommendation_id=sp.id,
+                    name=timing,
+                    from_type="DAYS_AFTER_DETECTION",
+                    from_value=from_v,
+                    to_value=to_v,
+                )
+                db.add(tl)
+                await db.flush()
+                tl_count += 1
             # Track per-practice metadata so we can build OR/AND
             # Relations after all Practice rows for this timeline
             # are in the session.
             tl_practice_meta: list[dict] = []
-            for order, pid in enumerate(uniq_pids):
+            # Starting display_order for new practices — if Timeline
+            # was found-not-created, respect the existing max+1 so new
+            # picks sort after existing ones instead of colliding.
+            existing_max_order = (await db.execute(
+                select(Practice.display_order)
+                .where(Practice.timeline_id == tl.id)
+                .order_by(desc(Practice.display_order)).limit(1)
+            )).scalar_one_or_none()
+            base_order = (existing_max_order or -1) + 1
+            for order_offset, pid in enumerate(uniq_pids):
                 lib = lib_by_id.get(pid)
                 if lib is None:
                     continue
@@ -818,7 +855,7 @@ async def compose_recommendations_from_library(
                     l0_type=l0,
                     l1_type=l1_id,
                     l2_type=l2_id,
-                    display_order=order,
+                    display_order=base_order + order_offset,
                 )
                 db.add(practice)
                 await db.flush()
