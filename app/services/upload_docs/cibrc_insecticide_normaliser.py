@@ -1408,6 +1408,26 @@ def normalise_cibrc_insecticide_xlsx(
                         corrected[COL_PEST] = new_pest
                         raw_pest = new_pest
 
+        # Trailing-junk cleanup on the Pest Name value itself. The
+        # strip was already applied inside `_pest_suffix_key` (alias
+        # lookup) and `_clean_alt` (Cosh match tokens), so matches have
+        # always worked for `"Chilli - Thrips and"` et al. But the
+        # Normalised xlsx preserves the untouched pest value — this
+        # step rewrites it so the download carries the clean form too.
+        # Applied to the pest portion only (keeps crop prefix stable).
+        if raw_pest and " - " in raw_pest:
+            crop_prefix, pest_suffix = raw_pest.split(" - ", 1)
+            cleaned_suffix = _strip_trail(pest_suffix)
+            if cleaned_suffix and cleaned_suffix != pest_suffix:
+                new_pest = f"{crop_prefix} - {cleaned_suffix}"
+                auto_corrections.append({
+                    "row": row_idx, "field": COL_PEST,
+                    "from": raw_pest, "to": new_pest,
+                    "reason": "pest_trailing_cleanup",
+                })
+                corrected[COL_PEST] = new_pest
+                raw_pest = new_pest
+
         # Pest skip — drop irrecoverable split leftovers (e.g. "Rice -
         # Hopper" alone, after a sibling row already carried the full
         # "Rice - Brown Plant Hopper" via scoped alias). Checked AFTER
