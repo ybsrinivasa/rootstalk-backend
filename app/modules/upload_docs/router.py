@@ -42,6 +42,10 @@ from app.services.upload_docs.cibrc_insecticide_normaliser import (
 from app.services.upload_docs.label_claim_importer import (
     _rebuild_library_for_label_claim,
 )
+from app.services.upload_docs.label_claim_composer import (
+    compose_from_label_claim,
+    GROUP_INDEPENDENT, GROUP_OR, GROUP_AND,
+)
 from app.services.upload_docs.sp_composer import (
     compose_recommendations_from_library,
 )
@@ -885,6 +889,14 @@ class _ComposePayload(BaseModel):
     problems: list[_ComposeProblem]
 
 
+class _LabelClaimComposePayload(BaseModel):
+    crop_cosh_id: str
+    pest_cosh_id: str
+    timeline_band: str
+    group_type: str   # INDEPENDENT | OR | AND
+    library_ids: list[str]
+
+
 @router.post("/client/{client_id}/advisory-library/compose", status_code=201)
 async def cp_compose_from_library(
     client_id: str,
@@ -924,6 +936,62 @@ async def cp_compose_from_library(
         crop_cosh_id=payload.crop_cosh_id,
         crop_name_en=crop_name_en,
         problems=[p.model_dump() for p in payload.problems],
+    )
+    await db.commit()
+    return result
+
+
+@router.post(
+    "/client/{client_id}/advisory-library/label-claim/compose",
+    status_code=201,
+)
+async def cp_compose_label_claim(
+    client_id: str,
+    payload: _LabelClaimComposePayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Compose picked CIBRC Label Claim rows into a DRAFT
+    SpRecommendation keyed on (client, crop, pest). Idempotent
+    find-or-create on the SpRec + Timeline; dedup check on picks
+    (same molecule+ai+formulation+method at the same timing is a
+    duplicate, soft-warn via response's `duplicates` array).
+
+    Payload:
+        {
+            crop_cosh_id, pest_cosh_id, timeline_band, group_type,
+            library_ids: [...]
+        }
+    Response: {sp_rec_id, timeline_id, composed: [], duplicates: [],
+               relation_type}
+    """
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    if payload.group_type not in (GROUP_INDEPENDENT, GROUP_OR, GROUP_AND):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_group_type",
+                "message": (
+                    f"group_type must be one of INDEPENDENT / OR / AND; "
+                    f"got {payload.group_type!r}."
+                ),
+            },
+        )
+    if not payload.library_ids:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "no_picks", "message": "At least one library_id is required."},
+        )
+
+    result = await compose_from_label_claim(
+        db,
+        client_id=client_id,
+        crop_cosh_id=payload.crop_cosh_id,
+        pest_cosh_id=payload.pest_cosh_id,
+        timeline_band=payload.timeline_band,
+        group_type=payload.group_type,
+        library_ids=payload.library_ids,
     )
     await db.commit()
     return result
