@@ -398,6 +398,30 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # Watermelon (only the 5 crops above have it).
     ("watermelon", "liriomyza trifolii"): "Leaf Miner",
 
+    # ── Okra Shoot And Fruit Borer family (user call 2026-12-07):
+    # Cosh canonical is "Okra - Shoot And Fruit Borer" (capital "And").
+    # Also exists: "Okra - Fruit Borer/Helicoverpa Caterpillar" (for
+    # the explicit Helicoverpa case, handled by the earlier alias
+    # above). CIBRC truncates / fragments heavily — Shoot, Fruit,
+    # Borer, Fruit borer, Shoot borer, Shoot /Fruit borer, etc. All
+    # map to the single Cosh canonical.
+    ("okra", "shoot"): "Shoot And Fruit Borer",
+    ("okra", "shoot borer"): "Shoot And Fruit Borer",
+    ("okra", "shoot /fruit borer"): "Shoot And Fruit Borer",
+    ("okra", "borer"): "Shoot And Fruit Borer",
+    ("okra", "fruit"): "Shoot And Fruit Borer",
+    ("okra", "fruit borer"): "Shoot And Fruit Borer",
+    ("okra", "fruit borers"): "Shoot And Fruit Borer",
+    # Compound rows where Shoot/Fruit Borer is one of several pests
+    # mentioned — pick that canonical (library downstream de-dupes).
+    ("okra", "spodoptera caterpillar fruit borer"): "Shoot And Fruit Borer",
+    ("okra", "aphid- aphis gossypii shoot"): "Shoot And Fruit Borer",
+    # Okra Mite family — Cosh has only bare "Okra - Mite"; all Red
+    # Spider Mite variants map here. Trailing-"and" case too.
+    ("okra", "red spider mite"): "Mite",
+    ("okra", "red spider mites"): "Mite",
+    ("okra", "mites and"): "Mite",
+
     # ── Mango Leaf Hoppers family (user call 2026-12-07): Cosh
     # canonical is "Mango - Leaf Hoppers" (plural). CIBRC has many
     # variants that all refer to the same pest complex (mainly
@@ -424,11 +448,10 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("groundnut", "helicoverpa armigera"): "Gram Pod Borer/Helicoverpa Caterpillar",
     ("groundnut", "american bollworm"): "Gram Pod Borer/Helicoverpa Caterpillar",
     ("okra", "helicoverpa armigera"): "Fruit Borer/Helicoverpa Caterpillar",
-    # Observed compound cell "Okra - fruit borer- Earias vitella" (1
-    # row, 2026-12-07). Earias vitella = Spotted Bollworm in Cotton,
-    # but Okra doesn't have a Bollworm canonical — it's folded into
-    # Fruit Borer. Lower-cased with embedded dash per `_pest_suffix_key`.
-    ("okra", "fruit borer- earias vitella"): "Fruit Borer/Helicoverpa Caterpillar",
+    # Earias vitella IS the Shoot And Fruit Borer species on Okra (not
+    # the Fruit Borer/Helicoverpa case) — corrected 2026-12-07 as part
+    # of the full Okra pest-name cleanup pass.
+    ("okra", "fruit borer- earias vitella"): "Shoot And Fruit Borer",
     # CIBRC "Red gram" canonicalises to "Pigeon Pea" upstream via
     # `_CROP_ALIASES`; scoped alias here keys on the canonical.
     ("pigeon pea", "helicoverpa armigera"): "Helicoverpa Caterpillar/Gram Pod Borer",
@@ -571,6 +594,10 @@ _PEST_SKIPS: set[tuple[str, str]] = {
     ("rice", "plant"),
     ("rice", "plant hopper"),  # same ambiguity after split
     ("rice", "plant hoppers"),
+    # ── Okra data-garbage (2026-12-07): dosage pasted into the Pest
+    # Name column. No recoverable pest info; skip silently.
+    ("okra", "0.02 g/plant"),
+    ("okra", "800 to 910 g/ha"),
 }
 
 # (2) Global rename: raw suffix key → canonical suffix, regardless of crop.
