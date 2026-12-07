@@ -308,11 +308,22 @@ _DOSAGE_UNIT_ALIASES: dict[str, str] = {
 #     canonical pest suffix.
 _PEST_ALIASES: dict[tuple[str, str], str] = {
     # ── Rice family (user audit 2026-12-06)
-    ("rice", "yellow stem borer"): "Stem borer",
-    ("rice", "brown plant hopper"): "Plant Hopper/Brown Plant Hopper",
-    ("rice", "green leaf hopper"): "Leaf hopper",
+    ("rice", "yellow stem borer"): "Stem Borer",
+    # NOTE: Cosh's canonical for brown plant hopper is bare
+    # "Rice - Brown Plant Hopper" (no slash form, as of 2026-12-07 probe).
+    # An earlier alias rewrote this to "Plant Hopper/Brown Plant Hopper"
+    # based on a user recollection that turned out wrong; removed.
+    # Slash-tolerance in `_match_tokens` now handles any residual drift.
+    ("rice", "green leaf hopper"): "Leaf Hopper",
     ("rice", "plant"): "Plant Hopper",       # observed truncated spelling
-    ("rice", "hoppers"): "Leaf hopper",      # observed truncated spelling
+    ("rice", "hoppers"): "Leaf Hopper",      # observed truncated spelling
+    # ── Row 621/622 merge — CIBRC data-entry bug (2026-12-07 user call):
+    # "Rice - White Backed Plant Hopper" got split on a stray line
+    # break into row 621 ("Rice - White") + row 622 ("Rice - Backed
+    # Plant Hopper"). Both aliases point to the merged Cosh canonical;
+    # downstream library de-dupes on (crop, pest, chemical, dosage).
+    ("rice", "white"): "White Backed Plant Hopper",
+    ("rice", "backed plant hopper"): "White Backed Plant Hopper",
     # ── Brinjal — 7 variants all mean Shoot and Fruit Borer
     ("brinjal", "fruit"): "Shoot and Fruit Borer",
     ("brinjal", "fruit borer"): "Shoot and Fruit Borer",
@@ -345,6 +356,20 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
         "Spotted Bollworm",
     ],
     ("cotton", "bollworm"): [
+        "American Bollworm",
+        "Pink Bollworm",
+        "Spiny Bollworm",
+        "Spotted Bollworm",
+    ],
+    # CIBRC typo observed 2026-12-07 at row 624: "Boll worms" (space
+    # inserted inside Bollworms). Same expansion target as bollworms.
+    ("cotton", "boll worms"): [
+        "American Bollworm",
+        "Pink Bollworm",
+        "Spiny Bollworm",
+        "Spotted Bollworm",
+    ],
+    ("cotton", "boll worm"): [
         "American Bollworm",
         "Pink Bollworm",
         "Spiny Bollworm",
@@ -505,6 +530,89 @@ def _is_int(v: Any) -> bool:
         return f == int(f)
     except (ValueError, TypeError):
         return False
+
+
+# ── Slash-alternative + plural/singular match tolerance ──────────────
+# Cosh's biological_names + common_names_of_inputs use slash-separated
+# alternates for synonymous names ("Cotton - American Bollworm /
+# Helicoverpa Caterpillar", "Flumite / Flufenzine", "Mite/Spider Mite").
+# Cosh also drifts on plural/singular (Cotton - Leaf Hopper vs Brinjal
+# - Leaf Hoppers). To avoid a flood of unmatched rows that are really
+# the same entity, the matcher canonicalises both the xlsx value AND
+# every catalog entry into a set of lookup tokens:
+#   - lowercase + collapse whitespace
+#   - for a "Crop - Pest" name, split pest part on '/' into alts
+#   - for each alt, also add a de-pluralised form of the last word
+# Match succeeds if the xlsx-side token set intersects the catalog's
+# aggregated token set. Applied by _cosh_match_report below.
+
+
+def _depluralize_last_word(s: str) -> Optional[str]:
+    """If the last word of s looks plural, return s with that word
+    singularised; else None. English rules only — good enough for the
+    biology nouns in the CIBRC/Cosh catalogs (hopper/hoppers,
+    aphid/aphids, nematode/nematodes, mite/mites, whitefly/whiteflies).
+    """
+    s = s.strip()
+    if not s:
+        return None
+    words = s.split()
+    if not words:
+        return None
+    last = words[-1]
+    low = last.lower()
+    if len(low) <= 2:
+        return None
+    # whiteflies → whitefly
+    if low.endswith("ies") and len(low) > 3:
+        new_last = last[:-3] + "y"
+    # tomatoes → tomato (but not species → specie)
+    elif low.endswith("es") and len(low) > 4 and low[-4] in "sxzh":
+        new_last = last[:-2]
+    # hoppers → hopper, but not glass → glas
+    elif low.endswith("s") and not low.endswith("ss") and not low.endswith("us"):
+        new_last = last[:-1]
+    else:
+        return None
+    return " ".join(words[:-1] + [new_last])
+
+
+_WS_RE = re.compile(r"\s+")
+_SLASH_SPLIT_RE = re.compile(r"\s*/\s*")
+
+
+def _match_tokens(name: str) -> set[str]:
+    """Canonical lookup tokens for a crop/pest/common-name value.
+    Handles slash-separated alternatives and plural/singular tolerance.
+    For 'Crop - Pest' names, slash-splitting applies only to the pest
+    portion (crop stays stable so Chilli/Mite doesn't bleed into a
+    non-Chilli entry).
+    """
+    name = _WS_RE.sub(" ", name.strip()).lower()
+    if not name:
+        return set()
+    # Detect 'Crop - Pest' pattern; split only pest on '/'
+    parts = name.split(" - ", 1)
+    if len(parts) == 2:
+        crop = parts[0].strip()
+        pest = parts[1].strip()
+        alts = [p.strip() for p in _SLASH_SPLIT_RE.split(pest) if p.strip()]
+        out: set[str] = set()
+        for alt in alts:
+            out.add(f"{crop} - {alt}")
+            dep = _depluralize_last_word(alt)
+            if dep and dep != alt:
+                out.add(f"{crop} - {dep}")
+        return out
+    # Non-"Crop - Pest" (e.g. a Common Name of Input with a slash)
+    alts = [p.strip() for p in _SLASH_SPLIT_RE.split(name) if p.strip()]
+    out = set()
+    for alt in alts:
+        out.add(alt)
+        dep = _depluralize_last_word(alt)
+        if dep and dep != alt:
+            out.add(dep)
+    return out
 
 
 # ── Combo-pesticide match (mirrors crop_health_normaliser._combo_match) ─
@@ -879,7 +987,19 @@ def _cosh_match_report(
     cosh_du_lower: set[str],
     cosh_form_lower: set[str],
 ) -> dict:
-    """Four match sub-reports: Crop, Pest, Common Name, misc Cosh."""
+    """Six match sub-reports: Crop, Pest, Common Name, Application
+    Method, Dosage Unit, Formulation.
+
+    Matching strategy (2026-12-07): canonicalise both the xlsx value
+    and each catalog entry via `_match_tokens` → lookup via set
+    intersection. This gives case-insensitive match + slash-alternative
+    tolerance (`Rice - Brown Plant Hopper` matches
+    `Rice - Plant Hopper/Brown Plant Hopper` AND Cosh's bare
+    `Rice - Brown Plant Hopper`) + plural/singular tolerance
+    (`Cotton - Leaf Hoppers` matches Cosh's `Cotton - Leaf Hopper`).
+    """
+    # Build token index per catalog once — avoids re-tokenising every
+    # row.
     specs = [
         (COL_CROP, cosh_crop_lower, False),
         (COL_PEST, cosh_pest_lower, False),
@@ -888,8 +1008,16 @@ def _cosh_match_report(
         (COL_FORM_DOSAGE_UNIT, cosh_du_lower, False),
         (COL_FORMULATION, cosh_form_lower, False),
     ]
+    catalog_token_sets: dict[str, set[str]] = {}
+    for col, catalog_lower, _ in specs:
+        tokens: set[str] = set()
+        for entry in catalog_lower:
+            tokens.update(_match_tokens(entry))
+        catalog_token_sets[col] = tokens
+
     out: dict = {}
     for col, catalog_lower, allow_combo in specs:
+        catalog_tokens = catalog_token_sets[col]
         total = 0
         matched = 0
         unmatched_counter: Counter = Counter()
@@ -899,8 +1027,8 @@ def _cosh_match_report(
             if not v:
                 continue
             total += 1
-            v_low = v.lower()
-            if v_low in catalog_lower:
+            v_tokens = _match_tokens(v)
+            if v_tokens & catalog_tokens:
                 matched += 1
                 p["_notes"].append(f"{col}: matched")
             elif allow_combo and _combo_match(v, catalog_lower):
