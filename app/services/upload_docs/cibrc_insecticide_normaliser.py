@@ -370,6 +370,22 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("pigeon pea", "spotted"): "Spotted Pod Borer",
     ("pigeon pea", "maruca vitrata"): "Spotted Pod Borer",
 
+    # ── Mango Leaf Hoppers family (user call 2026-12-07): Cosh
+    # canonical is "Mango - Leaf Hoppers" (plural). CIBRC has many
+    # variants that all refer to the same pest complex (mainly
+    # Idioscopus niveosparsus / I. nitidulus / Amritodus atkinsoni).
+    # Hopper/Leaf hopper/Idioscopus/I. niveosparsus → Leaf Hoppers.
+    ("mango", "hopper"): "Leaf Hoppers",
+    ("mango", "hoppers"): "Leaf Hoppers",
+    ("mango", "leaf hopper"): "Leaf Hoppers",       # singular drift
+    ("mango", "mango hopper"): "Leaf Hoppers",      # redundant "Mango" prefix
+    ("mango", "mango hoppers"): "Leaf Hoppers",     # redundant + plural
+    ("mango", "idioscopus"): "Leaf Hoppers",        # genus-only scientific
+    ("mango", "i. niveosparsus"): "Leaf Hoppers",   # abbreviated species
+    ("mango", "idioscopus niveosparsus"): "Leaf Hoppers",  # full scientific
+    ("mango", "idioscopus nitidulus"): "Leaf Hoppers",     # sibling species
+    ("mango", "amritodus atkinsoni"): "Leaf Hoppers",      # third hopper species
+
     # ── Scientific-name → per-crop canonical (user call 2026-12-07
     # confirmed; mappings derived from Cosh biological_names probe).
     # Helicoverpa armigera is called different things in different
