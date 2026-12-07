@@ -24,7 +24,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import String, Integer, Text, DateTime, ForeignKey, Index, JSON
+from sqlalchemy import String, Integer, Numeric, Text, DateTime, ForeignKey, Index, JSON
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -54,6 +54,16 @@ KNOWN_DOC_TYPES = frozenset({
     DOC_TYPE_CROP_HEALTH_ADVISORY,
     DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
 })
+
+
+# Chemistry-class tag for the Label Claim library table. Derived from
+# doc_type on publish; a column on `cibrc_label_claim_practice` so the
+# CP picker can filter by chemistry tab without joining back to the
+# source document.
+CHEMISTRY_CLASS_INSECTICIDE = "INSECTICIDE"
+DOC_TYPE_TO_CHEMISTRY_CLASS = {
+    DOC_TYPE_LABEL_CLAIM_INSECTICIDE: CHEMISTRY_CLASS_INSECTICIDE,
+}
 
 # Status enum. Only two values in v1 — UPLOADED (the live one) and
 # SUPERSEDED (replaced by a newer upload). Soft-delete via a new
@@ -196,6 +206,70 @@ class SpecificProblemPractice(Base):
 
     general_information: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     instructions: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    cosh_match_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False,
+    )
+
+
+class CibrcLabelClaimPractice(Base):
+    """CP-visible Label Claim library row — one per Normalised xlsx
+    data line from a published CIBRC Label Claim document. Populated
+    by `_rebuild_library_for_label_claim` on publish/unpublish.
+
+    Expansions (Cotton Bollworms → 4 variants, Chilli Thrips Mites →
+    2, Pigeon Pea Pod Borer → 3, etc.) produce multiple library rows
+    from a single source xlsx row — they share `source_row` and are
+    disambiguated by `expansion_index`.
+
+    Cosh resolution attempts at ingest. NULL fields for `crop_cosh_id`,
+    `pest_cosh_id`, and `common_name_cosh_id` indicate the normaliser
+    couldn't match the value against the Cosh catalog — the regulatory
+    data still enters the library but the CP picker's pest/crop filter
+    can only target resolved rows. `*_raw` string columns preserve the
+    post-normaliser canonical form for audit + later lookup.
+    """
+    __tablename__ = "cibrc_label_claim_practice"
+    __table_args__ = (
+        Index("ix_clc_chem_crop_pest", "chemistry_class", "crop_cosh_id", "pest_cosh_id"),
+        Index("ix_clc_chem_crop", "chemistry_class", "crop_cosh_id"),
+        Index("ix_clc_source_doc", "source_doc_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    source_doc_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("uploaded_documents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    source_row: Mapped[int] = mapped_column(Integer, nullable=False)
+    expansion_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    chemistry_class: Mapped[str] = mapped_column(String(30), nullable=False)
+
+    crop_cosh_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    crop_name_raw: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+
+    pest_cosh_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    pest_name_raw: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+
+    common_name_of_input: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    common_name_cosh_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    ai_concentration: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    formulation_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+
+    ai_dosage: Mapped[Optional[float]] = mapped_column(Numeric(14, 4), nullable=True)
+    ai_dosage_unit: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    formulation_dosage: Mapped[Optional[float]] = mapped_column(Numeric(14, 4), nullable=True)
+    formulation_dosage_unit: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    application_method: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+
+    waiting_period_days: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    volume_per_plant: Mapped[Optional[float]] = mapped_column(Numeric(14, 4), nullable=True)
+    volume_per_plant_unit: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    dosage_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
     cosh_match_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(

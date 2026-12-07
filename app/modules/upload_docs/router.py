@@ -37,6 +37,9 @@ from app.services.upload_docs.library_importer import (
 from app.services.upload_docs.cibrc_insecticide_normaliser import (
     normalise_cibrc_insecticide_xlsx,
 )
+from app.services.upload_docs.label_claim_importer import (
+    _rebuild_library_for_label_claim,
+)
 from app.services.upload_docs.sp_composer import (
     compose_recommendations_from_library,
 )
@@ -550,10 +553,10 @@ async def publish_to_cp(
         )
     doc.published_at = datetime.now(timezone.utc)
     doc.published_by_user_id = current_user.id
-    # Flush the publish flip so _rebuild_library_for_crop's SELECT
-    # inside the same session sees this row as the newest published.
+    # Flush the publish flip so the rebuild's SELECT inside the same
+    # session sees this row as the newest published.
     await db.flush()
-    await _rebuild_library_for_crop(db, doc.crop_cosh_id)
+    await _rebuild_library_for_doc(db, doc)
     await db.commit()
     await db.refresh(doc)
     return _doc_out(doc)
@@ -571,13 +574,30 @@ async def unpublish_from_cp(
         raise HTTPException(status_code=404, detail="Document not found.")
     doc.published_at = None
     doc.published_by_user_id = None
-    # Rebuild — if there's an older published version for this crop,
-    # the library falls back to it; otherwise the library goes empty.
+    # Rebuild — if there's an older published version for this
+    # (doc_type, crop_or_chemistry), the library falls back to it;
+    # otherwise the library goes empty.
     await db.flush()
-    await _rebuild_library_for_crop(db, doc.crop_cosh_id)
+    await _rebuild_library_for_doc(db, doc)
     await db.commit()
     await db.refresh(doc)
     return _doc_out(doc)
+
+
+async def _rebuild_library_for_doc(
+    db: AsyncSession, doc: UploadedDocument,
+) -> None:
+    """Dispatch to the right library rebuilder based on doc_type.
+    CROP_HEALTH_ADVISORY → `sa_specific_problem_practice` keyed on crop;
+    LABEL_CLAIM_* → `cibrc_label_claim_practice` keyed on chemistry
+    class (derived from doc_type)."""
+    if doc.doc_type == DOC_TYPE_CROP_HEALTH_ADVISORY:
+        await _rebuild_library_for_crop(db, doc.crop_cosh_id)
+    elif doc.doc_type == DOC_TYPE_LABEL_CLAIM_INSECTICIDE:
+        await _rebuild_library_for_label_claim(db, doc.doc_type)
+    # Unknown doc_type is a no-op — publish gate still flips, but
+    # no library is populated. Caller sees this as "publish succeeded"
+    # which matches v1 behaviour for doc types that pre-date Slice 2.
 
 
 # Peek into the current CP-visible library for a crop. SA-only
