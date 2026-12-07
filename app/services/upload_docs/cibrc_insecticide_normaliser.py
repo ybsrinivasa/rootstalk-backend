@@ -470,6 +470,49 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # Redundant prefix: "Tea - Tea Thrips" → "Tea - Thrips"
     ("tea", "tea thrips"): "Thrips",
 
+    # ── 2026-12-07 batch of 16 pest-name canonicalisations (user call).
+    # Each entry below maps a CIBRC variant to its Cosh canonical.
+    # Trailing "and" + punctuation are handled generically by
+    # `_strip_trail`; these aliases cover the specific per-crop renames.
+    ("brinjal", "red spider mite"): "Mite",
+    ("sugarcane", "top borer"): "Top Shoot Borer",
+    ("sugarcane", "top"): "Top Shoot Borer",
+    ("soybean", "green semilooper"): "Semilooper",
+    ("rice", "folder"): "Leaf Folder",       # truncation
+    # Tomato - Tomato fruit borer (redundant prefix) → Fruit Borer.
+    # The generic "Tomato - Fruit Borer" case already matches Cosh.
+    ("tomato", "tomato fruit borer"): "Fruit Borer",
+    # Rose Mite variants — Cosh has only bare "Rose - Mite"; all
+    # specific-species variants (Two Spotted, Red Spider, Spider)
+    # map to the generic.
+    ("rose", "two spotted"): "Mite",
+    ("rose", "two spotted mite"): "Mite",
+    ("rose", "two spotted mites"): "Mite",
+    ("rose", "red spider mite"): "Mite",
+    ("rose", "red spider mites"): "Mite",
+    ("rose", "spider mite"): "Mite",
+    # Chilli split-fragments from "Tobacco caterpillar" — the sibling
+    # fragment is usually the other half. Both land on Spodoptera
+    # Caterpillar (Cosh canonical, matches the existing global rewrite).
+    ("chilli", "tobacco"): "Spodoptera Caterpillar",
+    ("chilli", "caterpillar"): "Spodoptera Caterpillar",
+    # Pyrilla = Leaf Hopper on Sugarcane (common name for the pest
+    # Pyrilla perpusilla, which Cosh catalogues as Leaf Hopper).
+    ("sugarcane", "pyrilla"): "Leaf Hopper",
+    # Gray/Grey Weevil = Ash Weevil in Cotton context.
+    ("cotton", "grey weevil"): "Ash Weevil",
+    ("cotton", "gray weevil"): "Ash Weevil",   # future-proofing
+    # Mustard - Sawfly (bare) → Mustard Sawfly (Cosh's canonical
+    # repeats "Mustard" because it's the common name of the species,
+    # Athalia lugens proxima).
+    ("mustard", "sawfly"): "Mustard Sawfly",
+    # Apple Red Spider Mite → Apple - Mites (Cosh keeps European Red
+    # Mite and Two Spotted Mite as separate canonicals; the generic
+    # Red Spider Mite + Mite / Mites variants fold into bare Mites).
+    ("apple", "red spider mite"): "Mites",
+    # Groundnut Leaf feeder = Leaf Miner (Cosh canonical).
+    ("groundnut", "leaf feeder"): "Leaf Miner",
+
     # ── Mango Leaf Hoppers family (user call 2026-12-07): Cosh
     # canonical is "Mango - Leaf Hoppers" (plural). CIBRC has many
     # variants that all refer to the same pest complex (mainly
@@ -584,6 +627,29 @@ _PEST_SUBSTRING_REWRITES: list[tuple[re.Pattern, str, str]] = [
         re.compile(r"\bwhitegrub\b", re.IGNORECASE),
         "White Grub",
         "pest_whitegrub_canonical",
+    ),
+    # "Fall army worm" (CIBRC splits across spaces, inconsistent case)
+    # → "Fall Armyworm" (Cosh canonical, one word). ~20 rows on Maize
+    # alone across 7 case/spacing variants. Also pre-collapses any
+    # future Baby Corn / Jowar / Sugarcane / Sweet Corn occurrences
+    # (Cosh has Fall Armyworm for each of those crops too).
+    (
+        re.compile(r"\bfall\s+army\s+worm\b", re.IGNORECASE),
+        "Fall Armyworm",
+        "pest_fall_armyworm_canonical",
+    ),
+    # "Mealy bug" / "Mealy bugs" (CIBRC splits with a space) → Cosh's
+    # "Mealybug" / "Mealybugs" (no space). Grapes has the most but
+    # Cosh uses the single-word form consistently across crops.
+    (
+        re.compile(r"\bmealy\s+bugs\b", re.IGNORECASE),
+        "Mealybugs",
+        "pest_mealybug_canonical",
+    ),
+    (
+        re.compile(r"\bmealy\s+bug\b", re.IGNORECASE),
+        "Mealybug",
+        "pest_mealybug_canonical",
     ),
     # "white flies" / "white fly" (CIBRC splits with a space) → collapse
     # to Cosh's canonical single-word form. Plural first to avoid the
@@ -774,9 +840,10 @@ def _pest_suffix_key(raw_pest: str, canonical_crop: str) -> Optional[str]:
     if not raw_pest.lower().startswith(prefix.lower()):
         return None
     suffix = raw_pest[len(prefix):].strip()
-    # Strip trailing punctuation (seen "Brinjal - Fruit borer -",
-    # "Cotton - Bollworm.", "Cotton - Bollworm:" in the current dataset)
-    suffix = re.sub(r"[\s\-,:;.]+$", "", suffix)
+    # Strip trailing punctuation (incl. en/em dash) + trailing
+    # conjunction words ("and"/"or"/"&"). Shared helper matches
+    # `_clean_alt` so alias lookup + Cosh-match tokens agree.
+    suffix = _strip_trail(suffix)
     return suffix.lower()
 
 
@@ -960,15 +1027,32 @@ def _depluralize_last_word(s: str) -> Optional[str]:
 
 _WS_RE = re.compile(r"\s+")
 _SLASH_SPLIT_RE = re.compile(r"\s*/\s*")
-_TRAIL_PUNCT_RE = re.compile(r"[\s\-,:;.]+$")
+# ASCII hyphen + en-dash (U+2013) + em-dash (U+2014) + common punct.
+_TRAIL_PUNCT_RE = re.compile(r"[\s\-,:;.–—]+$")
+# Trailing conjunctions ("...and" / "...or" / "...&") — CIBRC frequently
+# leaves hanging words after a compound-pest cell got truncated.
+_TRAIL_CONJ_RE = re.compile(r"\s+(and|or|&)\s*$", re.IGNORECASE)
+
+
+def _strip_trail(s: str) -> str:
+    """Strip trailing punctuation (incl. en/em dash) AND trailing
+    conjunction words (and/or/&) from a pest suffix. Shared by
+    `_pest_suffix_key` (alias lookup) and `_clean_alt` (Cosh match
+    tokens) so both sides see the same canonical form."""
+    prev = None
+    while prev != s:
+        prev = s
+        s = _TRAIL_CONJ_RE.sub("", s)
+        s = _TRAIL_PUNCT_RE.sub("", s)
+    return s.strip()
 
 
 def _clean_alt(alt: str) -> str:
-    """Strip trailing whitespace + punctuation from an alternative.
-    Matches the semantics of `_pest_suffix_key`'s trailing-punct strip
-    so `"Cotton - Pink Bollworm:"` and `"Cotton - Pink Bollworm"` land
-    on the same token."""
-    return _TRAIL_PUNCT_RE.sub("", alt).strip()
+    """Strip trailing whitespace + punctuation + trailing conjunctions
+    from an alternative. Matches the semantics of `_pest_suffix_key`
+    so `"Cotton - Pink Bollworm:"`, `"Chilli - Thrips and"`, and
+    clean forms all land on the same token."""
+    return _strip_trail(alt)
 
 
 def _match_tokens(name: str) -> set[str]:
