@@ -451,6 +451,22 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # "Tea " match Cosh via case-insensitive tolerance; only the bare
     # forms need aliasing here (8 rows).
     ("tea", "mosquito bug"): "Tea Mosquito Bug",
+    # Pure "Tea - Tea" cells (garbled, 2 rows) also map to Tea
+    # Mosquito Bug per user intent (it's the most common Tea-specific
+    # pest; garbled rows most likely dropped the "Mosquito Bug" suffix
+    # during data entry).
+    ("tea", "tea"): "Tea Mosquito Bug",
+
+    # ── Other Tea cleanups (user call 2026-12-07)
+    # Looper family → Cosh's "Tea - Semilooper" (same pest; Cosh has
+    # only one looper canonical for Tea).
+    ("tea", "looper"): "Semilooper",
+    ("tea", "lopper"): "Semilooper",       # observed typo
+    ("tea", "tea looper"): "Semilooper",   # redundant prefix
+    # "Hopper caterpillar" is also Semilooper per user.
+    ("tea", "hopper caterpillar"): "Semilooper",
+    # Redundant prefix: "Tea - Tea Thrips" → "Tea - Thrips"
+    ("tea", "tea thrips"): "Thrips",
 
     # ── Mango Leaf Hoppers family (user call 2026-12-07): Cosh
     # canonical is "Mango - Leaf Hoppers" (plural). CIBRC has many
@@ -725,6 +741,17 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
         "Helicoverpa Caterpillar/Gram Pod Borer",
         "Spotted Pod Borer",
         "Spiny Pod Borer",
+    ],
+    # ── Tea generic Mites + compound (user call 2026-12-07):
+    # "Tea - Mites" is ambiguous — Cosh has five Tea mite canonicals.
+    # Expand to all five so the regulatory claim lands against each.
+    ("tea", "mites"): [
+        "Pink Mite", "Purple Mite", "Red Spider Mite",
+        "Scarlet Mite", "Yellow Mite",
+    ],
+    # Compound cell with two specific mites named — split into each.
+    ("tea", "scarlet mite red spider mite"): [
+        "Scarlet Mite", "Red Spider Mite",
     ],
     # Chilli Mites — Cosh splits into two slash-form entries, one for
     # spider mites, one for yellow mites.
