@@ -422,6 +422,20 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("okra", "red spider mites"): "Mite",
     ("okra", "mites and"): "Mite",
 
+    # ── Cardamom + Castor Shoot and Capsule Borer (user call 2026-12-07):
+    # User consolidated Cosh so the canonical is "Shoot and Capsule
+    # Borer" (combined) for both crops. Standalone "Capsule Borer" was
+    # removed from Cosh; standalone "Shoot Borer" still exists on
+    # Cardamom but any CIBRC variant maps to the combined canonical
+    # per user intent.
+    ("cardamom", "shoot"): "Shoot and Capsule Borer",
+    ("cardamom", "shoot borer"): "Shoot and Capsule Borer",
+    ("cardamom", "capsule borer"): "Shoot and Capsule Borer",
+    # Castor — forward-looking (not in current xlsx but CIBRC may add)
+    ("castor", "shoot"): "Shoot and Capsule Borer",
+    ("castor", "shoot borer"): "Shoot and Capsule Borer",
+    ("castor", "capsule borer"): "Shoot and Capsule Borer",
+
     # ── Mango Leaf Hoppers family (user call 2026-12-07): Cosh
     # canonical is "Mango - Leaf Hoppers" (plural). CIBRC has many
     # variants that all refer to the same pest complex (mainly
@@ -511,6 +525,15 @@ _PEST_SUBSTRING_REWRITES: list[tuple[re.Pattern, str, str]] = [
         re.compile(r"\bleafhopper\b", re.IGNORECASE),
         "Leaf Hopper",
         "pest_leafhopper_split",
+    ),
+    # "semi looper" (CIBRC splits with a space) → Cosh's "Semilooper"
+    # (no space). 1 row observed on Castor; applied globally so future
+    # CIBRC releases on other crops (Soybean, Pigeon Pea, etc.) pick up
+    # the same canonicalisation.
+    (
+        re.compile(r"\bsemi\s+looper\b", re.IGNORECASE),
+        "Semilooper",
+        "pest_semilooper_canonical",
     ),
     # "white flies" / "white fly" (CIBRC splits with a space) → collapse
     # to Cosh's canonical single-word form. Plural first to avoid the
