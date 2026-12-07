@@ -307,23 +307,36 @@ _DOSAGE_UNIT_ALIASES: dict[str, str] = {
 # (1) Scoped rename: (crop_canonical_lower, raw_pest_suffix_key) →
 #     canonical pest suffix.
 _PEST_ALIASES: dict[tuple[str, str], str] = {
-    # ── Rice family (user audit 2026-12-06)
+    # ── Rice hopper family (user call 2026-12-07): three canonicals
+    # Brown Plant Hopper / White Backed Plant Hopper / Green Leaf
+    # Hopper. CIBRC splits multi-word pest names across cells, so
+    # many stubs need mapping back to a canonical. Ambiguous leftovers
+    # (bare "Hopper", "Plant", "Leaf") go to _PEST_SKIPS above.
     ("rice", "yellow stem borer"): "Stem Borer",
-    # NOTE: Cosh's canonical for brown plant hopper is bare
-    # "Rice - Brown Plant Hopper" (no slash form, as of 2026-12-07 probe).
-    # An earlier alias rewrote this to "Plant Hopper/Brown Plant Hopper"
-    # based on a user recollection that turned out wrong; removed.
-    # Slash-tolerance in `_match_tokens` now handles any residual drift.
-    ("rice", "green leaf hopper"): "Leaf Hopper",
-    ("rice", "plant"): "Plant Hopper",       # observed truncated spelling
-    ("rice", "hoppers"): "Leaf Hopper",      # observed truncated spelling
-    # ── Row 621/622 merge — CIBRC data-entry bug (2026-12-07 user call):
-    # "Rice - White Backed Plant Hopper" got split on a stray line
-    # break into row 621 ("Rice - White") + row 622 ("Rice - Backed
-    # Plant Hopper"). Both aliases point to the merged Cosh canonical;
-    # downstream library de-dupes on (crop, pest, chemical, dosage).
+    # Brown Plant Hopper
+    ("rice", "brown plant"): "Brown Plant Hopper",
+    ("rice", "brown"): "Brown Plant Hopper",      # super-truncated
+    ("rice", "pests: brown plant"): "Brown Plant Hopper",  # 1 compound row
+    ("rice", "hopper (bph)"): "Brown Plant Hopper",        # BPH = Brown Plant Hopper
+    # White Backed Plant Hopper (adds to the existing white/backed aliases)
     ("rice", "white"): "White Backed Plant Hopper",
     ("rice", "backed plant hopper"): "White Backed Plant Hopper",
+    ("rice", "backed plant"): "White Backed Plant Hopper",
+    ("rice", "backed plant hopper and"): "White Backed Plant Hopper",
+    ("rice", "white back plant"): "White Backed Plant Hopper",
+    ("rice", "white back plant hopper"): "White Backed Plant Hopper",
+    ("rice", "back plant hopper"): "White Backed Plant Hopper",  # typo "Back"
+    ("rice", "white backed"): "White Backed Plant Hopper",
+    # Green Leaf Hopper (per user's three-canonical model; was previously
+    # aliased to "Leaf Hopper" but the user wants the more specific form)
+    ("rice", "green leaf hopper"): "Green Leaf Hopper",
+    ("rice", "green leaf"): "Green Leaf Hopper",
+    ("rice", "green"): "Green Leaf Hopper",       # super-truncated
+    # Compound multi-pest / redundant-prefix rows — pick the dominant
+    # canonical. Downstream de-dupes on (crop, pest, chemical, dosage).
+    ("rice", "rice leaf hopper"): "Leaf Hopper",   # redundant "Rice -" prefix
+    ("rice", "rice leaf folder"): "Leaf Folder",
+    ("rice", "green leaf hopper rice leaf hopper"): "Green Leaf Hopper",
     # ── Cotton bollworm family (user audit 2026-12-07):
     # Four Cosh canonicals exist — American/Pink/Spiny/Spotted Bollworm.
     # Egyptian bollworm is another name for Spotted bollworm (per user).
@@ -405,7 +418,50 @@ _PEST_SUBSTRING_REWRITES: list[tuple[re.Pattern, str, str]] = [
         "Bollworm",
         "pest_boll_worm_canonical",
     ),
+    # "planthoppers"/"planthopper" (no space) → "plant hoppers" /
+    # "plant hopper". Plural first to avoid partial-match by the
+    # singular rule. 5+ rows across Rice brown/white-backed variants.
+    (
+        re.compile(r"\bplanthoppers\b", re.IGNORECASE),
+        "Plant Hoppers",
+        "pest_planthopper_split",
+    ),
+    (
+        re.compile(r"\bplanthopper\b", re.IGNORECASE),
+        "Plant Hopper",
+        "pest_planthopper_split",
+    ),
+    # "leafhopper" (no space) → "leaf hopper". 1 row observed on Rice.
+    (
+        re.compile(r"\bleafhopper\b", re.IGNORECASE),
+        "Leaf Hopper",
+        "pest_leafhopper_split",
+    ),
 ]
+
+
+# ── Pest skip set ────────────────────────────────────────────────────
+# (crop_canonical_lower, pest_suffix_key) tuples that silently drop
+# the row. Used for CIBRC data-entry stubs left over after a multi-word
+# pest got cell-wrapped into fragments — the sibling fragment usually
+# already carries the full regulatory claim via a scoped alias. User
+# call 2026-12-07: "We have just three - Brown Plant Hopper; White
+# Backed Plant Hopper; Green Leaf Hopper." Fragments that don't match
+# one of the three canonicals aren't recoverable and would otherwise
+# clutter the match report with meaningless partial values.
+_PEST_SKIPS: set[tuple[str, str]] = {
+    # Rice hopper-family CIBRC-split leftovers
+    ("rice", "hopper"),        # pure leftover from "Brown Plant | Hopper" etc.
+    ("rice", "hoppers"),       # plural variant of above
+    ("rice", "hopper and"),    # trailing "and" variant
+    ("rice", "leaf"),          # too ambiguous (Hopper? Folder? Blast?)
+    # "Plant" alone — ambiguous between Brown Plant Hopper / White
+    # Backed Plant Hopper. Was previously aliased to "Plant Hopper"
+    # (not a Cosh canonical); now skipped.
+    ("rice", "plant"),
+    ("rice", "plant hopper"),  # same ambiguity after split
+    ("rice", "plant hoppers"),
+}
 
 # (2) Global rename: raw suffix key → canonical suffix, regardless of crop.
 _PEST_ALIASES_GLOBAL: dict[str, str] = {
@@ -970,6 +1026,32 @@ def normalise_cibrc_insecticide_xlsx(
                         })
                         corrected[COL_PEST] = new_pest
                         raw_pest = new_pest
+
+        # Pest skip — drop irrecoverable split leftovers (e.g. "Rice -
+        # Hopper" alone, after a sibling row already carried the full
+        # "Rice - Brown Plant Hopper" via scoped alias). Checked AFTER
+        # substring rewrites + crop-prefix rewrite so skip keys reference
+        # the canonical form. Row is removed from processed[]; preserved
+        # in skipped[] for audit.
+        canon_crop_for_skip = _trim(corrected.get(COL_CROP))
+        pest_suffix_for_skip = _pest_suffix_key(
+            _trim(corrected.get(COL_PEST)), canon_crop_for_skip,
+        )
+        if pest_suffix_for_skip is not None and (
+            (canon_crop_for_skip.lower(), pest_suffix_for_skip) in _PEST_SKIPS
+        ):
+            skipped.append({
+                "row": row_idx,
+                "reason": "pest_fragment",
+                "crop": canon_crop_for_skip,
+                "pest": _trim(corrected.get(COL_PEST)),
+                "message": (
+                    f"Pest {corrected.get(COL_PEST)!r} is a CIBRC "
+                    f"data-entry fragment (sibling row carries the "
+                    f"full regulatory claim). Skipped silently."
+                ),
+            })
+            continue
 
         # Pest-name alias + expansion (after crop-prefix rewrite + the
         # substring rewrites above, so suffix extraction uses the
