@@ -1026,6 +1026,79 @@ async def cp_list_label_claim_chemistry_classes(
     return out
 
 
+@router.get("/client/{client_id}/advisory-library/label-claim/crops")
+async def cp_list_label_claim_crops(
+    client_id: str,
+    chemistry_class: str = CHEMISTRY_CLASS_INSECTICIDE,
+    lang: str = "en",
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Crops that currently have published Label Claim library content
+    for the given chemistry class. Powers the crop dropdown in the CP
+    picker's Label Claim tab. Returns `[{cosh_id, name_en}]` sorted
+    alphabetically. Excludes unresolved-crop rows (where crop_cosh_id
+    is NULL) since the picker's crop dropdown can only show resolved
+    crops.
+    """
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    crop_ids = (await db.execute(
+        select(CibrcLabelClaimPractice.crop_cosh_id).distinct().where(
+            CibrcLabelClaimPractice.chemistry_class == chemistry_class,
+            CibrcLabelClaimPractice.crop_cosh_id.isnot(None),
+        )
+    )).scalars().all()
+    if not crop_ids:
+        return []
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    name_by_id = await resolve_names_by_cosh_id(db, crop_ids, lang)
+    out = [
+        {"cosh_id": cid, "name_en": name_by_id.get(cid) or cid}
+        for cid in crop_ids
+    ]
+    out.sort(key=lambda r: (r["name_en"] or "").lower())
+    return out
+
+
+@router.get("/client/{client_id}/advisory-library/label-claim/pests")
+async def cp_list_label_claim_pests(
+    client_id: str,
+    crop_cosh_id: str,
+    chemistry_class: str = CHEMISTRY_CLASS_INSECTICIDE,
+    lang: str = "en",
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Pests that currently have published Label Claim content for the
+    given (chemistry_class, crop). Powers the pest dropdown in the CP
+    picker. Excludes unresolved-pest rows (where pest_cosh_id is NULL)
+    — the Crop-level view still exposes those via /by-crop.
+    """
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    pest_ids = (await db.execute(
+        select(CibrcLabelClaimPractice.pest_cosh_id).distinct().where(
+            CibrcLabelClaimPractice.chemistry_class == chemistry_class,
+            CibrcLabelClaimPractice.crop_cosh_id == crop_cosh_id,
+            CibrcLabelClaimPractice.pest_cosh_id.isnot(None),
+        )
+    )).scalars().all()
+    if not pest_ids:
+        return []
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    name_by_id = await resolve_names_by_cosh_id(db, pest_ids, lang)
+    # Cosh biological_names are "Crop - Pest" format. Strip the crop
+    # prefix in the display name so the dropdown shows just the pest.
+    crop_names = await resolve_names_by_cosh_id(db, [crop_cosh_id], lang)
+    crop_prefix = f"{(crop_names.get(crop_cosh_id) or '').strip()} - "
+    out = []
+    for pid in pest_ids:
+        full = (name_by_id.get(pid) or pid).strip()
+        display = full[len(crop_prefix):] if full.startswith(crop_prefix) else full
+        out.append({"cosh_id": pid, "name_en": display, "full_name_en": full})
+    out.sort(key=lambda r: (r["name_en"] or "").lower())
+    return out
+
+
 @router.get("/client/{client_id}/advisory-library/label-claim/by-pest")
 async def cp_label_claim_by_pest(
     client_id: str,
