@@ -370,6 +370,34 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("pigeon pea", "spotted"): "Spotted Pod Borer",
     ("pigeon pea", "maruca vitrata"): "Spotted Pod Borer",
 
+    # ── Leaf Miner → Serpentine Leaf Miner (user call 2026-12-07):
+    # Cosh canonicalises "Leaf Miner" as "Serpentine Leaf Miner" ONLY
+    # for 5 crops (where Liriomyza trifolii is the dominant leaf-mining
+    # species): Tomato, Capsicum, Chilli, Cotton, Castor. For all
+    # other crops Cosh uses bare "Leaf Miner" — so this rewrite is
+    # scoped, not global. Applying globally would move values from
+    # matching to non-matching for Groundnut, Citrus, Gherkin, etc.
+    ("tomato", "leaf miner"): "Serpentine Leaf Miner",
+    ("tomato", "liriomyza trifolii"): "Serpentine Leaf Miner",
+    ("tomato", "and leaf miner"): "Serpentine Leaf Miner",  # stray "and" prefix (1 row)
+    ("capsicum", "leaf miner"): "Serpentine Leaf Miner",
+    ("capsicum", "liriomyza trifolii"): "Serpentine Leaf Miner",
+    ("chilli", "leaf miner"): "Serpentine Leaf Miner",
+    ("chilli", "liriomyza trifolii"): "Serpentine Leaf Miner",
+    ("cotton", "leaf miner"): "Serpentine Leaf Miner",
+    ("cotton", "liriomyza trifolii"): "Serpentine Leaf Miner",
+    ("castor", "leaf miner"): "Serpentine Leaf Miner",
+    ("castor", "liriomyza trifolii"): "Serpentine Leaf Miner",
+    # Redundant-prefix leaf-miner variants (CIBRC occasionally repeats
+    # the crop name inside the pest). Non-Serpentine crops → bare
+    # "Leaf Miner".
+    ("groundnut", "groundnut leaf miner"): "Leaf Miner",
+    ("mustard", "mustard leaf miner"): "Leaf Miner",
+    # Watermelon's Liriomyza trifolii → bare "Leaf Miner" because
+    # Cosh doesn't have a Serpentine Leaf Miner canonical for
+    # Watermelon (only the 5 crops above have it).
+    ("watermelon", "liriomyza trifolii"): "Leaf Miner",
+
     # ── Mango Leaf Hoppers family (user call 2026-12-07): Cosh
     # canonical is "Mango - Leaf Hoppers" (plural). CIBRC has many
     # variants that all refer to the same pest complex (mainly
