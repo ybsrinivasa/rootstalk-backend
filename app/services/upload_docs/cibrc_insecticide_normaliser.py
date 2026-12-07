@@ -437,6 +437,29 @@ _PEST_SUBSTRING_REWRITES: list[tuple[re.Pattern, str, str]] = [
         "Leaf Hopper",
         "pest_leafhopper_split",
     ),
+    # "white flies" / "white fly" (CIBRC splits with a space) → collapse
+    # to Cosh's canonical single-word form. Plural first to avoid the
+    # singular rule partial-matching. ~45 rows across many crops.
+    (
+        re.compile(r"\bwhite\s+flies\b", re.IGNORECASE),
+        "Whiteflies",
+        "pest_whitefly_canonical",
+    ),
+    (
+        re.compile(r"\bwhite\s+fly\b", re.IGNORECASE),
+        "Whitefly",
+        "pest_whitefly_canonical",
+    ),
+    # "Tobacco caterpillar" is CIBRC's common name for Spodoptera
+    # litura; Cosh canonical is the scientific name "Spodoptera
+    # Caterpillar" everywhere. ~50 rows across Chilli, Soybean,
+    # Cabbage, Tomato, Cotton, Groundnut, Capsicum. User call
+    # 2026-12-07 (user's "Spodopter" was a typo).
+    (
+        re.compile(r"\btobacco\s+caterpillar\b", re.IGNORECASE),
+        "Spodoptera Caterpillar",
+        "pest_tobacco_caterpillar_canonical",
+    ),
 ]
 
 
