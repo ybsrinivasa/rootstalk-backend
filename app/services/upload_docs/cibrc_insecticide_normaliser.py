@@ -141,9 +141,14 @@ _CROP_ALIASES: dict[str, str] = {
     "tobacco (nursery)": "Tobacco",
     "tomato nursery": "Tomato",
     "okra (seed treatment)": "Okra",
-    # Beans → French Bean (user call 2026-12-06 — the SE confirmed
-    # CIBRC's bare "Beans" maps to the French Bean entry in Cosh).
-    "beans": "French Bean",
+    # Beans / French bean → French Beans. User confirmed 2026-12-06
+    # that CIBRC's bare "Beans" maps to Cosh's French Beans entry;
+    # 2026-12-07 additionally flagged "French bean" (singular) as
+    # drift from Cosh's "French Beans" (title-case plural). My earlier
+    # alias value was "French Bean" (singular) — fixed here to match
+    # Cosh's actual canonical.
+    "beans": "French Beans",
+    "french bean": "French Beans",
     # Green Pea → Pea
     "green pea": "Pea",
 }
@@ -513,6 +518,47 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # Groundnut Leaf feeder = Leaf Miner (Cosh canonical).
     ("groundnut", "leaf feeder"): "Leaf Miner",
 
+    # ── 2026-12-07 batch #2 of 17 pest-name canonicalisations.
+    ("soybean", "leaf worm"): "Leaf Webber",
+    # "Paddy (Rice) - Rice Hispa" → crop canonicalises to Rice, then
+    # redundant "Rice" prefix on pest drops.
+    ("rice", "rice hispa"): "Hispa",
+    # Rice Stem Borer redundant-prefix variant (my existing alias
+    # ("rice", "yellow stem borer") → "Stem Borer" is a sibling pattern).
+    ("rice", "rice stem borer"): "Stem Borer",
+    # Rice - Blight truncation (Cosh has Bacterial Blight, Leaf Blight,
+    # Sheath Blight — the generic "Blight" per user maps to Bacterial).
+    ("rice", "blight"): "Bacterial Blight",
+    # Apple Spider Mite family — Cosh keeps European Red Mite and Two
+    # Spotted Mite as separate canonicals; anything else that reads as
+    # a generic "spider mite" variant folds into bare Mites.
+    ("apple", "spotted red"): "Mites",
+    ("apple", "spider mite"): "Mites",
+    ("apple", "european red spider mite"): "Mites",
+    # Chilli Fruit/Shoot Borer — Cosh has only "Chilli - Fruit Borer"
+    # (no Shoot Borer entry for Chilli). Both the Fruit truncation
+    # and the Shoot Borer variant fold into Fruit Borer per user.
+    ("chilli", "fruit"): "Fruit Borer",
+    ("chilli", "shoot borer"): "Fruit Borer",
+    # Tomato - Whitefly fly (stray "fly" after my substring collapse
+    # of "white fly" → "Whitefly"; original CIBRC must have had "White
+    # fly fly" — probably a copy-paste duplication).
+    ("tomato", "whitefly fly"): "Whitefly",
+    # Apple Woolly aphid (standard English spelling) → Cosh's less-
+    # standard "Wooly Aphid" spelling (single 'o').
+    ("apple", "woolly aphid"): "Wooly Aphid",
+    # Brinjal nematode family — user generalises all specific species
+    # (Root knot, Reniform) to Cosh's bare "Nematode" entry. Cosh does
+    # keep "Brinjal - Reniform Nematode" separately but user's intent
+    # is to fold into the generic.
+    ("brinjal", "root knot nematode"): "Nematode",
+    ("brinjal", "reni form nematode"): "Nematode",
+    # Peach Leaf curl aphid (and plural variant for Peaches crop which
+    # canonicalises to Peach). Both singular + plural alias keys since
+    # dict lookup is exact on the suffix.
+    ("peach", "leaf curl aphid"): "Aphid",
+    ("peach", "leaf curl aphids"): "Aphid",
+
     # ── Mango Leaf Hoppers family (user call 2026-12-07): Cosh
     # canonical is "Mango - Leaf Hoppers" (plural). CIBRC has many
     # variants that all refer to the same pest complex (mainly
@@ -603,12 +649,13 @@ _PEST_SUBSTRING_REWRITES: list[tuple[re.Pattern, str, str]] = [
         "Leaf Hopper",
         "pest_leafhopper_split",
     ),
-    # "semi looper" (CIBRC splits with a space) → Cosh's "Semilooper"
-    # (no space). 1 row observed on Castor; applied globally so future
-    # CIBRC releases on other crops (Soybean, Pigeon Pea, etc.) pick up
+    # "semi looper" / "semi-looper" (CIBRC splits with a space OR a
+    # hyphen) → Cosh's "Semilooper" (no separator). Castor had the
+    # original 1 row; Soybean batch 2026-12-07 added hyphen variants.
+    # Applied globally so future CIBRC releases on other crops pick up
     # the same canonicalisation.
     (
-        re.compile(r"\bsemi\s+looper\b", re.IGNORECASE),
+        re.compile(r"\bsemi[\s\-]+looper\b", re.IGNORECASE),
         "Semilooper",
         "pest_semilooper_canonical",
     ),
@@ -820,6 +867,20 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
     # Compound cell with two specific mites named — split into each.
     ("tea", "scarlet mite red spider mite"): [
         "Scarlet Mite", "Red Spider Mite",
+    ],
+
+    # ── 2026-12-07 batch #2 compound-cell expansions.
+    # Chilli - Thrips Mites → two separate pests.
+    ("chilli", "thrips mites"): ["Thrips", "Mite/Spider Mite"],
+    # Cotton - Whitefly Aphids → two separate pests (uses Cosh
+    # canonicals: Whitefly singular, Aphid singular).
+    ("cotton", "whitefly aphids"): ["Whitefly", "Aphid"],
+    # Paddy (Rice) - Brown plant hopper Gall midge → two pests.
+    # After crop canonicalisation: Rice - Brown plant hopper Gall midge.
+    # Suffix key "brown plant hopper gall midge" expands to the two
+    # specific Cosh canonicals.
+    ("rice", "brown plant hopper gall midge"): [
+        "Brown Plant Hopper", "Gall Midge",
     ],
     # Chilli Mites — Cosh splits into two slash-form entries, one for
     # spider mites, one for yellow mites.
