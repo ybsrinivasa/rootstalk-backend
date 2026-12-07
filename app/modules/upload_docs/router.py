@@ -1027,6 +1027,130 @@ def _practice_out(r: SpecificProblemPractice) -> dict:
 #     has a molecule in mind that's approved for a different pest)
 # ═══════════════════════════════════════════════════════════════════════
 
+@router.get("/client/{client_id}/advisory-library/composed-state")
+async def cp_composed_state(
+    client_id: str,
+    crop_cosh_id: str,
+    pest_cosh_id: str,
+    timeline_band: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Picker continuity endpoint — returns the current composed state
+    of the DRAFT SpRecommendation for (client, crop, pest) at the
+    chosen timeline_band. Both pickers (Advisory Library + Label Claim)
+    call this on mount + after every compose so already-composed rows
+    render with an "Added" badge + relation context.
+
+    Response shape:
+        {
+            sp_rec_id,         # NULL if no DRAFT exists yet
+            timeline_id,       # NULL if that timeline_band doesn't exist
+            composed: [
+                {
+                    practice_id,
+                    source,    # "ADVISORY_LIBRARY" | "LABEL_CLAIM" | null
+                    dedup_key: {
+                        common_name, ai_concentration,
+                        formulation_type, application_method,
+                    },
+                    relation_id,    # null if standalone
+                    relation_type,  # "OR" | "AND" | null
+                }
+            ]
+        }
+
+    The frontend computes the dedup_key per picker row and intersects
+    with the response's composed list to mark rows. relation_id lets
+    it visually group rows sharing a Relation (members of the same OR
+    group get the same color/letter badge).
+    """
+    from app.modules.advisory.models import (
+        Element, Practice, Relation, SPRecommendation, Timeline,
+    )
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+
+    # 1. Find the latest DRAFT SpRec for (client, crop, pest).
+    sp = (await db.execute(
+        select(SPRecommendation).where(
+            SPRecommendation.client_id == client_id,
+            SPRecommendation.crop_cosh_id == crop_cosh_id,
+            SPRecommendation.specific_problem_cosh_id == pest_cosh_id,
+            SPRecommendation.status == "DRAFT",
+        ).order_by(SPRecommendation.created_at.desc()).limit(1)
+    )).scalars().first()
+    if sp is None:
+        return {"sp_rec_id": None, "timeline_id": None, "composed": []}
+
+    # 2. Find the Timeline for the chosen band.
+    tl = (await db.execute(
+        select(Timeline).where(
+            Timeline.sp_recommendation_id == sp.id,
+            Timeline.name == timeline_band,
+        ).limit(1)
+    )).scalars().first()
+    if tl is None:
+        return {
+            "sp_rec_id": sp.id, "timeline_id": None, "composed": [],
+        }
+
+    # 3. All Practices in that Timeline + their Elements + Relations.
+    practices = (await db.execute(
+        select(Practice).where(Practice.timeline_id == tl.id)
+    )).scalars().all()
+    if not practices:
+        return {
+            "sp_rec_id": sp.id, "timeline_id": tl.id, "composed": [],
+        }
+    practice_ids = [p.id for p in practices]
+    elements = (await db.execute(
+        select(Element).where(Element.practice_id.in_(practice_ids))
+    )).scalars().all()
+    els_by_practice: dict[str, dict[str, str]] = {}
+    for el in elements:
+        bucket = els_by_practice.setdefault(el.practice_id, {})
+        if el.element_type not in bucket:
+            bucket[el.element_type] = el.value or ""
+
+    # Relation lookup for type resolution.
+    relation_ids = {p.relation_id for p in practices if p.relation_id}
+    rel_by_id: dict[str, Relation] = {}
+    if relation_ids:
+        rel_by_id = {
+            r.id: r for r in (await db.execute(
+                select(Relation).where(Relation.id.in_(relation_ids))
+            )).scalars().all()
+        }
+
+    composed = []
+    for p in practices:
+        els = els_by_practice.get(p.id, {})
+        rel_type = None
+        if p.relation_id:
+            rel = rel_by_id.get(p.relation_id)
+            if rel is not None:
+                rel_type = (
+                    rel.relation_type.value
+                    if hasattr(rel.relation_type, "value")
+                    else str(rel.relation_type)
+                )
+        composed.append({
+            "practice_id": p.id,
+            "source": p.source,
+            "dedup_key": {
+                "common_name": els.get("COMMON_NAME") or "",
+                "ai_concentration": els.get("AI_CONCENTRATION") or "",
+                "formulation_type": els.get("FORMULATION") or "",
+                "application_method": els.get("APPLICATION_METHOD") or "",
+            },
+            "relation_id": p.relation_id,
+            "relation_type": rel_type,
+        })
+    return {
+        "sp_rec_id": sp.id, "timeline_id": tl.id, "composed": composed,
+    }
+
+
 def _label_claim_row_out(r: CibrcLabelClaimPractice) -> dict:
     """Shape sent to CP picker. Preserves cosh_id fields so CP can do
     de-dup client-side if useful + the resolve-and-compose round-trip

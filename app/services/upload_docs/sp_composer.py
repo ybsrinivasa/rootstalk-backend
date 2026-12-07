@@ -856,6 +856,7 @@ async def compose_recommendations_from_library(
                     l1_type=l1_id,
                     l2_type=l2_id,
                     display_order=base_order + order_offset,
+                    source="ADVISORY_LIBRARY",
                 )
                 db.add(practice)
                 await db.flush()

@@ -513,6 +513,14 @@ class Practice(Base):
     # practice card on the farmer's PWA so the farmer recognises the
     # product on the dealer's shelf.
     brand_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Phase 4 Slice 3 Phase D (2026-12-07) — origin of this Practice.
+    # "ADVISORY_LIBRARY" composed from SA Advisory Library picks;
+    # "LABEL_CLAIM" composed from CIBRC Label Claim picks; NULL for
+    # manually-created practices (pre-Phase D rows + hand-edited ones).
+    # Drives the source chip on the SpRec page + lets the composed-
+    # state endpoint tag each existing Practice without reverse-matching
+    # Elements against library tables.
+    source: Mapped[str | None] = mapped_column(String(30), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     timeline: Mapped["Timeline"] = relationship("Timeline", back_populates="practices")

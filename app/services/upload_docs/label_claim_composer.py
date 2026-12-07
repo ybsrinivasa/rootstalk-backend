@@ -395,6 +395,7 @@ async def compose_from_label_claim(
             l1_type=l1_type,
             l2_type=l2_type,
             display_order=next_display_order,
+            source="LABEL_CLAIM",
         )
         db.add(practice)
         await db.flush()
