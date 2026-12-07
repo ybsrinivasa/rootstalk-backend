@@ -22,6 +22,8 @@ from app.modules.advisory.router import _assert_can_view_client_advisory
 from app.modules.upload_docs.models import (
     UploadedDocument,
     SpecificProblemPractice,
+    CibrcLabelClaimPractice,
+    CHEMISTRY_CLASS_INSECTICIDE,
     KNOWN_DOC_TYPES,
     DOC_TYPE_CROP_HEALTH_ADVISORY,
     DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
@@ -944,3 +946,148 @@ def _practice_out(r: SpecificProblemPractice) -> dict:
         "instructions": r.instructions,
         "cosh_match_notes": r.cosh_match_notes,
     }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Phase 4 Slice 3 — CP read endpoints for CIBRC Label Claim library.
+#
+# Three endpoints, all scoped under /client/{client_id}/ for auth:
+#   - /label-claim/chemistry-classes  → list chemistry tabs with published
+#     content (for sub-tabs; MVP returns just INSECTICIDE)
+#   - /label-claim/by-pest            → Pest-level view (primary)
+#   - /label-claim/by-crop            → Crop-level view (fallback when SE
+#     has a molecule in mind that's approved for a different pest)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _label_claim_row_out(r: CibrcLabelClaimPractice) -> dict:
+    """Shape sent to CP picker. Preserves cosh_id fields so CP can do
+    de-dup client-side if useful + the resolve-and-compose round-trip
+    doesn't need to re-fetch. `pest_name_raw` is the normalised pest
+    string (post-alias+substring) which the Crop-level view displays
+    so the SE knows which pest this molecule is approved for."""
+    return {
+        "id": r.id,
+        "chemistry_class": r.chemistry_class,
+        "crop_cosh_id": r.crop_cosh_id,
+        "crop_name_raw": r.crop_name_raw,
+        "pest_cosh_id": r.pest_cosh_id,
+        "pest_name_raw": r.pest_name_raw,
+        "common_name_of_input": r.common_name_of_input,
+        "common_name_cosh_id": r.common_name_cosh_id,
+        "ai_concentration": r.ai_concentration,
+        "formulation_type": r.formulation_type,
+        "ai_dosage": str(r.ai_dosage) if r.ai_dosage is not None else None,
+        "ai_dosage_unit": r.ai_dosage_unit,
+        "formulation_dosage": str(r.formulation_dosage) if r.formulation_dosage is not None else None,
+        "formulation_dosage_unit": r.formulation_dosage_unit,
+        "application_method": r.application_method,
+        "waiting_period_days": r.waiting_period_days,
+        "volume_per_plant": str(r.volume_per_plant) if r.volume_per_plant is not None else None,
+        "volume_per_plant_unit": r.volume_per_plant_unit,
+        "dosage_note": r.dosage_note,
+        "cosh_match_notes": r.cosh_match_notes,
+    }
+
+
+@router.get("/client/{client_id}/advisory-library/label-claim/chemistry-classes")
+async def cp_list_label_claim_chemistry_classes(
+    client_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Chemistry classes with any published Label Claim library rows.
+    Drives the chemistry sub-tabs in the CP picker. MVP returns
+    `[{"value": "INSECTICIDE", "label": "Insecticides"}]` when the
+    insecticide xlsx is published; grows to Fungicides/Herbicides/
+    Acaricides as those doc types start getting uploads.
+    """
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    classes = (await db.execute(
+        select(CibrcLabelClaimPractice.chemistry_class).distinct()
+    )).scalars().all()
+    # Stable display order: Insecticides first, then alphabetical for
+    # anything else (future chemistries).
+    _LABELS = {
+        CHEMISTRY_CLASS_INSECTICIDE: "Insecticides",
+        "FUNGICIDE": "Fungicides",
+        "HERBICIDE": "Herbicides",
+        "ACARICIDE": "Acaricides",
+    }
+    _ORDER = {
+        CHEMISTRY_CLASS_INSECTICIDE: 0,
+        "FUNGICIDE": 1,
+        "HERBICIDE": 2,
+        "ACARICIDE": 3,
+    }
+    out = [
+        {"value": c, "label": _LABELS.get(c, c.title())}
+        for c in sorted(classes, key=lambda c: (_ORDER.get(c, 99), c))
+    ]
+    return out
+
+
+@router.get("/client/{client_id}/advisory-library/label-claim/by-pest")
+async def cp_label_claim_by_pest(
+    client_id: str,
+    crop_cosh_id: str,
+    pest_cosh_id: str,
+    chemistry_class: str = CHEMISTRY_CLASS_INSECTICIDE,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Pest-level view — rows where both crop and pest are resolved
+    against the requested Cosh ids. Primary picker view. Order: by
+    common_name_of_input for predictable scanning, then source_row
+    for stability when the same molecule appears twice (different
+    formulation).
+    """
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    rows = (await db.execute(
+        select(CibrcLabelClaimPractice)
+        .where(
+            CibrcLabelClaimPractice.chemistry_class == chemistry_class,
+            CibrcLabelClaimPractice.crop_cosh_id == crop_cosh_id,
+            CibrcLabelClaimPractice.pest_cosh_id == pest_cosh_id,
+        )
+        .order_by(
+            CibrcLabelClaimPractice.common_name_of_input,
+            CibrcLabelClaimPractice.source_row,
+            CibrcLabelClaimPractice.expansion_index,
+        )
+    )).scalars().all()
+    return [_label_claim_row_out(r) for r in rows]
+
+
+@router.get("/client/{client_id}/advisory-library/label-claim/by-crop")
+async def cp_label_claim_by_crop(
+    client_id: str,
+    crop_cosh_id: str,
+    chemistry_class: str = CHEMISTRY_CLASS_INSECTICIDE,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Crop-level view — rows for the crop regardless of pest. Used
+    when SE has a specific molecule in mind that isn't in the Pest-
+    level list (molecule is CIBRC-approved for a different pest on
+    the same crop; SE's judgment extends the use). Each row carries
+    `pest_name_raw` so the picker can show "approved for X pest".
+
+    Order: by common_name_of_input (so SE can scan the molecule they
+    have in mind), then by pest_name_raw so rows of the same molecule
+    group together.
+    """
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    rows = (await db.execute(
+        select(CibrcLabelClaimPractice)
+        .where(
+            CibrcLabelClaimPractice.chemistry_class == chemistry_class,
+            CibrcLabelClaimPractice.crop_cosh_id == crop_cosh_id,
+        )
+        .order_by(
+            CibrcLabelClaimPractice.common_name_of_input,
+            CibrcLabelClaimPractice.pest_name_raw,
+            CibrcLabelClaimPractice.source_row,
+            CibrcLabelClaimPractice.expansion_index,
+        )
+    )).scalars().all()
+    return [_label_claim_row_out(r) for r in rows]
