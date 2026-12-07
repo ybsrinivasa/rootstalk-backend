@@ -760,6 +760,43 @@ async def cp_list_published_crops(
     return out
 
 
+def _dedup_form_ai(els: dict[str, str]) -> tuple[str, str]:
+    """Return (formulation_type, ai_concentration) for the dedup key,
+    tolerating two Element shapes:
+    - Chemical/fertiliser L2s: discrete FORMULATION + AI_CONCENTRATION
+    - Botanical/microbial pesticide L2s: single FORMULATION_AI_CONC
+      textbox like "EC · 1" (format `{formulation} · {ai}` per
+      sp_composer._make_elements_for_practice)
+
+    Needed because AL library rows always have discrete formulation
+    + ai_concentration columns; without this fallback the composed
+    Practice's dedup_key sees empty strings for those fields on L2s
+    that use the combined textbox, and the picker's row-match misses.
+    User-caught 2026-12-07 on Azadirachtin (Botanical Pesticide).
+    """
+    form = (els.get("FORMULATION") or "").strip()
+    ai = (els.get("AI_CONCENTRATION") or "").strip()
+    if form and ai:
+        return (form, ai)
+    combined = (els.get("FORMULATION_AI_CONC") or "").strip()
+    if combined:
+        parts = [p.strip() for p in combined.split("·") if p.strip()]
+        if len(parts) >= 2:
+            # Order per composer: formulation first, ai second.
+            if not form:
+                form = parts[0]
+            if not ai:
+                ai = parts[1]
+        elif len(parts) == 1:
+            # Just one component in the textbox — stash it in whichever
+            # field is still empty. Rare but tolerated.
+            if not form:
+                form = parts[0]
+            elif not ai:
+                ai = parts[0]
+    return (form, ai)
+
+
 # NOTE: /composed-state must register BEFORE the /{crop_cosh_id}
 # catch-all below — FastAPI matches by registration order, and the
 # catch-all accepts any string as `crop_cosh_id`, swallowing the
@@ -872,13 +909,14 @@ async def cp_composed_state(
                     if hasattr(rel.relation_type, "value")
                     else str(rel.relation_type)
                 )
+        form, ai = _dedup_form_ai(els)
         composed.append({
             "practice_id": p.id,
             "source": p.source,
             "dedup_key": {
                 "common_name": els.get("COMMON_NAME") or "",
-                "ai_concentration": els.get("AI_CONCENTRATION") or "",
-                "formulation_type": els.get("FORMULATION") or "",
+                "ai_concentration": ai,
+                "formulation_type": form,
                 "application_method": els.get("APPLICATION_METHOD") or "",
             },
             "relation_id": p.relation_id,
@@ -1018,6 +1056,7 @@ async def cp_composed_state_by_crop(
                     if hasattr(rel.relation_type, "value")
                     else str(rel.relation_type)
                 )
+        form, ai = _dedup_form_ai(els)
         composed.append({
             "problem_name": problem_name_by_pest.get(sp.specific_problem_cosh_id, ""),
             "problem_cosh_id": sp.specific_problem_cosh_id,
@@ -1026,8 +1065,8 @@ async def cp_composed_state_by_crop(
             "source": p.source,
             "dedup_key": {
                 "common_name": els.get("COMMON_NAME") or "",
-                "ai_concentration": els.get("AI_CONCENTRATION") or "",
-                "formulation_type": els.get("FORMULATION") or "",
+                "ai_concentration": ai,
+                "formulation_type": form,
                 "application_method": els.get("APPLICATION_METHOD") or "",
             },
             "relation_id": p.relation_id,
