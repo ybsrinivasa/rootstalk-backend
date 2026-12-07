@@ -468,6 +468,41 @@ _PEST_SUBSTRING_REWRITES: list[tuple[re.Pattern, str, str]] = [
         "Spodoptera Caterpillar",
         "pest_tobacco_caterpillar_canonical",
     ),
+    # Spodoptera family (user call 2026-12-07): all Spodoptera spp.
+    # and Spodoptera litura → "Spodoptera Caterpillar" (= the common
+    # Tobacco Caterpillar / Armyworm complex). Spodoptera frugiperda
+    # is EXCEPTED — it's Fall Armyworm, a distinct Cosh canonical
+    # (Maize/Baby Corn/Jowar/Sugarcane/Sweet Corn - Fall Armyworm).
+    # Order matters: specific species first, then bare "Spodoptera"
+    # with a negative lookahead so it doesn't double-fire on the
+    # output of earlier rules.
+    (
+        re.compile(r"\bspodoptera\s+frugiperda\b", re.IGNORECASE),
+        "Fall Armyworm",
+        "pest_spodoptera_frugiperda_canonical",
+    ),
+    (
+        re.compile(r"\bspodoptera\s+litura\b", re.IGNORECASE),
+        "Spodoptera Caterpillar",
+        "pest_spodoptera_litura_canonical",
+    ),
+    (
+        re.compile(r"\bspodoptera\s+spp\.?", re.IGNORECASE),
+        "Spodoptera Caterpillar",
+        "pest_spodoptera_spp_canonical",
+    ),
+    # Bare "Spodoptera" (genus alone, no species) — captures CIBRC
+    # one-offs "Groundnut - Spodoptera" / "Cabbage - Spodoptera". The
+    # negative lookahead prevents a second match on the "Spodoptera"
+    # part of the output of the rules above ("Spodoptera Caterpillar").
+    (
+        re.compile(
+            r"\bspodoptera\b(?!\s+(?:caterpillar|frugiperda|litura|spp))",
+            re.IGNORECASE,
+        ),
+        "Spodoptera Caterpillar",
+        "pest_spodoptera_bare_canonical",
+    ),
 ]
 
 
