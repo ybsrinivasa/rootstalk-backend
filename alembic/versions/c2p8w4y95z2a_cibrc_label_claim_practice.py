@@ -16,8 +16,15 @@ Cosh resolution attempts at ingest time:
   resolved rows. SE sees unmatched entries on the Crop-level view
   (or in a dedicated "regulatory residue" panel if we add one later).
 
-Revision ID: a9x6s2u85z1q
-Revises: z8w5r1t74y0p
+Revision ID: c2p8w4y95z2a
+Revises: h7e2a0c53i9y
+
+Previous attempt (now renamed) picked the revision ID a9x6s2u85z1q
+which collided with an existing Messaging migration. Also it keyed off
+z8w5r1t74y0p which is a middle-of-chain revision, not the current
+head. Correct parent is h7e2a0c53i9y (sa_specific_problem_practice,
+the latest Phase 2-3 Advisory Library migration).
+
 Create Date: 2026-12-07
 """
 from __future__ import annotations
@@ -26,8 +33,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision = "a9x6s2u85z1q"
-down_revision = "z8w5r1t74y0p"
+revision = "c2p8w4y95z2a"
+down_revision = "h7e2a0c53i9y"
 branch_labels = None
 depends_on = None
 
