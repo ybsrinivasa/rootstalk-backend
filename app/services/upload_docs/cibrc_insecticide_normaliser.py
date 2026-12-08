@@ -1468,6 +1468,39 @@ def normalise_cibrc_insecticide_xlsx(
             _validate_row(row_idx, expanded, errors, warnings)
             processed.append({"row": row_idx, "data": expanded, "_notes": []})
 
+    # ── Normalisation-time dedup (user call 2026-12-08) ─────────────
+    # CIBRC publishes multiple rows per (crop, pest, molecule) when it
+    # splits the same regulatory claim across several pest-name
+    # variants ("Cardamom - Shoot" / "Shoot borer" / "Capsule borer"
+    # all now alias to "Shoot and Capsule Borer"). Downstream library
+    # consumers don't need to see those duplicates.
+    #
+    # Key = 6-tuple (crop, pest, common_name, ai_concentration,
+    # formulation_type, application_method). Crop + pest MUST be in
+    # the key so Acephate-approved-for-Thrips doesn't collapse into
+    # Acephate-approved-for-ShootBorer (different regulatory claims).
+    # Dose excluded per user: "it would be rather very strange if two
+    # dosages are approved for the same pest."
+    seen_keys: set = set()
+    deduplicated: list[dict] = []
+    dedup_removed_count = 0
+    for p in processed:
+        d = p["data"]
+        def _k(col: str) -> str:
+            v = d.get(col)
+            return (str(v).strip().lower()) if v is not None else ""
+        key = (
+            _k(COL_CROP), _k(COL_PEST), _k(COL_COMMON_NAME),
+            _k(COL_AI_CONC), _k(COL_FORMULATION),
+            _k(COL_APPLICATION_METHOD),
+        )
+        if key in seen_keys:
+            dedup_removed_count += 1
+            continue
+        seen_keys.add(key)
+        deduplicated.append(p)
+    processed = deduplicated
+
     # Cosh match pass
     cosh_match = _cosh_match_report(
         processed,
@@ -1504,6 +1537,7 @@ def normalise_cibrc_insecticide_xlsx(
         "row_count": len(raw_rows),
         "kept": len(processed),
         "skipped": len(skipped),
+        "deduplicated": dedup_removed_count,
         "error_count": len(errors),
         "warning_count": len(warnings),
         "auto_correction_count": len(auto_corrections),
