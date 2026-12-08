@@ -38,7 +38,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # otherwise.
 from app.main import app  # noqa: F401
 from app.database import AsyncSessionLocal
-from app.modules.advisory.models import Element, Practice, SPRecommendation, Timeline
+from app.modules.advisory.models import (
+    Element, Practice, PracticeConditional, SPRecommendation, Timeline,
+)
 from app.services.upload_docs.dedup_keys import dedup_key_for_elements
 
 
@@ -57,6 +59,13 @@ async def _dedup_timeline(
     rows = (await db.execute(
         select(Element).where(Element.practice_id.in_(pr_ids))
     )).scalars().all()
+    # Fetch any conditionals on this Timeline's practices so we can
+    # (a) prefer conditional-carriers as survivors and (b) delete the
+    # losers' conditionals before dropping the practice rows.
+    conds = (await db.execute(
+        select(PracticeConditional).where(PracticeConditional.practice_id.in_(pr_ids))
+    )).scalars().all()
+    cond_pids: set[str] = {c.practice_id for c in conds}
 
     els_by_p: dict[str, dict[str, str]] = defaultdict(dict)
     el_rows_by_p: dict[str, list[Element]] = defaultdict(list)
@@ -74,15 +83,16 @@ async def _dedup_timeline(
     for k, members in groups.items():
         if len(members) < 2:
             continue
+        # Survivor preference: conditional > relation > lowest display_order.
+        with_cond = [m for m in members if m.id in cond_pids]
         with_rel = [m for m in members if m.relation_id]
-        no_rel = [m for m in members if not m.relation_id]
-        if with_rel:
-            # Keep the lowest-display_order relation-carrying member.
+        if with_cond:
+            keep = min(with_cond, key=lambda m: m.display_order)
+        elif with_rel:
             keep = min(with_rel, key=lambda m: m.display_order)
-            losers.extend([m for m in members if m.id != keep.id])
         else:
             keep = min(members, key=lambda m: m.display_order)
-            losers.extend([m for m in members if m.id != keep.id])
+        losers.extend([m for m in members if m.id != keep.id])
 
     if not losers:
         return (0, 0)
@@ -91,7 +101,14 @@ async def _dedup_timeline(
     elements_to_del = sum(len(el_rows_by_p.get(pid, [])) for pid in loser_ids)
 
     if commit:
-        # Delete Elements first (FK), then Practices.
+        # Delete conditionals first (if any), then Elements, then Practices.
+        loser_cond_ids = [c.practice_id for c in conds if c.practice_id in loser_ids]
+        if loser_cond_ids:
+            await db.execute(
+                delete(PracticeConditional).where(
+                    PracticeConditional.practice_id.in_(loser_cond_ids),
+                )
+            )
         await db.execute(
             delete(Element).where(Element.practice_id.in_(loser_ids))
         )
