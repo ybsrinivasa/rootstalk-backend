@@ -33,6 +33,10 @@ from collections import defaultdict
 from sqlalchemy import select, update, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
+# Import app.main first so all model modules register their mappers
+# — the Timeline <> StandardResponse relationship won't resolve
+# otherwise.
+from app.main import app  # noqa: F401
 from app.database import AsyncSessionLocal
 from app.modules.advisory.models import Element, Practice, SPRecommendation, Timeline
 from app.services.upload_docs.dedup_keys import dedup_key_for_elements
