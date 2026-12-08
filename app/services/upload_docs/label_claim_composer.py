@@ -59,6 +59,7 @@ from app.modules.upload_docs.models import (
 from app.services.upload_docs.sp_composer import (
     _build_cosh_lookups, _parse_timing, _build_relations_for_timeline,
 )
+from app.services.upload_docs.dedup_keys import dedup_key_for_elements
 
 
 # Group type sent by the picker. INDEPENDENT = no Relation; OR =
@@ -103,12 +104,16 @@ def _dedup_key(
     )
 
 
-def _library_dedup_key(lib: CibrcLabelClaimPractice) -> tuple[str, str, str, str]:
-    return _dedup_key(
-        lib.common_name_of_input,
-        lib.ai_concentration,
-        lib.formulation_type,
-        lib.application_method,
+def _library_dedup_key(lib: CibrcLabelClaimPractice) -> tuple:
+    # Label Claim rows are always INPUT L0 (chemistry molecules) — no
+    # GI branch. Produce the shared-format "INP" key so a prior AL
+    # practice for the same molecule is correctly matched.
+    return (
+        "INP",
+        _lower(lib.common_name_of_input),
+        _lower(lib.ai_concentration),
+        _lower(lib.formulation_type),
+        _lower(lib.application_method),
     )
 
 
@@ -137,15 +142,12 @@ async def _existing_dedup_keys_in_timeline(
         # practice, defensive).
         if el.element_type not in bucket:
             bucket[el.element_type] = el.value or ""
-    out: dict[tuple[str, str, str, str], str] = {}
+    out: dict[tuple, str] = {}
     for p in practices:
         els = els_by_practice.get(p.id, {})
-        key = _dedup_key(
-            els.get("COMMON_NAME"),
-            els.get("AI_CONCENTRATION"),
-            els.get("FORMULATION"),
-            els.get("APPLICATION_METHOD"),
-        )
+        # Use the shared key so cross-source dedup is consistent with
+        # the AL composer (and tolerates FORMULATION_AI_CONC textbox).
+        key = dedup_key_for_elements(p.l0_type, els)
         out.setdefault(key, p.id)
     return out
 

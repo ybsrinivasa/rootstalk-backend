@@ -43,6 +43,9 @@ from app.modules.advisory.models import (
     Element, Practice, PracticeL0, Relation, RelationType,
     SPRecommendation, Timeline,
 )
+from app.services.upload_docs.dedup_keys import (
+    dedup_key_for_elements, dedup_key_for_lib_row,
+)
 from app.services.relations import encode_role
 from app.modules.sync.models import CoshCoreItem
 from app.modules.upload_docs.models import SpecificProblemPractice
@@ -829,6 +832,33 @@ async def compose_recommendations_from_library(
                 db.add(tl)
                 await db.flush()
                 tl_count += 1
+                existing_keys: set[tuple] = set()
+            else:
+                # Dedup against Practices already in this Timeline.
+                # Scenario (2026-12-08 audit): SE re-composes the same
+                # library picks (e.g. first as individuals, then with OR
+                # ticked); without this filter, each re-compose stacked
+                # another full set into the Timeline. Mirrors the pattern
+                # the Label Claim composer uses.
+                existing_practices = (await db.execute(
+                    select(Practice).where(Practice.timeline_id == tl.id)
+                )).scalars().all()
+                existing_keys = set()
+                if existing_practices:
+                    pr_ids = [p.id for p in existing_practices]
+                    rows = (await db.execute(
+                        select(Element).where(Element.practice_id.in_(pr_ids))
+                    )).scalars().all()
+                    els_by_p: dict[str, dict[str, str]] = defaultdict(dict)
+                    for el in rows:
+                        if el.element_type not in els_by_p[el.practice_id]:
+                            els_by_p[el.practice_id][el.element_type] = el.value or ""
+                    for pr in existing_practices:
+                        existing_keys.add(
+                            dedup_key_for_elements(
+                                pr.l0_type, els_by_p.get(pr.id, {}),
+                            )
+                        )
             # Track per-practice metadata so we can build OR/AND
             # Relations after all Practice rows for this timeline
             # are in the session.
@@ -842,10 +872,25 @@ async def compose_recommendations_from_library(
                 .order_by(desc(Practice.display_order)).limit(1)
             )).scalar_one_or_none()
             base_order = (existing_max_order or -1) + 1
-            for order_offset, pid in enumerate(uniq_pids):
+            order_offset = 0
+            for pid in uniq_pids:
                 lib = lib_by_id.get(pid)
                 if lib is None:
                     continue
+                # Cross-call dedup: skip picks already represented in
+                # this Timeline. Also registers the key so a same-call
+                # repeat (unlikely after _dedup_sig) still dedups.
+                key = dedup_key_for_lib_row(
+                    l0_label=lib.l0,
+                    common_name_of_input=lib.common_name_of_input,
+                    ai_concentration=lib.ai_concentration,
+                    formulation_type=lib.formulation_type,
+                    application_method=lib.application_method,
+                    general_information=lib.general_information,
+                )
+                if key in existing_keys:
+                    continue
+                existing_keys.add(key)
                 l0 = _L0_MAP.get(lib.l0 or "", PracticeL0.INPUT)
                 # Map library's label text → canonical taxonomy IDs so
                 # the SP edit modal can pre-fill the L1/L2 dropdowns.
@@ -871,6 +916,7 @@ async def compose_recommendations_from_library(
                     "or_group": lib.or_group,
                     "and_group": lib.and_group,
                 })
+                order_offset += 1
                 pr_count += 1
             # Build OR / AND Relations from library group memberships.
             # Must run AFTER all Practice rows are flushed (relations
