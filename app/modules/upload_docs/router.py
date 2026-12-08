@@ -819,12 +819,13 @@ async def cp_composed_state(
 
     Response shape:
         {
-            sp_rec_id,         # NULL if no DRAFT exists yet
+            sp_rec_id,         # NULL if no SpRec exists yet
+            sp_status,         # "DRAFT" | "ACTIVE" | null
             timeline_id,       # NULL if that timeline_band doesn't exist
             composed: [
                 {
                     practice_id,
-                    source,    # "ADVISORY_LIBRARY" | "LABEL_CLAIM" | null
+                    source,     # "ADVISORY_LIBRARY" | "LABEL_CLAIM" | null
                     dedup_key: {
                         common_name, ai_concentration,
                         formulation_type, application_method,
@@ -835,27 +836,35 @@ async def cp_composed_state(
             ]
         }
 
-    The frontend computes the dedup_key per picker row and intersects
-    with the response's composed list to mark rows. relation_id lets
-    it visually group rows sharing a Relation (members of the same OR
-    group get the same color/letter badge).
+    Status widening (2026-12-08): returns both DRAFT and ACTIVE if
+    either exists. Preference order DRAFT > ACTIVE (SE is actively
+    editing a DRAFT if one exists; only fall back to the live advisory
+    when there isn't one). The frontend uses sp_status to lock Add
+    buttons on an ACTIVE-backed row — editing requires clone-to-draft.
     """
     from app.modules.advisory.models import (
         Element, Practice, Relation, SPRecommendation, Timeline,
     )
     await _assert_can_view_client_advisory(db, current_user.id, client_id)
 
-    # 1. Find the latest DRAFT SpRec for (client, crop, pest).
+    # 1. Prefer latest DRAFT; fall back to ACTIVE.
     sp = (await db.execute(
         select(SPRecommendation).where(
             SPRecommendation.client_id == client_id,
             SPRecommendation.crop_cosh_id == crop_cosh_id,
             SPRecommendation.specific_problem_cosh_id == pest_cosh_id,
-            SPRecommendation.status == "DRAFT",
-        ).order_by(SPRecommendation.created_at.desc()).limit(1)
+            SPRecommendation.status.in_(["DRAFT", "ACTIVE"]),
+        ).order_by(
+            # DRAFT sorts before ACTIVE; most recent of each wins.
+            (SPRecommendation.status == "DRAFT").desc(),
+            SPRecommendation.created_at.desc(),
+        ).limit(1)
     )).scalars().first()
     if sp is None:
-        return {"sp_rec_id": None, "timeline_id": None, "composed": []}
+        return {
+            "sp_rec_id": None, "sp_status": None,
+            "timeline_id": None, "composed": [],
+        }
 
     # 2. Find the Timeline for the chosen band.
     tl = (await db.execute(
@@ -866,7 +875,8 @@ async def cp_composed_state(
     )).scalars().first()
     if tl is None:
         return {
-            "sp_rec_id": sp.id, "timeline_id": None, "composed": [],
+            "sp_rec_id": sp.id, "sp_status": sp.status,
+            "timeline_id": None, "composed": [],
         }
 
     # 3. All Practices in that Timeline + their Elements + Relations.
@@ -875,7 +885,8 @@ async def cp_composed_state(
     )).scalars().all()
     if not practices:
         return {
-            "sp_rec_id": sp.id, "timeline_id": tl.id, "composed": [],
+            "sp_rec_id": sp.id, "sp_status": sp.status,
+            "timeline_id": tl.id, "composed": [],
         }
     practice_ids = [p.id for p in practices]
     elements = (await db.execute(
@@ -923,7 +934,8 @@ async def cp_composed_state(
             "relation_type": rel_type,
         })
     return {
-        "sp_rec_id": sp.id, "timeline_id": tl.id, "composed": composed,
+        "sp_rec_id": sp.id, "sp_status": sp.status,
+        "timeline_id": tl.id, "composed": composed,
     }
 
 
@@ -970,19 +982,26 @@ async def cp_composed_state_by_crop(
         select(SPRecommendation).where(
             SPRecommendation.client_id == client_id,
             SPRecommendation.crop_cosh_id == crop_cosh_id,
-            SPRecommendation.status == "DRAFT",
+            SPRecommendation.status.in_(["DRAFT", "ACTIVE"]),
         )
     )).scalars().all()
     if not sps:
         return {"composed": []}
 
-    # Group sps by (specific_problem_cosh_id). If any pest has
-    # multiple DRAFTs (shouldn't happen after the find-or-create fix
-    # + cleanup migration, but defensive), prefer the newest.
+    # Group sps by (specific_problem_cosh_id). Preference order:
+    # DRAFT > ACTIVE; within a status band, most recent wins. If both
+    # DRAFT + ACTIVE exist for a pest, DRAFT wins (SE is actively
+    # editing a copy; the ACTIVE is the published baseline). Status
+    # widened 2026-12-08 so "Added" badges survive past publish.
+    def _rank(sp: SPRecommendation) -> tuple:
+        return (
+            0 if sp.status == "DRAFT" else 1,
+            -(sp.created_at.timestamp() if sp.created_at else 0),
+        )
     sp_by_pest: dict[str, SPRecommendation] = {}
     for sp in sps:
         prev = sp_by_pest.get(sp.specific_problem_cosh_id)
-        if prev is None or (sp.created_at or 0) > (prev.created_at or 0):
+        if prev is None or _rank(sp) < _rank(prev):
             sp_by_pest[sp.specific_problem_cosh_id] = sp
 
     sp_ids = [sp.id for sp in sp_by_pest.values()]
@@ -1060,6 +1079,8 @@ async def cp_composed_state_by_crop(
         composed.append({
             "problem_name": problem_name_by_pest.get(sp.specific_problem_cosh_id, ""),
             "problem_cosh_id": sp.specific_problem_cosh_id,
+            "sp_rec_id": sp.id,
+            "sp_status": sp.status,
             "timeline_band": tl.name,
             "practice_id": p.id,
             "source": p.source,

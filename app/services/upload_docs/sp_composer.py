@@ -664,10 +664,17 @@ async def compose_recommendations_from_library(
                          practice_count}],
             "unresolved_problems": ["name1", "name2", ...],
             "totals": {recommendations, timelines, practices},
+            "blocked_by_active": [{problem_name, active_sp_id}, ...],
         }
+
+    `blocked_by_active` entries flag problems whose latest SpRec is
+    ACTIVE and has no corresponding DRAFT — SE must call
+    `clone-to-draft` on the active_sp_id before re-composing. See
+    `router.py::clone_client_sp_to_draft`.
     """
     created: list[dict] = []
     unresolved: list[str] = []
+    blocked_by_active: list[dict] = []
     totals = {"recommendations": 0, "timelines": 0, "practices": 0}
 
     # Collect all library practice ids up-front so we can bulk-fetch.
@@ -767,6 +774,13 @@ async def compose_recommendations_from_library(
         # problem). With find-or-create, both composers converge on
         # the same SpRec and the SP display page sees the complete
         # picture. User audit 2026-12-07.
+        #
+        # 2026-12-08 audit: if no DRAFT exists but an ACTIVE does, the
+        # compose must NOT silently create a new v=1 DRAFT — doing so
+        # (plus a subsequent publish) would replace the live advisory
+        # with a tiny new one. Instead, surface the block via
+        # `blocked_by_active` and let the frontend route the SE through
+        # `clone-to-draft` to start a new version.
         sp = (await db.execute(
             select(SPRecommendation).where(
                 SPRecommendation.client_id == client_id,
@@ -776,6 +790,22 @@ async def compose_recommendations_from_library(
             ).order_by(desc(SPRecommendation.created_at)).limit(1)
         )).scalars().first()
         if sp is None:
+            # Check for an ACTIVE row in the lineage before creating fresh.
+            active_sp = (await db.execute(
+                select(SPRecommendation).where(
+                    SPRecommendation.client_id == client_id,
+                    SPRecommendation.crop_cosh_id == crop_cosh_id,
+                    SPRecommendation.specific_problem_cosh_id == problem_cosh_id,
+                    SPRecommendation.status == "ACTIVE",
+                ).limit(1)
+            )).scalars().first()
+            if active_sp is not None:
+                blocked_by_active.append({
+                    "problem_name": problem_name,
+                    "problem_cosh_id": problem_cosh_id,
+                    "active_sp_id": active_sp.id,
+                })
+                continue
             sp = SPRecommendation(
                 specific_problem_cosh_id=problem_cosh_id,
                 client_id=client_id,
@@ -940,5 +970,6 @@ async def compose_recommendations_from_library(
     return {
         "created": created,
         "unresolved_problems": unresolved,
+        "blocked_by_active": blocked_by_active,
         "totals": totals,
     }

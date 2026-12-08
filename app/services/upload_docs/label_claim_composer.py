@@ -287,6 +287,11 @@ async def compose_from_label_claim(
 
     # 2. Find-or-create the DRAFT SpRecommendation for (client, crop,
     # pest). Picks the newest existing DRAFT if any; else creates fresh.
+    #
+    # 2026-12-08 audit: if an ACTIVE exists but no DRAFT, do NOT create
+    # a fresh v=1 DRAFT — a subsequent publish would wipe the live
+    # advisory. Raise 422 so the frontend routes the SE through
+    # `clone-to-draft` to start a new version off the ACTIVE row.
     sp = (await db.execute(
         select(SPRecommendation).where(
             SPRecommendation.client_id == client_id,
@@ -296,6 +301,24 @@ async def compose_from_label_claim(
         ).order_by(desc(SPRecommendation.created_at)).limit(1)
     )).scalars().first()
     if sp is None:
+        active_sp = (await db.execute(
+            select(SPRecommendation).where(
+                SPRecommendation.client_id == client_id,
+                SPRecommendation.crop_cosh_id == crop_cosh_id,
+                SPRecommendation.specific_problem_cosh_id == pest_cosh_id,
+                SPRecommendation.status == "ACTIVE",
+            ).limit(1)
+        )).scalars().first()
+        if active_sp is not None:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=422, detail={
+                "code": "advisory_is_active",
+                "message": (
+                    "This advisory is Active. Start a new version "
+                    "before adding practices."
+                ),
+                "active_sp_id": active_sp.id,
+            })
         sp = SPRecommendation(
             specific_problem_cosh_id=pest_cosh_id,
             client_id=client_id,
