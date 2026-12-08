@@ -10436,6 +10436,35 @@ async def get_client_sp(
     )
 
 
+@router.get("/client/{client_id}/sp-recommendations/{sp_id}/label-claim-chips")
+async def get_sp_label_claim_chips(
+    client_id: str, sp_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Per-Practice Label Claim relevance chips for one SpRec.
+    Response: `{chips: {<practice_id>: "PEST" | "CROP"}}`. Practices
+    with no chip are omitted. Both SA + CA portals call this alongside
+    the primary SP details fetch to render Pest/Crop Label Claim
+    badges next to each chemistry Practice.
+    """
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    # Sanity: SpRec exists and belongs to this client.
+    sp = (await db.execute(
+        select(SPRecommendation).where(
+            SPRecommendation.id == sp_id,
+            SPRecommendation.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if not sp:
+        raise HTTPException(status_code=404, detail="SP recommendation not found")
+    from app.services.upload_docs.label_claim_relevance import (
+        label_claim_relevance_for_sp,
+    )
+    chips = await label_claim_relevance_for_sp(db, sp_id)
+    return {"chips": chips}
+
+
 @router.delete(
     "/client/{client_id}/sp-recommendations/{sp_id}/timelines/{tl_id}/practices/{practice_id}",
     status_code=204,
