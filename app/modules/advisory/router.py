@@ -5667,8 +5667,15 @@ async def publish_global_package(
                 ],
             },
         )
-    pkg.version = compute_publish_version(
-        current_version=pkg.version, was_published=pkg.published_at is not None,
+    # Lineage-max versioning (2026-12-08 audit fix): mirror the
+    # client-level publish_package pattern so clone-to-draft + publish
+    # correctly advances version instead of resetting to 1. The prior
+    # `compute_publish_version(was_published=pkg.published_at is not None)`
+    # check saw only this row's history; a freshly-cloned DRAFT has
+    # published_at=NULL, so it landed at v=1 even with ACTIVE siblings.
+    pkg.version = await _next_lineage_version(
+        db, client_id=None,
+        crop_cosh_id=pkg.crop_cosh_id, name=pkg.name,
     )
     pkg.status = PackageStatus.ACTIVE
     pkg.published_at = datetime.now(timezone.utc)
@@ -8085,13 +8092,22 @@ async def publish_global_pg(
     for p in prev:
         p.status = "INACTIVE"
 
-    # PGRecommendation has no published_at; "first publish" is signalled
-    # by status=DRAFT. Once status moves to ACTIVE / INACTIVE, the row
-    # has been published at least once, so subsequent publishes
-    # increment normally.
-    pg.version = compute_publish_version(
-        current_version=pg.version, was_published=pg.status != "DRAFT",
-    )
+    # Lineage-max versioning (2026-12-08 audit fix): bump to
+    # max(other rows in lineage) + 1. The prior
+    # `compute_publish_version(was_published=pg.status != "DRAFT")`
+    # path read only this row's status, so a freshly-cloned DRAFT
+    # alongside an existing ACTIVE would reset the lineage to v=1.
+    # Mirrors `publish_client_pg`'s Batch R pattern — both global +
+    # client PG publishers now share the same semantics.
+    max_version = (await db.execute(
+        select(func.max(PGRecommendation.version)).where(
+            PGRecommendation.problem_group_cosh_id == pg.problem_group_cosh_id,
+            PGRecommendation.area_or_plant == pg.area_or_plant,
+            PGRecommendation.client_id.is_(None),
+            PGRecommendation.id != pg.id,
+        )
+    )).scalar()
+    pg.version = (max_version or 0) + 1
     pg.status = "ACTIVE"
     await db.commit()
     await db.refresh(pg)
@@ -10607,9 +10623,27 @@ async def publish_sp(
     for p in prev:
         p.status = "INACTIVE"
 
-    sp.version = compute_publish_version(
-        current_version=sp.version, was_published=sp.status != "DRAFT",
-    )
+    # Lineage-max versioning (2026-12-08 audit fix): bump to
+    # max(other rows in lineage) + 1 — mirrors the Batch R pattern
+    # that `publish_client_pg` already uses. The prior call —
+    # `compute_publish_version(was_published=sp.status != "DRAFT")` —
+    # read only THIS row's status, so a freshly-composed DRAFT (even
+    # one born alongside an ACTIVE sibling via the pre-fix composer)
+    # would be treated as first-publish and reset to v=1. That's how
+    # the For Demo / Tomato / Whitefly lineage ended up with 5 rows
+    # all stuck at v=1. SPRecommendation has no `published_at`, so
+    # the lineage filter uses status IN (ACTIVE, INACTIVE) to exclude
+    # fresh DRAFTs.
+    max_version = (await db.execute(
+        select(func.max(SPRecommendation.version)).where(
+            SPRecommendation.client_id == client_id,
+            SPRecommendation.crop_cosh_id == sp.crop_cosh_id,
+            SPRecommendation.specific_problem_cosh_id == sp.specific_problem_cosh_id,
+            SPRecommendation.status.in_(("ACTIVE", "INACTIVE")),
+            SPRecommendation.id != sp.id,
+        )
+    )).scalar()
+    sp.version = (max_version or 0) + 1
     sp.status = "ACTIVE"
     await db.commit()
     await db.refresh(sp)
