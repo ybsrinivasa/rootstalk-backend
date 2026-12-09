@@ -1867,18 +1867,26 @@ async def cp_sp_own_brand_chips(
     in `client_cosh_manufacturers`). Live derivation — no stored
     state.
 
-    Response shape (updated 2026-12-09 Phase 2):
+    Response shape (updated 2026-12-09 Phase 2b):
         {
-          "chips":     {practice_id: "OWN_BRAND" | "RECOMMENDED_BRAND"},
+          "chips":     {practice_id: "OWN_BRAND" | "RECOMMENDED_BRAND" | "STALE_BRAND"},
           "images":    {practice_id: "<library image_url>"},
         }
-    `chips` can now be either OWN_BRAND (brand's manufacturer in
-    client's linked set) or RECOMMENDED_BRAND (brand in client's
-    recommended set, manufacturer NOT linked). `images` is the
-    Client-scoped Brand Image Library fallback — same semantic
-    for both sources. Practices with a brand attached that is
-    neither Own nor Recommended (e.g. SE manually set a brand) are
-    omitted from the chips dict.
+
+    Chip values:
+      - OWN_BRAND         — brand's manufacturer in client's linked set.
+      - RECOMMENDED_BRAND — brand in client's Recommended list,
+                            manufacturer NOT linked.
+      - STALE_BRAND       — brand attached but neither Own nor
+                            Recommended (CA removed from Recommended
+                            after attach, OR SE manually set). Farmer
+                            still sees the brand; chip is a signal to
+                            the SE/CA to decide whether to clean up.
+
+    `images` is the Client-scoped Brand Image Library fallback. STALE
+    brands typically won't have a library image (upload is gated on
+    Own Brand set), but the join doesn't exclude them in case a
+    library row lingers after a manufacturer-link change.
     """
     from app.modules.advisory.router import _assert_can_view_client_advisory
     from app.modules.advisory.models import (
@@ -1957,6 +1965,19 @@ async def cp_sp_own_brand_chips(
             brand_by_practice[practice_id] = brand_cosh_ref
         elif brand_cosh_ref in recommended_ids:
             chips[practice_id] = "RECOMMENDED_BRAND"
+            brand_by_practice[practice_id] = brand_cosh_ref
+        else:
+            # Phase 2b (2026-12-09) — brand attached but neither in the
+            # client's linked manufacturers (Own) nor in their curated
+            # Recommended list. Two scenarios:
+            #   - CA removed the brand from Recommended after it had
+            #     already auto-attached to practices.
+            #   - SE manually typed/picked a brand that was never on
+            #     either list.
+            # Either way, surface to the SE so they can decide whether
+            # to clear the brand or re-add it to Recommended. The chip
+            # is informational only — the farmer still sees the brand.
+            chips[practice_id] = "STALE_BRAND"
             brand_by_practice[practice_id] = brand_cosh_ref
 
     # 4. Library brand-image URLs for the OWN_BRAND practices' brands.
