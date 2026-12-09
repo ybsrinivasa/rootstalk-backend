@@ -1568,3 +1568,29 @@ async def cp_label_claim_by_crop(
         )
     )).scalars().all()
     return [_label_claim_row_out(r) for r in rows]
+
+
+# ── Phase 5 Chunk B (2026-12-09) — Brand List / Own Brands ────────────────
+
+@router.get("/client/{client_id}/brand-list/own-brands")
+async def cp_list_own_brands(
+    client_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Phase 5 Own Brands list — brands manufactured by any of the
+    Client's SA-linked Cosh Manufacturers, filtered by the eligibility
+    gate (see `app/services/own_brands.py` docstring).
+
+    One row per (trade_name × common_name × L2) tuple. Combo brands
+    and cross-L2 common_names produce multiple rows — the picker UI
+    table renders each on its own line with the L2 chip discriminating.
+
+    Reuses the advisory read gate (`_assert_can_view_client_advisory`)
+    so SE / CA / CM-EDIT all see it; author surface shipped later
+    adds the stricter edit gate on PUT endpoints when Recommended
+    Brands arrives in Phase 2.
+    """
+    from app.services.own_brands import list_eligible_own_brands
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    return await list_eligible_own_brands(db, client_id)
