@@ -58,7 +58,7 @@ from app.modules.upload_docs.models import (
 )
 from app.services.upload_docs.sp_composer import (
     _build_ai_lookup_for_common_names, _build_cosh_lookups,
-    _parse_timing, _build_relations_for_timeline,
+    _normalize_ai_text, _parse_timing, _build_relations_for_timeline,
 )
 from app.services.upload_docs.dedup_keys import dedup_key_for_elements
 from app.services.own_brand_matcher import (
@@ -456,7 +456,7 @@ async def compose_from_label_claim(
         # cosh_ids: common_name comes from the library row directly,
         # ai via the cascaded lookup, formulation via cosh_lookups.
         cn_cosh_id = lib.common_name_cosh_id
-        ai_text = (lib.ai_concentration or "").strip().lower()
+        ai_text = _normalize_ai_text(lib.ai_concentration)
         form_text = (lib.formulation_type or "").strip().lower()
         ai_cosh_id = ai_lookup.get((cn_cosh_id or "", ai_text)) if (cn_cosh_id and ai_text) else None
         form_cosh_id = cosh_lookups.get("formulation", {}).get(form_text) if form_text else None

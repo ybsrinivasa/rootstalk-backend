@@ -453,9 +453,38 @@ async def _build_ai_lookup_for_common_names(
         )
         for o in opts:
             name = (o.get("name") or "").strip().lower()
-            if name:
-                out[(cn_id, name)] = o["cosh_id"]
+            if not name:
+                continue
+            # Index under both the raw lowercased name AND the
+            # numeric-normalized form, so a CIBRC-side "04.90" still
+            # finds a Cosh-side "4.9" (user caught 2026-12-09). Combo
+            # AIs like "5 + 40" fall through to the raw key.
+            out[(cn_id, name)] = o["cosh_id"]
+            norm = _normalize_ai_text(name)
+            if norm and norm != name:
+                out.setdefault((cn_id, norm), o["cosh_id"])
     return out
+
+
+def _normalize_ai_text(s: Optional[str]) -> str:
+    """Canonicalise an AI-concentration display string for matching.
+
+    Numeric values: parse as float, strip trailing zeros + leading
+    zeros. `"04.90"` → `"4.9"`, `"5"` → `"5"`, `"5.00"` → `"5"`.
+    Anything that doesn't parse (combo AIs like `"5 + 40"`,
+    unknowns) returns the raw stripped-lower form so the caller can
+    still attempt a literal match.
+    """
+    if not s:
+        return ""
+    raw = s.strip().lower()
+    try:
+        f = float(raw)
+    except (TypeError, ValueError):
+        return raw
+    if f == int(f):
+        return str(int(f))
+    return f"{f:g}"
 
 
 async def _resolve_problem_cosh_id(
@@ -960,7 +989,7 @@ async def compose_recommendations_from_library(
                 # add to needs_brand_choice for sync SE resolution.
                 if l0 == PracticeL0.INPUT:
                     cn_text = (lib.common_name_of_input or "").strip().lower()
-                    ai_text = (lib.ai_concentration or "").strip().lower()
+                    ai_text = _normalize_ai_text(lib.ai_concentration)
                     form_text = (lib.formulation_type or "").strip().lower()
                     cn_cosh_id = cosh_lookups.get("common_name", {}).get(cn_text) if cn_text else None
                     ai_cosh_id = ai_lookup.get((cn_cosh_id or "", ai_text)) if (cn_cosh_id and ai_text) else None
