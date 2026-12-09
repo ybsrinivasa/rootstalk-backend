@@ -2216,3 +2216,237 @@ async def cp_set_recommended_lock(
     client.lock_recommended_brands = lock
     await db.commit()
     return {"lock_recommended_brands": lock}
+
+
+# ── Phase 5 Phase 2 Chunk G (2026-12-09) — Recommended Brands Add cascade ──
+
+
+@router.get("/client/{client_id}/brand-list/l2-tree")
+async def cp_brand_list_l2_tree(
+    client_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """L0=INPUT taxonomy tree, flattened for the Add-brand modal's
+    first step. Derived from `TAXONOMY["INPUT"]` so there's no
+    drift between picker + composer taxonomies.
+
+    Response: `[{l1, l2, l1_display, l2_display}]` sorted by L1
+    then L2 — same casing the Edit Practice modal uses.
+    """
+    from app.modules.advisory.router import _assert_can_view_client_advisory
+    from app.services.practice_taxonomy import TAXONOMY
+    from app.services.own_brands import INPUT_L2_TYPES
+
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+
+    def humanise(s: str) -> str:
+        return " ".join(w.capitalize() for w in s.lower().split("_"))
+
+    rows: list[dict] = []
+    for l1_name, l2_list in TAXONOMY.get("INPUT", {}).items():
+        for l2_name in l2_list:
+            if l2_name not in INPUT_L2_TYPES:
+                continue
+            rows.append({
+                "l1": l1_name,
+                "l2": l2_name,
+                "l1_display": humanise(l1_name),
+                "l2_display": humanise(l2_name),
+            })
+    rows.sort(key=lambda r: (r["l1_display"], r["l2_display"]))
+    return rows
+
+
+@router.get("/client/{client_id}/brand-list/common-names")
+async def cp_brand_list_common_names(
+    client_id: str,
+    l2: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Common names eligible for this L2 in the Add-brand modal's
+    second step. Delegates to `list_common_names_for_l2` which
+    already applies the Phase 2-3 completeness filter.
+
+    Response: `[{cosh_id, name}]` sorted by name.
+    """
+    from app.modules.advisory.router import _assert_can_view_client_advisory
+    from app.services.cosh_options_view import list_common_names_for_l2
+
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    opts = await list_common_names_for_l2(db, l2_type=l2)
+    # Strip concentration dict if present — picker just needs name + id.
+    return [{"cosh_id": o["cosh_id"], "name": o.get("name") or o["cosh_id"]}
+            for o in opts]
+
+
+@router.get("/client/{client_id}/brand-list/brands-for-common-name")
+async def cp_brand_list_brands_for_common_name(
+    client_id: str,
+    common_name_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Brands eligible to add as Recommended Brands for this common
+    name. Filtered to brands with (manufacturer + ai + formulation)
+    populated (same eligibility gate the Phase 1 matcher uses).
+
+    Annotates each row:
+      - `already_recommended`  — brand already in client's Recommended list
+      - `is_own_brand`        — brand's manufacturer in client's linked set
+                                 (CA may still deliberately double-list)
+
+    Response: `[{brand_cosh_id, brand_name, manufacturer_cosh_id,
+    manufacturer_name, ai_concentration, formulation_name,
+    already_recommended, is_own_brand}]` sorted by brand name.
+    """
+    from app.modules.advisory.router import _assert_can_view_client_advisory
+    from app.modules.clients.models import (
+        ClientCoshManufacturer, ClientRecommendedBrand,
+    )
+    from app.modules.orders.models import BrandLookupCache
+    from app.services.own_brands import _en_name
+
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+
+    # 1. All brands in cache for this common_name with full eligibility.
+    cache_rows = (await db.execute(
+        select(BrandLookupCache).where(
+            BrandLookupCache.common_name_cosh_id == common_name_cosh_id,
+            BrandLookupCache.manufacturer_cosh_id.isnot(None),
+            BrandLookupCache.ai_concentration_cosh_id.isnot(None),
+            BrandLookupCache.formulation_cosh_id.isnot(None),
+        )
+    )).scalars().all()
+    if not cache_rows:
+        return []
+
+    # 2. Client's manufacturer set (for is_own_brand flag).
+    linked_mfr_ids = {
+        r[0] for r in (await db.execute(
+            select(ClientCoshManufacturer.cosh_manufacturer_id).where(
+                ClientCoshManufacturer.client_id == client_id,
+            )
+        )).all()
+    }
+
+    # 3. Client's already-recommended set (for already_recommended flag).
+    already_ids = {
+        r[0] for r in (await db.execute(
+            select(ClientRecommendedBrand.brand_cosh_id).where(
+                ClientRecommendedBrand.client_id == client_id,
+            )
+        )).all()
+    }
+
+    # 4. Dedupe brands — cache can have one row per (brand × cn), but
+    # here cn is fixed so each brand appears at most once in practice.
+    # Keep first-seen per brand_cosh_id defensively.
+    seen: set[str] = set()
+    out: list[dict] = []
+    for cache in cache_rows:
+        bid = cache.trade_name_cosh_id
+        if bid in seen:
+            continue
+        seen.add(bid)
+        out.append({
+            "brand_cosh_id": bid,
+            "brand_name": _en_name(
+                cache.trade_name_translations, cache.trade_name,
+            ),
+            "manufacturer_cosh_id": cache.manufacturer_cosh_id,
+            "manufacturer_name": _en_name(
+                cache.manufacturer_translations,
+                cache.manufacturer_name or cache.manufacturer_cosh_id or "",
+            ),
+            "ai_concentration": cache.ai_concentration_display,
+            "formulation_name": _en_name(
+                cache.formulation_translations,
+                cache.formulation_name or cache.formulation_cosh_id or "",
+            ),
+            "already_recommended": bid in already_ids,
+            "is_own_brand": cache.manufacturer_cosh_id in linked_mfr_ids,
+        })
+    out.sort(key=lambda r: (r["brand_name"] or "").casefold())
+    return out
+
+
+@router.post("/client/{client_id}/brand-list/recommended-brands")
+async def cp_add_recommended_brand(
+    client_id: str,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Add a brand to this client's Recommended Brands.
+
+    Payload: `{brand_cosh_id}`.
+
+    Validates:
+      - brand_cosh_id exists in brand_lookup_cache (404 otherwise)
+      - not already recommended (409 — client UI should disable the
+        row, but defensive on race)
+
+    Response: `{added: true, brand_cosh_id, retro_attach: null}`.
+    retro_attach stays null in Chunk G — Chunk I wires it to fire +
+    returns `{practices_attached, by_sprec}`.
+
+    No manufacturer-link guardrail: a CA may deliberately add a
+    brand whose manufacturer is already in `client_cosh_manufacturers`
+    (double-list). The Add-modal row dims it with a tooltip but
+    doesn't block.
+    """
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.clients.models import ClientRecommendedBrand
+    from app.modules.orders.models import BrandLookupCache
+
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+
+    brand_cosh_id = payload.get("brand_cosh_id")
+    if not isinstance(brand_cosh_id, str) or not brand_cosh_id:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "missing_brand_cosh_id",
+                    "message": "brand_cosh_id is required."},
+        )
+
+    # Validate brand exists in cache.
+    exists = (await db.execute(
+        select(BrandLookupCache.trade_name_cosh_id).where(
+            BrandLookupCache.trade_name_cosh_id == brand_cosh_id,
+        ).limit(1)
+    )).scalar_one_or_none()
+    if exists is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "brand_not_in_cache",
+                    "message": "Brand not found in the catalog."},
+        )
+
+    # Already recommended check — soft (409 with code so CP can show
+    # a friendly 'already added' toast).
+    already = (await db.execute(
+        select(ClientRecommendedBrand).where(
+            ClientRecommendedBrand.client_id == client_id,
+            ClientRecommendedBrand.brand_cosh_id == brand_cosh_id,
+        )
+    )).scalar_one_or_none()
+    if already is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "already_recommended",
+                    "message": "This brand is already in your Recommended list."},
+        )
+
+    db.add(ClientRecommendedBrand(
+        client_id=client_id,
+        brand_cosh_id=brand_cosh_id,
+        added_by=current_user.id,
+    ))
+    await db.commit()
+    return {
+        "added": True,
+        "brand_cosh_id": brand_cosh_id,
+        "retro_attach": None,  # Chunk I wires this
+    }
