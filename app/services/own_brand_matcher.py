@@ -35,8 +35,31 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.clients.models import ClientCoshManufacturer
+from app.modules.clients.models import ClientCoshManufacturer, ClientRecommendedBrand
 from app.modules.orders.models import BrandLookupCache
+
+
+_BRAND_CACHE_SELECT = (
+    BrandLookupCache.trade_name_cosh_id,
+    BrandLookupCache.trade_name,
+    BrandLookupCache.trade_name_translations,
+    BrandLookupCache.manufacturer_cosh_id,
+    BrandLookupCache.manufacturer_name,
+    BrandLookupCache.manufacturer_translations,
+)
+
+
+def _row_to_brand_dict(row, source: str) -> dict:
+    tn_id, tn_name, tn_tr, mfr_id, mfr_name, mfr_tr = row
+    return {
+        "brand_cosh_id": tn_id,
+        "brand_name": tn_name,
+        "brand_translations": tn_tr or {},
+        "manufacturer_cosh_id": mfr_id,
+        "manufacturer_name": mfr_name,
+        "manufacturer_translations": mfr_tr or {},
+        "source": source,  # "OWN" | "RECOMMENDED"
+    }
 
 
 async def match_brands_for_practice(
@@ -47,31 +70,28 @@ async def match_brands_for_practice(
     ai_cosh_id: Optional[str],
     formulation_cosh_id: Optional[str],
 ) -> list[dict]:
-    """Return all Own Brands that match this practice's
-    (common_name, ai, formulation) triple.
+    """Return brand candidates that match this practice's
+    (common_name, ai, formulation) triple, from either the Client's
+    Own Brands or Recommended Brands.
 
-    Returns `[]` when:
-      - any match-key input is None (can't match on empty),
-      - client has no linked manufacturers,
-      - no brand in the cache matches the key for the client's
-        manufacturer set.
+    Priority (settled 2026-12-09 for Phase 2):
+      1. Query Own Brands first (manufacturer in `client_cosh_manufacturers`).
+      2. If Own has ≥1 match → return those; skip Recommended entirely.
+      3. If Own has 0 matches → query Recommended (brand_cosh_id in
+         `client_recommended_brands`); return those tagged
+         `source="RECOMMENDED"`.
+      4. If both empty → `[]`.
 
-    Each returned dict carries the fields the caller needs to write
-    Elements + the display info for the resolve modal:
+    Each returned dict carries a `source` field (`"OWN"` | `"RECOMMENDED"`)
+    so the caller (attacher / resolver) can apply the right lock
+    semantics.
 
-        {
-          brand_cosh_id, brand_name, brand_translations,
-          manufacturer_cosh_id, manufacturer_name, manufacturer_translations,
-        }
-
-    Caller resolves the user-facing language via `pick_translation`;
-    we return the translations dicts verbatim so language handling
-    stays centralised.
+    Returns `[]` when any match-key input is None (can't match on empty).
     """
     if not common_name_cosh_id or not ai_cosh_id or not formulation_cosh_id:
         return []
 
-    # Client's linked Cosh manufacturers.
+    # 1. Own Brands.
     linked_mfr_ids = {
         r[0]
         for r in (await db.execute(
@@ -80,36 +100,38 @@ async def match_brands_for_practice(
             )
         )).all()
     }
-    if not linked_mfr_ids:
-        return []
+    if linked_mfr_ids:
+        own_rows = (await db.execute(
+            select(*_BRAND_CACHE_SELECT).where(
+                BrandLookupCache.manufacturer_cosh_id.in_(linked_mfr_ids),
+                BrandLookupCache.common_name_cosh_id == common_name_cosh_id,
+                BrandLookupCache.ai_concentration_cosh_id == ai_cosh_id,
+                BrandLookupCache.formulation_cosh_id == formulation_cosh_id,
+            )
+        )).all()
+        if own_rows:
+            return [_row_to_brand_dict(r, "OWN") for r in own_rows]
 
-    # Match on BrandLookupCache keyed by (common_name, ai, formulation).
-    rows = (await db.execute(
-        select(
-            BrandLookupCache.trade_name_cosh_id,
-            BrandLookupCache.trade_name,
-            BrandLookupCache.trade_name_translations,
-            BrandLookupCache.manufacturer_cosh_id,
-            BrandLookupCache.manufacturer_name,
-            BrandLookupCache.manufacturer_translations,
-        ).where(
-            BrandLookupCache.manufacturer_cosh_id.in_(linked_mfr_ids),
+    # 2. Recommended Brands fallback.
+    recommended_ids = {
+        r[0]
+        for r in (await db.execute(
+            select(ClientRecommendedBrand.brand_cosh_id).where(
+                ClientRecommendedBrand.client_id == client_id,
+            )
+        )).all()
+    }
+    if not recommended_ids:
+        return []
+    rec_rows = (await db.execute(
+        select(*_BRAND_CACHE_SELECT).where(
+            BrandLookupCache.trade_name_cosh_id.in_(recommended_ids),
             BrandLookupCache.common_name_cosh_id == common_name_cosh_id,
             BrandLookupCache.ai_concentration_cosh_id == ai_cosh_id,
             BrandLookupCache.formulation_cosh_id == formulation_cosh_id,
         )
     )).all()
-    return [
-        {
-            "brand_cosh_id": tn_id,
-            "brand_name": tn_name,
-            "brand_translations": tn_tr or {},
-            "manufacturer_cosh_id": mfr_id,
-            "manufacturer_name": mfr_name,
-            "manufacturer_translations": mfr_tr or {},
-        }
-        for tn_id, tn_name, tn_tr, mfr_id, mfr_name, mfr_tr in rows
-    ]
+    return [_row_to_brand_dict(r, "RECOMMENDED") for r in rec_rows]
 
 
 async def attach_brand_to_practice(
@@ -117,13 +139,21 @@ async def attach_brand_to_practice(
     *,
     practice,  # Practice ORM instance
     brand: dict,
+    lock_recommended: bool = False,
 ) -> None:
     """Write BRAND_NAME + MANUFACTURER Elements for this brand onto
-    the practice and set `is_brand_locked = True`.
+    the practice and set `is_brand_locked` per the source rules.
 
-    `brand` is one of the dicts returned by `match_brands_for_practice`.
-    Also used by `resolve-choices` endpoint when the SE picks from the
-    multi-match modal.
+    `brand` is one of the dicts returned by `match_brands_for_practice`
+    (must carry `source: "OWN" | "RECOMMENDED"` field — added Phase 2).
+    Also used by `resolve-choices` endpoint.
+
+    Lock semantics (settled 2026-12-09):
+      - `source="OWN"`         → always `is_brand_locked = True`.
+      - `source="RECOMMENDED"` → `is_brand_locked = lock_recommended`
+        (the caller passes `Client.lock_recommended_brands`).
+      - `source` missing (pre-Phase-2 callers) → treat as OWN for
+        back-compat; always lock.
 
     Element shape per plan doc §Auto-attach logic:
 
@@ -186,4 +216,8 @@ async def attach_brand_to_practice(
         mn.value = mfr_en
         mn.cosh_ref = brand["manufacturer_cosh_id"]
 
-    practice.is_brand_locked = True
+    source = brand.get("source", "OWN")
+    if source == "RECOMMENDED":
+        practice.is_brand_locked = bool(lock_recommended)
+    else:
+        practice.is_brand_locked = True

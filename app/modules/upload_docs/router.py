@@ -1733,7 +1733,9 @@ async def cp_resolve_brand_choices(
     from app.modules.advisory.models import (
         Practice, SPRecommendation, Timeline,
     )
-    from app.modules.clients.models import ClientCoshManufacturer
+    from app.modules.clients.models import (
+        Client, ClientCoshManufacturer, ClientRecommendedBrand,
+    )
     from app.modules.orders.models import BrandLookupCache
     from app.services.own_brand_matcher import attach_brand_to_practice
 
@@ -1753,6 +1755,17 @@ async def cp_resolve_brand_choices(
             )
         )).all()
     }
+    # Phase 2 — Recommended Brand set + lock toggle.
+    recommended_ids = {
+        r[0] for r in (await db.execute(
+            select(ClientRecommendedBrand.brand_cosh_id).where(
+                ClientRecommendedBrand.client_id == client_id,
+            )
+        )).all()
+    }
+    lock_recommended = bool((await db.execute(
+        select(Client.lock_recommended_brands).where(Client.id == client_id)
+    )).scalar_one_or_none())
 
     attached = 0
     errors: list[dict] = []
@@ -1786,7 +1799,6 @@ async def cp_resolve_brand_choices(
             })
             continue
         practice = pr[0]
-        # Validate brand's manufacturer is in client's linked set.
         brand_row = (await db.execute(
             select(
                 BrandLookupCache.trade_name_cosh_id,
@@ -1805,11 +1817,18 @@ async def cp_resolve_brand_choices(
             })
             continue
         tn_id, tn_name, tn_tr, mfr_id, mfr_name, mfr_tr = brand_row
-        if mfr_id not in linked_mfr_ids:
+        # Validate brand belongs to EITHER Own (manufacturer in linked)
+        # OR Recommended (brand in curated set). Phase 2 widening: resolve
+        # source so attach honours the right lock semantic.
+        if mfr_id in linked_mfr_ids:
+            source = "OWN"
+        elif tn_id in recommended_ids:
+            source = "RECOMMENDED"
+        else:
             errors.append({
                 "practice_id": practice_id,
-                "code": "brand_not_in_own_brands",
-                "message": "Brand's manufacturer is not linked to this client.",
+                "code": "brand_not_in_client_set",
+                "message": "Brand is not in this client's Own or Recommended Brands.",
             })
             continue
         await attach_brand_to_practice(
@@ -1822,7 +1841,9 @@ async def cp_resolve_brand_choices(
                 "manufacturer_cosh_id": mfr_id,
                 "manufacturer_name": mfr_name,
                 "manufacturer_translations": mfr_tr or {},
+                "source": source,
             },
+            lock_recommended=lock_recommended,
         )
         attached += 1
 
@@ -1846,23 +1867,25 @@ async def cp_sp_own_brand_chips(
     in `client_cosh_manufacturers`). Live derivation — no stored
     state.
 
-    Response shape (updated 2026-12-09):
+    Response shape (updated 2026-12-09 Phase 2):
         {
-          "chips":     {practice_id: "OWN_BRAND"},
+          "chips":     {practice_id: "OWN_BRAND" | "RECOMMENDED_BRAND"},
           "images":    {practice_id: "<library image_url>"},
         }
-    `images` carries the Client-scoped Brand Image Library fallback
-    (chunk C) for each OWN_BRAND practice. The SP editor's
-    BrandImagePanel shows it as the "library default in use" preview
-    when the practice has no per-practice `brand_image_url` override.
-    Non-OWN_BRAND practices are omitted from both dicts.
+    `chips` can now be either OWN_BRAND (brand's manufacturer in
+    client's linked set) or RECOMMENDED_BRAND (brand in client's
+    recommended set, manufacturer NOT linked). `images` is the
+    Client-scoped Brand Image Library fallback — same semantic
+    for both sources. Practices with a brand attached that is
+    neither Own nor Recommended (e.g. SE manually set a brand) are
+    omitted from the chips dict.
     """
     from app.modules.advisory.router import _assert_can_view_client_advisory
     from app.modules.advisory.models import (
         Element, Practice, SPRecommendation, Timeline,
     )
     from app.modules.clients.models import (
-        ClientBrandImage, ClientCoshManufacturer,
+        ClientBrandImage, ClientCoshManufacturer, ClientRecommendedBrand,
     )
     from app.modules.orders.models import BrandLookupCache
 
@@ -1914,6 +1937,15 @@ async def cp_sp_own_brand_chips(
         )).all()
     }
 
+    # Phase 2 — Recommended Brand set for this client.
+    recommended_ids = {
+        r[0] for r in (await db.execute(
+            select(ClientRecommendedBrand.brand_cosh_id).where(
+                ClientRecommendedBrand.client_id == client_id,
+            )
+        )).all()
+    }
+
     chips: dict[str, str] = {}
     brand_by_practice: dict[str, str] = {}
     for practice_id, brand_cosh_ref in rows:
@@ -1922,6 +1954,9 @@ async def cp_sp_own_brand_chips(
         mfr = mfr_by_brand.get(brand_cosh_ref)
         if mfr and mfr in linked:
             chips[practice_id] = "OWN_BRAND"
+            brand_by_practice[practice_id] = brand_cosh_ref
+        elif brand_cosh_ref in recommended_ids:
+            chips[practice_id] = "RECOMMENDED_BRAND"
             brand_by_practice[practice_id] = brand_cosh_ref
 
     # 4. Library brand-image URLs for the OWN_BRAND practices' brands.

@@ -770,6 +770,17 @@ async def compose_recommendations_from_library(
         db, cn_cosh_ids_needed,
     )
 
+    # Phase 5 Phase 2 Chunk H (2026-12-09) — fetch the client's
+    # lock_recommended_brands toggle once per compose batch. Threaded
+    # into every attach_brand_to_practice call so Recommended-source
+    # attaches honour the per-client toggle, Own-source attaches
+    # always lock.
+    from app.modules.clients.models import Client as _Client
+    _client_row = (await db.execute(
+        select(_Client.lock_recommended_brands).where(_Client.id == client_id)
+    )).scalar_one_or_none()
+    lock_recommended = bool(_client_row)
+
     # 2026-12-04: Phase 3 pivot — RootsTalk's existing model has no
     # formal stage dimension on Timeline (confirmed with user: single
     # flat timeline list per SPRecommendation). Rather than retrofit
@@ -1004,6 +1015,7 @@ async def compose_recommendations_from_library(
                     if len(matches) == 1:
                         await attach_brand_to_practice(
                             db, practice=practice, brand=matches[0],
+                            lock_recommended=lock_recommended,
                         )
                     elif len(matches) > 1:
                         needs_brand_choice.append({
@@ -1020,6 +1032,7 @@ async def compose_recommendations_from_library(
                                     "brand_name": m["brand_name"],
                                     "manufacturer_cosh_id": m["manufacturer_cosh_id"],
                                     "manufacturer_name": m["manufacturer_name"],
+                                    "source": m.get("source", "OWN"),
                                 }
                                 for m in matches
                             ],

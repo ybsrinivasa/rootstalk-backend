@@ -434,6 +434,15 @@ async def compose_from_label_claim(
         db, cn_cosh_ids_for_ai, l2_type=l2_type,
     )
 
+    # Phase 5 Phase 2 Chunk H (2026-12-09) — fetch the client's
+    # lock_recommended_brands toggle once per compose. Threaded into
+    # every attach_brand_to_practice call.
+    from app.modules.clients.models import Client as _Client
+    _client_row = (await db.execute(
+        select(_Client.lock_recommended_brands).where(_Client.id == client_id)
+    )).scalar_one_or_none()
+    lock_recommended = bool(_client_row)
+
     # Iterate in the order the caller sent the ids — so OR group
     # ordinals reflect the picker selection order.
     for order_in_round, lib_id in enumerate(library_ids, start=1):
@@ -489,6 +498,7 @@ async def compose_from_label_claim(
         if len(brand_matches) == 1:
             await attach_brand_to_practice(
                 db, practice=practice, brand=brand_matches[0],
+                lock_recommended=lock_recommended,
             )
         elif len(brand_matches) > 1:
             needs_brand_choice.append({
@@ -504,6 +514,7 @@ async def compose_from_label_claim(
                         "brand_name": m["brand_name"],
                         "manufacturer_cosh_id": m["manufacturer_cosh_id"],
                         "manufacturer_name": m["manufacturer_name"],
+                        "source": m.get("source", "OWN"),
                     }
                     for m in brand_matches
                 ],
