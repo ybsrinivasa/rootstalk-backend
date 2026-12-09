@@ -56,6 +56,8 @@ from typing import Any, Iterable, Optional
 
 from openpyxl import Workbook, load_workbook
 
+from app.services.upload_docs.pest_aliases import resolve_pest
+
 
 # ── Column constants ────────────────────────────────────────────────
 
@@ -427,6 +429,16 @@ def normalise_crop_health_xlsx(
             auto_corrections.append({"row": i, **fix})
         processed.append({"row": i, "data": row})
 
+    # Pass 1.5 — Shared hand-curated pest aliases (2026-12-09).
+    # Runs BEFORE the fuzzy collapse so semantic synonyms
+    # (`Root Grubs` ↔ `White Grubs`, `Jassid` ↔ `Leaf hopper`,
+    # etc.) get resolved deterministically instead of relying on
+    # Levenshtein. Expansions (one row → N rows) handled inline.
+    # User call 2026-12-09: "I don't want to loose the fuzzyness
+    # that you've built" → aliases are additive, fuzzy still runs
+    # on anything the aliases don't catch.
+    processed = _apply_shared_pest_aliases(processed, auto_corrections)
+
     # Pass 2 — within-file Problem near-match collapse.
     collapsed_map, collapse_fixes = _collapse_near_match_problems(processed)
     for f in collapse_fixes:
@@ -613,6 +625,74 @@ def _auto_correct_row(row: dict) -> tuple[dict, list[dict]]:
 
 def _truncate(s: str, n: int = 60) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _apply_shared_pest_aliases(
+    processed: list[dict], auto_corrections: list[dict],
+) -> list[dict]:
+    """Phase 3+ (2026-12-09) — pre-fuzzy layer that applies the
+    shared hand-curated pest alias dicts (originally built for CIBRC
+    Label Claim; re-exported via `pest_aliases.py`).
+
+    Three outcomes per row:
+      1. Alias rename  — single canonical replaces the raw Problem.
+      2. Alias expansion — row fans out into N rows, each with a
+         distinct canonical Problem; other fields copied verbatim.
+      3. No alias     — row passes through unchanged; fuzzy layer
+         below handles typos.
+
+    Mutates `auto_corrections` to log each rename/expansion so the
+    SA sees the before→after in the normalisation report (new
+    reasons: `pest_alias_scoped`, `pest_alias_global`,
+    `pest_expansion`).
+
+    Returns the new processed list (may be LONGER than input due
+    to expansions).
+    """
+    out: list[dict] = []
+    for p in processed:
+        row = p["data"]
+        row_num = p["row"]
+        crop = _trim(row.get(COL_CROP))
+        raw_pest = _trim(row.get(COL_PROBLEM))
+        if not raw_pest:
+            out.append(p)
+            continue
+        result = resolve_pest(crop, raw_pest)
+        if result.rule is None:
+            # No alias hit → forward to fuzzy pass.
+            out.append(p)
+            continue
+        canonicals = result.canonical_pests
+        if result.rule == "pest_expansion":
+            # One row → N rows (compound-cell split).
+            for canonical in canonicals:
+                new_row = dict(row)
+                new_row[COL_PROBLEM] = canonical
+                out.append({"row": row_num, "data": new_row})
+                auto_corrections.append({
+                    "row": row_num, "field": COL_PROBLEM,
+                    "rule": "pest_expansion",
+                    "from": raw_pest, "to": canonical,
+                    "detail": f"Expanded compound pest {raw_pest!r} → {canonical!r}.",
+                })
+            continue
+        # Scoped or global rename — single canonical.
+        canonical = canonicals[0]
+        if canonical == raw_pest:
+            # Dict knew about this one but it's already canonical.
+            out.append(p)
+            continue
+        new_row = dict(row)
+        new_row[COL_PROBLEM] = canonical
+        out.append({"row": row_num, "data": new_row})
+        auto_corrections.append({
+            "row": row_num, "field": COL_PROBLEM,
+            "rule": result.rule,
+            "from": raw_pest, "to": canonical,
+            "detail": f"{result.rule}: {raw_pest!r} → {canonical!r}.",
+        })
+    return out
 
 
 def _collapse_near_match_problems(
