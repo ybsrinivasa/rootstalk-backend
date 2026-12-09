@@ -53,6 +53,14 @@ async def retro_attach_for_client(
 
     Does NOT commit — the caller holds the transaction.
     """
+    # 0. Client lock toggle (Phase 2 Chunk I). Fetched once; threaded
+    # into every attach so RECOMMENDED-source attaches honour it.
+    # OWN-source attaches always lock regardless.
+    from app.modules.clients.models import Client as _Client
+    lock_recommended = bool((await db.execute(
+        select(_Client.lock_recommended_brands).where(_Client.id == client_id)
+    )).scalar_one_or_none())
+
     # 1. All DRAFT SpRec ids for this client.
     sp_ids = [
         r[0] for r in (await db.execute(
@@ -130,6 +138,7 @@ async def retro_attach_for_client(
             continue  # 0 or >1 — defer to compose-time / SE action
         await attach_brand_to_practice(
             db, practice=p, brand=matches[0],
+            lock_recommended=lock_recommended,
         )
         sp_id = tl_to_sp.get(p.timeline_id)
         if sp_id:

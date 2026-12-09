@@ -2479,9 +2479,19 @@ async def cp_add_recommended_brand(
         brand_cosh_id=brand_cosh_id,
         added_by=current_user.id,
     ))
+    await db.flush()
+
+    # Phase 5 Phase 2 Chunk I (2026-12-09) — immediately run retro-attach
+    # so any DRAFT Input practices with matching (common_name, ai,
+    # formulation) pick up the newly-recommended brand on the spot. The
+    # matcher's priority chain keeps Own-matches winning over
+    # Recommended, so this only fills slots the compose path couldn't
+    # resolve earlier. Count returned for the CP toast.
+    from app.services.own_brand_retro_attach import retro_attach_for_client
+    retro = await retro_attach_for_client(db, client_id)
     await db.commit()
     return {
         "added": True,
         "brand_cosh_id": brand_cosh_id,
-        "retro_attach": None,  # Chunk I wires this
+        "retro_attach": retro,
     }
