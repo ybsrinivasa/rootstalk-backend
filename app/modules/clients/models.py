@@ -106,6 +106,15 @@ class Client(Base):
     support_phone: Mapped[str] = mapped_column(String(20), nullable=True)
     office_phone: Mapped[str] = mapped_column(String(20), nullable=True)
     is_manufacturer: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Phase 5 Phase 2 Chunk F (2026-12-09) — CA-settable per-client
+    # toggle: when ON, Recommended-Brand auto-attach writes
+    # `Practice.is_brand_locked=True` (farmer pinned); when OFF,
+    # Recommended attach writes the Elements but leaves the practice
+    # unlocked (farmer can browse alternatives via Brands picker).
+    # Non-retroactive — flipping doesn't touch existing practices;
+    # only affects future attaches. Own Brands ignore this toggle —
+    # they always lock.
+    lock_recommended_brands: Mapped[bool] = mapped_column(Boolean, default=False)
     payment_model: Mapped[PaymentModel] = mapped_column(
         SAEnum(PaymentModel), nullable=False,
     )
@@ -378,6 +387,51 @@ class ClientBrandImage(Base):
         UniqueConstraint(
             "client_id", "brand_cosh_id",
             name="uq_client_brand_image",
+        ),
+    )
+
+
+class ClientRecommendedBrand(Base):
+    """Phase 5 Phase 2 Chunk F (2026-12-09) — CA-curated list of brands
+    this client wants to recommend to farmers.
+
+    Distinct from Own Brands: Own = derived from the Client's linked
+    Cosh manufacturers (via `client_cosh_manufacturers`); Recommended =
+    explicit per-brand picks the CA adds here. Both auto-attach to
+    Input practices via the same `match_brands_for_practice` matcher
+    with Own taking priority on overlap.
+
+    Lock behaviour depends on `clients.lock_recommended_brands`:
+      - ON  → attach sets `Practice.is_brand_locked=True` (farmer pinned)
+      - OFF → attach writes Elements, leaves lock False (farmer may
+              browse alternatives via the existing Brands picker)
+
+    Hard DELETE on removal (no soft-delete) — existing already-attached
+    practices keep their BRAND_NAME/MANUFACTURER elements until the CA
+    manually resolves per practice.
+    """
+    __tablename__ = "client_recommended_brands"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    client_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("clients.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    brand_cosh_id: Mapped[str] = mapped_column(
+        String(200), nullable=False,
+    )
+    added_by: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    added_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False,
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "client_id", "brand_cosh_id",
+            name="uq_client_recommended_brand",
         ),
     )
 

@@ -1966,3 +1966,253 @@ async def cp_brand_retro_attach(
     result = await retro_attach_for_client(db, client_id)
     await db.commit()
     return result
+
+
+# ── Phase 5 Phase 2 Chunk F (2026-12-09) — Recommended Brands: list / lock / remove ──
+
+
+@router.get("/client/{client_id}/brand-list/recommended-brands")
+async def cp_list_recommended_brands(
+    client_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """List this client's CA-curated Recommended Brands. Same row
+    shape as `/own-brands` (brand/mfr/L0·L1·L2/common_name/ai·
+    formulation/image_url) + `added_at` + `added_by_name`.
+
+    Eligibility gate is NOT re-applied here — a brand was eligible at
+    Add time and the CA's choice stands even if Cosh later drops the
+    L2 link. Audit trail trumps live-check.
+
+    Read-gate = `_assert_can_view_client_advisory` so SE / CA /
+    CM-EDIT can all see the list (same gate as Own Brands).
+    """
+    from app.modules.advisory.router import _assert_can_view_client_advisory
+    from app.modules.clients.models import ClientBrandImage, ClientRecommendedBrand
+    from app.modules.orders.models import BrandLookupCache
+    from app.modules.auth.models import User as UserModel
+    from app.services.own_brands import (
+        _COSH_UUID_TO_PYTHON_L2, _en_name, _l1_for_l2, INPUT_L2_TYPES,
+    )
+    from app.modules.sync.models import CoshConnectRow, CoshCoreItem
+    from app.services.cosh_constants import (
+        COSH_COMMONNAMES_L2_CONNECT, COSH_COMMON_NAMES_CORE, COSH_L2_DATA_CORE,
+    )
+    from collections import defaultdict
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+
+    rows = (await db.execute(
+        select(ClientRecommendedBrand).where(
+            ClientRecommendedBrand.client_id == client_id,
+        ).order_by(ClientRecommendedBrand.added_at.desc())
+    )).scalars().all()
+    if not rows:
+        return []
+
+    brand_ids = {r.brand_cosh_id for r in rows}
+    cache_rows = (await db.execute(
+        select(BrandLookupCache).where(
+            BrandLookupCache.trade_name_cosh_id.in_(brand_ids),
+        )
+    )).scalars().all()
+    cache_by_brand: dict[str, BrandLookupCache] = {}
+    for cr in cache_rows:
+        # A brand can appear in cache multiple times (one per common_name
+        # it maps to — combo brands). Keep the first — picker just needs
+        # a representative row for display. If a brand is a combo with
+        # multiple common_names, Phase 2 displays the first; Phase 3
+        # could expand this.
+        cache_by_brand.setdefault(cr.trade_name_cosh_id, cr)
+
+    # L2 associations for the common_names involved.
+    cn_ids = {cr.common_name_cosh_id for cr in cache_rows if cr.common_name_cosh_id}
+    cnl2_rows = (await db.execute(
+        select(CoshConnectRow).where(
+            CoshConnectRow.connect_type == COSH_COMMONNAMES_L2_CONNECT,
+            CoshConnectRow.status == "active",
+        )
+    )).scalars().all()
+    cn_to_l2_uuids: dict[str, set[str]] = defaultdict(set)
+    for r in cnl2_rows:
+        ep = {e.get("role"): e.get("cosh_id") for e in (r.endpoints or [])}
+        cn = ep.get(COSH_COMMON_NAMES_CORE)
+        l2 = ep.get(COSH_L2_DATA_CORE)
+        if cn in cn_ids and l2:
+            cn_to_l2_uuids[cn].add(l2)
+
+    # Resolve active common_names → English name.
+    active_cn_rows = (await db.execute(
+        select(CoshCoreItem.cosh_id, CoshCoreItem.translations).where(
+            CoshCoreItem.core_type == COSH_COMMON_NAMES_CORE,
+            CoshCoreItem.cosh_id.in_(cn_ids),
+            CoshCoreItem.status == "active",
+        )
+    )).all()
+    cn_name = {cid: _en_name(tr, cid) for cid, tr in active_cn_rows}
+
+    # Images.
+    img_rows = (await db.execute(
+        select(ClientBrandImage.brand_cosh_id, ClientBrandImage.image_url).where(
+            ClientBrandImage.client_id == client_id,
+            ClientBrandImage.brand_cosh_id.in_(brand_ids),
+        )
+    )).all()
+    image_by_brand = {b: u for b, u in img_rows}
+
+    # Resolve added_by user names.
+    added_by_ids = {r.added_by for r in rows if r.added_by}
+    users_by_id: dict[str, str] = {}
+    if added_by_ids:
+        u_rows = (await db.execute(
+            select(UserModel.id, UserModel.full_name, UserModel.phone).where(
+                UserModel.id.in_(added_by_ids),
+            )
+        )).all()
+        for uid, uname, uphone in u_rows:
+            users_by_id[uid] = uname or uphone or uid[:8]
+
+    out: list[dict] = []
+    for r in rows:
+        cache = cache_by_brand.get(r.brand_cosh_id)
+        if cache is None:
+            # Brand vanished from cache (unlikely but defensive). Show
+            # the row with minimal info so the CA can still remove it.
+            out.append({
+                "brand_cosh_id": r.brand_cosh_id,
+                "brand_name": "(brand not in cache)",
+                "manufacturer_cosh_id": None,
+                "manufacturer_name": None,
+                "common_name_cosh_id": None,
+                "common_name": None,
+                "ai_concentration": None,
+                "formulation_cosh_id": None,
+                "formulation": None,
+                "l0": "INPUT",
+                "l1": None,
+                "l2": None,
+                "image_url": image_by_brand.get(r.brand_cosh_id),
+                "added_at": r.added_at.isoformat() if r.added_at else None,
+                "added_by_name": users_by_id.get(r.added_by) if r.added_by else None,
+            })
+            continue
+        cn_id = cache.common_name_cosh_id
+        # Pick the FIRST matching INPUT L2 the common_name links to.
+        # Phase 1 Own Brands emits one row per L2; Recommended Brands
+        # keeps one row per picker entry (CA added ONE brand = ONE row,
+        # even if the common_name spans multiple L2s).
+        l2_enum = None
+        for l2_uuid in cn_to_l2_uuids.get(cn_id or "", ()):
+            candidate = _COSH_UUID_TO_PYTHON_L2.get(l2_uuid)
+            if candidate and candidate in INPUT_L2_TYPES:
+                l2_enum = candidate
+                break
+        out.append({
+            "brand_cosh_id": r.brand_cosh_id,
+            "brand_name": _en_name(
+                cache.trade_name_translations, cache.trade_name,
+            ),
+            "manufacturer_cosh_id": cache.manufacturer_cosh_id,
+            "manufacturer_name": _en_name(
+                cache.manufacturer_translations,
+                cache.manufacturer_name or cache.manufacturer_cosh_id or "",
+            ),
+            "common_name_cosh_id": cn_id,
+            "common_name": cn_name.get(cn_id) if cn_id else None,
+            "ai_concentration": cache.ai_concentration_display,
+            "formulation_cosh_id": cache.formulation_cosh_id,
+            "formulation": _en_name(
+                cache.formulation_translations,
+                cache.formulation_name or cache.formulation_cosh_id or "",
+            ),
+            "l0": "INPUT",
+            "l1": _l1_for_l2(l2_enum) if l2_enum else None,
+            "l2": l2_enum,
+            "image_url": image_by_brand.get(r.brand_cosh_id),
+            "added_at": r.added_at.isoformat() if r.added_at else None,
+            "added_by_name": users_by_id.get(r.added_by) if r.added_by else None,
+        })
+    return out
+
+
+@router.delete("/client/{client_id}/brand-list/recommended-brands/{brand_cosh_id}")
+async def cp_remove_recommended_brand(
+    client_id: str,
+    brand_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Hard-DELETE this client's Recommended Brand row. Does NOT detach
+    the brand from any Practice that already carries its BRAND_NAME /
+    MANUFACTURER Elements — those stay until the SE manually clears them
+    per practice (same non-destructive rule Phase 1 established for Own
+    Brand auto-removal). Idempotent (no-op if row doesn't exist).
+    """
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.clients.models import ClientRecommendedBrand
+    from sqlalchemy import delete
+
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    await db.execute(
+        delete(ClientRecommendedBrand).where(
+            ClientRecommendedBrand.client_id == client_id,
+            ClientRecommendedBrand.brand_cosh_id == brand_cosh_id,
+        )
+    )
+    await db.commit()
+    return {"removed": True, "brand_cosh_id": brand_cosh_id}
+
+
+@router.get("/client/{client_id}/brand-list/recommended-lock")
+async def cp_get_recommended_lock(
+    client_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return this client's `lock_recommended_brands` toggle state.
+
+    Read-gated same as list endpoint (any portal member can see).
+    """
+    from app.modules.advisory.router import _assert_can_view_client_advisory
+    from app.modules.clients.models import Client
+
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    client = (await db.execute(
+        select(Client).where(Client.id == client_id)
+    )).scalar_one_or_none()
+    if client is None:
+        raise HTTPException(status_code=404, detail="Client not found")
+    return {"lock_recommended_brands": bool(client.lock_recommended_brands)}
+
+
+@router.put("/client/{client_id}/brand-list/recommended-lock")
+async def cp_set_recommended_lock(
+    client_id: str,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Write this client's `lock_recommended_brands` toggle.
+
+    Non-retroactive — does NOT re-lock or un-lock existing practices
+    (settled 2026-12-09). Only affects future auto-attach / retro-attach
+    writes.
+    """
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.clients.models import Client
+
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    lock = payload.get("lock")
+    if not isinstance(lock, bool):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "invalid_lock", "message": "lock must be a boolean."},
+        )
+    client = (await db.execute(
+        select(Client).where(Client.id == client_id)
+    )).scalar_one_or_none()
+    if client is None:
+        raise HTTPException(status_code=404, detail="Client not found")
+    client.lock_recommended_brands = lock
+    await db.commit()
+    return {"lock_recommended_brands": lock}
