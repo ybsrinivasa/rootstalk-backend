@@ -1846,14 +1846,24 @@ async def cp_sp_own_brand_chips(
     in `client_cosh_manufacturers`). Live derivation — no stored
     state.
 
-    Response shape: `{"chips": {practice_id: "OWN_BRAND" | null}}`.
-    Non-OWN_BRAND practices are omitted from the dict.
+    Response shape (updated 2026-12-09):
+        {
+          "chips":     {practice_id: "OWN_BRAND"},
+          "images":    {practice_id: "<library image_url>"},
+        }
+    `images` carries the Client-scoped Brand Image Library fallback
+    (chunk C) for each OWN_BRAND practice. The SP editor's
+    BrandImagePanel shows it as the "library default in use" preview
+    when the practice has no per-practice `brand_image_url` override.
+    Non-OWN_BRAND practices are omitted from both dicts.
     """
     from app.modules.advisory.router import _assert_can_view_client_advisory
     from app.modules.advisory.models import (
         Element, Practice, SPRecommendation, Timeline,
     )
-    from app.modules.clients.models import ClientCoshManufacturer
+    from app.modules.clients.models import (
+        ClientBrandImage, ClientCoshManufacturer,
+    )
     from app.modules.orders.models import BrandLookupCache
 
     await _assert_can_view_client_advisory(db, current_user.id, client_id)
@@ -1905,13 +1915,31 @@ async def cp_sp_own_brand_chips(
     }
 
     chips: dict[str, str] = {}
+    brand_by_practice: dict[str, str] = {}
     for practice_id, brand_cosh_ref in rows:
         if not brand_cosh_ref:
             continue
         mfr = mfr_by_brand.get(brand_cosh_ref)
         if mfr and mfr in linked:
             chips[practice_id] = "OWN_BRAND"
-    return {"chips": chips}
+            brand_by_practice[practice_id] = brand_cosh_ref
+
+    # 4. Library brand-image URLs for the OWN_BRAND practices' brands.
+    images: dict[str, str] = {}
+    if brand_by_practice:
+        used_brand_ids = set(brand_by_practice.values())
+        img_rows = (await db.execute(
+            select(ClientBrandImage.brand_cosh_id, ClientBrandImage.image_url).where(
+                ClientBrandImage.client_id == client_id,
+                ClientBrandImage.brand_cosh_id.in_(used_brand_ids),
+            )
+        )).all()
+        url_by_brand = {b: u for b, u in img_rows}
+        for pid, brand_id in brand_by_practice.items():
+            url = url_by_brand.get(brand_id)
+            if url:
+                images[pid] = url
+    return {"chips": chips, "images": images}
 
 
 @router.post("/client/{client_id}/brand-list/retro-attach")
