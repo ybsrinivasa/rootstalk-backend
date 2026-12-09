@@ -1014,12 +1014,19 @@ async def cp_composed_state_by_crop(
     crop_name = (crop_name_map.get(crop_cosh_id) or "").strip()
     crop_prefix = f"{crop_name} - "
     pest_name_map = await resolve_names_by_cosh_id(db, pest_cosh_ids, "en")
-    problem_name_by_pest: dict[str, str] = {}
+    # Cosh encodes synonym pairs as slash-form like `Root Grub/White
+    # Grub` — library rows may carry EITHER alternate as their
+    # `problem_name`, so we fan out to all alternates here (symmetric
+    # to the slash-tolerance in sp_composer._resolve_problem_cosh_id,
+    # 2026-12-09). Each library row only needs one of its names to
+    # match any composed entry's `problem_name` for the "Added" badge
+    # to light up.
+    problem_names_by_pest: dict[str, list[str]] = {}
     for pid, full in pest_name_map.items():
         full = (full or "").strip()
-        problem_name_by_pest[pid] = (
-            full[len(crop_prefix):] if full.startswith(crop_prefix) else full
-        )
+        bare = full[len(crop_prefix):] if full.startswith(crop_prefix) else full
+        alts = [p.strip() for p in bare.split("/") if p.strip()] or [bare]
+        problem_names_by_pest[pid] = alts
 
     # All Timelines + Practices + Elements + Relations for these SpRecs
     # in bulk.
@@ -1076,23 +1083,27 @@ async def cp_composed_state_by_crop(
                     else str(rel.relation_type)
                 )
         form, ai = _dedup_form_ai(els)
-        composed.append({
-            "problem_name": problem_name_by_pest.get(sp.specific_problem_cosh_id, ""),
-            "problem_cosh_id": sp.specific_problem_cosh_id,
-            "sp_rec_id": sp.id,
-            "sp_status": sp.status,
-            "timeline_band": tl.name,
-            "practice_id": p.id,
-            "source": p.source,
-            "dedup_key": {
-                "common_name": els.get("COMMON_NAME") or "",
-                "ai_concentration": ai,
-                "formulation_type": form,
-                "application_method": els.get("APPLICATION_METHOD") or "",
-            },
-            "relation_id": p.relation_id,
-            "relation_type": rel_type,
-        })
+        problem_names = problem_names_by_pest.get(
+            sp.specific_problem_cosh_id, [""]
+        )
+        for problem_name in problem_names:
+            composed.append({
+                "problem_name": problem_name,
+                "problem_cosh_id": sp.specific_problem_cosh_id,
+                "sp_rec_id": sp.id,
+                "sp_status": sp.status,
+                "timeline_band": tl.name,
+                "practice_id": p.id,
+                "source": p.source,
+                "dedup_key": {
+                    "common_name": els.get("COMMON_NAME") or "",
+                    "ai_concentration": ai,
+                    "formulation_type": form,
+                    "application_method": els.get("APPLICATION_METHOD") or "",
+                },
+                "relation_id": p.relation_id,
+                "relation_type": rel_type,
+            })
     return {"composed": composed}
 
 
