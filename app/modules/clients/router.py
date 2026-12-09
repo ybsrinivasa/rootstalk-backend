@@ -1053,8 +1053,20 @@ async def replace_client_cosh_manufacturers(
             cosh_manufacturer_id=cid,
             created_by=current_user.id,
         ))
+    await db.flush()
+    # Phase 5 Chunk E (2026-12-09) — retro-attach Own Brands onto
+    # DRAFT Input practices now that the eligibility set changed.
+    # DRAFT-only, non-destructive (fills empty BRAND_NAME slots only,
+    # never overwrites). Response carries the count so the SA toast
+    # can tell the operator what happened.
+    from app.services.own_brand_retro_attach import retro_attach_for_client
+    retro = await retro_attach_for_client(db, client_id)
     await db.commit()
-    return {"client_id": client_id, "cosh_ids": cosh_ids}
+    return {
+        "client_id": client_id,
+        "cosh_ids": cosh_ids,
+        "retro_attach": retro,
+    }
 
 
 @router.put("/admin/clients/{client_id}/status", response_model=ClientOut)

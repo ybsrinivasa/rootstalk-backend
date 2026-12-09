@@ -1912,3 +1912,29 @@ async def cp_sp_own_brand_chips(
         if mfr and mfr in linked:
             chips[practice_id] = "OWN_BRAND"
     return {"chips": chips}
+
+
+@router.post("/client/{client_id}/brand-list/retro-attach")
+async def cp_brand_retro_attach(
+    client_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Phase 5 Chunk E — explicit retro-attach trigger.
+
+    Walks the Client's DRAFT Input practices with empty BRAND_NAME
+    slots and fills each one where a unique Own Brand matches.
+    Idempotent; safe to re-run.
+
+    Phase 1 has no CP button for this — the SA-side manufacturer
+    PUT already fires retro-attach inline. Endpoint is wired for
+    Phase 2 use by Recommended Brands (when a CA adds a Recommended
+    brand to the list, retro-attach here).
+    """
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.services.own_brand_retro_attach import retro_attach_for_client
+
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    result = await retro_attach_for_client(db, client_id)
+    await db.commit()
+    return result
