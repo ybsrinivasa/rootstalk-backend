@@ -921,14 +921,23 @@ async def cp_composed_state(
                     else str(rel.relation_type)
                 )
         form, ai = _dedup_form_ai(els)
+        # See composed-state-by-crop below for the rationale on
+        # `common_name` falling back to ITK_NAME/TITLE and `description`
+        # carrying INSTRUCTIONS text (2026-12-09 fix).
         composed.append({
             "practice_id": p.id,
             "source": p.source,
             "dedup_key": {
-                "common_name": els.get("COMMON_NAME") or "",
+                "common_name": (
+                    els.get("COMMON_NAME")
+                    or els.get("ITK_NAME")
+                    or els.get("TITLE")
+                    or ""
+                ),
                 "ai_concentration": ai,
                 "formulation_type": form,
                 "application_method": els.get("APPLICATION_METHOD") or "",
+                "description": els.get("INSTRUCTIONS") or "",
             },
             "relation_id": p.relation_id,
             "relation_type": rel_type,
@@ -1106,6 +1115,22 @@ async def cp_composed_state_by_crop(
         problem_names = problem_names_by_pest.get(
             sp.specific_problem_cosh_id, [""]
         )
+        # dedup_key needs to carry enough content to discriminate:
+        #   * input practices (unique by COMMON_NAME + AI + FORM + METHOD)
+        #   * ITKS practices  (COMMON_NAME field is empty server-side —
+        #                      use ITK_NAME; also carries description)
+        #   * GENERAL_INFORMATION practices (no product fields at all —
+        #                      rely entirely on INSTRUCTIONS text)
+        # Without the `description` discriminator, three GI practices on
+        # the same (problem, timing) all collapse to `||||` and compose
+        # of one marks all three (user hit 2026-12-09, Mealy Bug).
+        name_discriminator = (
+            els.get("COMMON_NAME")
+            or els.get("ITK_NAME")
+            or els.get("TITLE")
+            or ""
+        )
+        description = els.get("INSTRUCTIONS") or ""
         for problem_name in problem_names:
             composed.append({
                 "problem_name": problem_name,
@@ -1116,10 +1141,11 @@ async def cp_composed_state_by_crop(
                 "practice_id": p.id,
                 "source": p.source,
                 "dedup_key": {
-                    "common_name": els.get("COMMON_NAME") or "",
+                    "common_name": name_discriminator,
                     "ai_concentration": ai,
                     "formulation_type": form,
                     "application_method": els.get("APPLICATION_METHOD") or "",
+                    "description": description,
                 },
                 "relation_id": p.relation_id,
                 "relation_type": rel_type,
