@@ -7784,6 +7784,27 @@ async def _today_advisory_for_user(
                         mfr_tr or {}, lang, mfr_en,
                     )
 
+        # Phase 5 Chunk C (2026-12-09) — brand image library fallback.
+        # When the Practice has no per-practice `brand_image_url` but the
+        # client has uploaded an image for this brand, surface it as the
+        # farmer-facing image. Priority stack enforced at emission below:
+        #   1. Practice.brand_image_url   — per-practice override
+        #   2. ClientBrandImage.image_url — library default
+        #   3. NULL                       — no image
+        from app.modules.clients.models import ClientBrandImage
+        client_brand_image_by_id: dict[str, str] = {}
+        if locked_brand_ids:
+            cbi_rows = (await db.execute(
+                select(
+                    ClientBrandImage.brand_cosh_id, ClientBrandImage.image_url,
+                ).where(
+                    ClientBrandImage.client_id == pkg.client_id,
+                    ClientBrandImage.brand_cosh_id.in_(locked_brand_ids),
+                )
+            )).all()
+            for brand_id, url in cbi_rows:
+                client_brand_image_by_id[brand_id] = url
+
         # v2 Checkbox 3 follow-up (2026-09-22) — parallel batch for
         # brand names the FARMER themselves recorded on the purchase
         # ack (via the picker's Cosh-catalog pick). Not the same as
@@ -8097,7 +8118,13 @@ async def _today_advisory_for_user(
                     # product on the dealer's shelf. NULL when the
                     # CM hasn't uploaded one (or the lock was later
                     # removed → auto-cleared).
-                    "brand_image_url": getattr(p, "brand_image_url", None),
+                    "brand_image_url": (
+                        getattr(p, "brand_image_url", None)
+                        or (
+                            client_brand_image_by_id.get(_locked_brand_ref)
+                            if _locked_brand_ref else None
+                        )
+                    ),
                     "locked_brand_name": (
                         locked_brand_name_by_id.get(_locked_brand_ref)
                         if _locked_brand_ref else None

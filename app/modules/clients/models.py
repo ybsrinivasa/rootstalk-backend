@@ -338,6 +338,50 @@ class ClientCoshManufacturer(Base):
     )
 
 
+class ClientBrandImage(Base):
+    """Phase 5 Chunk C (2026-12-09) — per-client brand image library.
+
+    One image per (client, brand_cosh_id). Uploaded by CA / SE through
+    the Brand List → My Brands table. Used as the render-time fallback
+    when a Practice carries a BRAND_NAME element but no per-practice
+    `brand_image_url` override.
+
+    Priority stack in `_cluster_payload_for_sub`:
+      1. Practice.brand_image_url    (per-practice override, Nov-26)
+      2. ClientBrandImage.image_url  (library default, Phase 5)
+      3. NULL                        (no image rendered)
+
+    DELETE of the row clears the fallback. S3 object is NOT removed —
+    historic locked snapshots may still reference it (same convention
+    as the Nov-26 Practice-level DELETE).
+    """
+    __tablename__ = "client_brand_images"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    client_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("clients.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    brand_cosh_id: Mapped[str] = mapped_column(
+        String(200), nullable=False,
+    )
+    image_url: Mapped[str] = mapped_column(Text, nullable=False)
+    uploaded_by: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    uploaded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False,
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "client_id", "brand_cosh_id",
+            name="uq_client_brand_image",
+        ),
+    )
+
+
 class ClientUser(Base):
     __tablename__ = "client_users"
 

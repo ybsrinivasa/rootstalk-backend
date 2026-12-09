@@ -1594,3 +1594,116 @@ async def cp_list_own_brands(
     from app.services.own_brands import list_eligible_own_brands
     await _assert_can_view_client_advisory(db, current_user.id, client_id)
     return await list_eligible_own_brands(db, client_id)
+
+
+@router.put("/client/{client_id}/brand-list/own-brands/{brand_cosh_id}/image")
+async def cp_upload_own_brand_image(
+    client_id: str,
+    brand_cosh_id: str,
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Phase 5 Chunk C — upload / replace the image for an Own Brand in
+    this Client's library. One image per (client, brand_cosh_id):
+    re-upload overwrites, S3 object of the previous image is NOT
+    removed (snapshot references may still need it).
+
+    Caps + MIME match the Nov-26 Practice-level pattern: 5 MB, JPEG /
+    PNG / WebP / GIF. Gated by `_assert_can_edit_client_advisory`.
+
+    Validation: the brand's manufacturer must be in the Client's
+    `client_cosh_manufacturers` set — stops a stray cosh_id (e.g. from
+    a copy-paste in another tab) uploading an image for a brand the
+    client doesn't own.
+    """
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.clients.models import (
+        ClientBrandImage, ClientCoshManufacturer,
+    )
+    from app.modules.media.router import IMAGE_CONTENT_TYPES, upload_to_s3
+    from app.modules.orders.models import BrandLookupCache
+
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+
+    # Validate brand is in this Client's Own Brands set.
+    mfr_id = (await db.execute(
+        select(BrandLookupCache.manufacturer_cosh_id).where(
+            BrandLookupCache.trade_name_cosh_id == brand_cosh_id,
+        ).limit(1)
+    )).scalar_one_or_none()
+    if mfr_id is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "brand_not_in_cache", "message": "Brand not found."},
+        )
+    linked_mfr_ids = {
+        r[0] for r in (await db.execute(
+            select(ClientCoshManufacturer.cosh_manufacturer_id).where(
+                ClientCoshManufacturer.client_id == client_id,
+            )
+        )).all()
+    }
+    if mfr_id not in linked_mfr_ids:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "brand_not_in_own_brands",
+                "message": (
+                    "This brand's manufacturer is not linked to the "
+                    "Client. Ask the SA to link the manufacturer first."
+                ),
+            },
+        )
+
+    result = await upload_to_s3(
+        file, folder="client-brand-images",
+        allowed_types=IMAGE_CONTENT_TYPES,
+        max_size_bytes=5 * 1024 * 1024,
+    )
+    url = result["url"]
+
+    existing = (await db.execute(
+        select(ClientBrandImage).where(
+            ClientBrandImage.client_id == client_id,
+            ClientBrandImage.brand_cosh_id == brand_cosh_id,
+        )
+    )).scalar_one_or_none()
+    if existing is None:
+        db.add(ClientBrandImage(
+            client_id=client_id,
+            brand_cosh_id=brand_cosh_id,
+            image_url=url,
+            uploaded_by=current_user.id,
+        ))
+    else:
+        existing.image_url = url
+        existing.uploaded_by = current_user.id
+    await db.commit()
+    return {"brand_cosh_id": brand_cosh_id, "image_url": url}
+
+
+@router.delete("/client/{client_id}/brand-list/own-brands/{brand_cosh_id}/image")
+async def cp_delete_own_brand_image(
+    client_id: str,
+    brand_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Phase 5 Chunk C — clear the image for an Own Brand. Drops the
+    `client_brand_images` row. Does NOT delete the S3 object. Idempotent
+    (no-op if the row didn't exist).
+    """
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.clients.models import ClientBrandImage
+    from sqlalchemy import delete
+
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    await db.execute(
+        delete(ClientBrandImage).where(
+            ClientBrandImage.client_id == client_id,
+            ClientBrandImage.brand_cosh_id == brand_cosh_id,
+        )
+    )
+    await db.commit()
+    return {"brand_cosh_id": brand_cosh_id, "image_url": None}

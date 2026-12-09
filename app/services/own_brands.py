@@ -44,7 +44,7 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.clients.models import ClientCoshManufacturer
+from app.modules.clients.models import ClientBrandImage, ClientCoshManufacturer
 from app.modules.orders.models import BrandLookupCache
 from app.modules.sync.models import CoshConnectRow, CoshCoreItem
 from app.services.cosh_constants import (
@@ -143,6 +143,17 @@ async def list_eligible_own_brands(
         for cosh_id, trans in cn_rows
     }
 
+    # 4a. Brand images from the client's image library (Chunk C). Keyed
+    # by brand_cosh_id (= trade_name_cosh_id).
+    brand_ids = {r.trade_name_cosh_id for r in cache_rows}
+    img_rows = (await db.execute(
+        select(ClientBrandImage.brand_cosh_id, ClientBrandImage.image_url).where(
+            ClientBrandImage.client_id == client_id,
+            ClientBrandImage.brand_cosh_id.in_(brand_ids),
+        )
+    )).all()
+    image_by_brand: dict[str, str] = {b: u for b, u in img_rows}
+
     # 4. L2 associations for the active common_names.
     cnl2_rows = (await db.execute(
         select(CoshConnectRow).where(
@@ -188,7 +199,7 @@ async def list_eligible_own_brands(
                 "l0": "INPUT",
                 "l1": _l1_for_l2(l2_enum),
                 "l2": l2_enum,
-                "image_url": None,  # Chunk C — client_brand_images
+                "image_url": image_by_brand.get(row.trade_name_cosh_id),
             })
     out.sort(key=lambda r: (
         (r["brand_name"] or "").casefold(),
