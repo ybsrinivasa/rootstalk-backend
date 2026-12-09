@@ -1882,6 +1882,17 @@ async def cp_sp_own_brand_chips(
                             after attach, OR SE manually set). Farmer
                             still sees the brand; chip is a signal to
                             the SE/CA to decide whether to clean up.
+      - PICK_BRAND        — INPUT practice with NO brand attached AND
+                            the matcher finds >=1 eligible candidate
+                            (Own or Recommended). SE skipped resolving
+                            from the compose modal; this chip lets them
+                            resolve inline later. Count returned in
+                            `pick_brand_candidates`.
+
+    Response also carries `pick_brand_candidates: {practice_id: count}`
+    so the frontend can show the candidate count in the chip tooltip
+    + decide whether to open a picker (count>=1) vs no-op (count=0,
+    chip not emitted).
 
     `images` is the Client-scoped Brand Image Library fallback. STALE
     brands typically won't have a library image (upload is gated on
@@ -1890,12 +1901,13 @@ async def cp_sp_own_brand_chips(
     """
     from app.modules.advisory.router import _assert_can_view_client_advisory
     from app.modules.advisory.models import (
-        Element, Practice, SPRecommendation, Timeline,
+        Element, Practice, PracticeL0, SPRecommendation, Timeline,
     )
     from app.modules.clients.models import (
         ClientBrandImage, ClientCoshManufacturer, ClientRecommendedBrand,
     )
     from app.modules.orders.models import BrandLookupCache
+    from app.services.own_brand_matcher import match_brands_for_practice
 
     await _assert_can_view_client_advisory(db, current_user.id, client_id)
 
@@ -1907,36 +1919,41 @@ async def cp_sp_own_brand_chips(
         )
     )).scalar_one_or_none()
     if sp is None:
-        return {"chips": {}}
+        return {"chips": {}, "images": {}, "pick_brand_candidates": {}}
 
-    rows = (await db.execute(
-        select(Practice.id, Element.cosh_ref).select_from(
+    # 1. All INPUT practices in this SpRec + their BRAND_NAME / COMMON_NAME
+    # / AI_CONCENTRATION / FORMULATION Element cosh_refs.
+    pr_rows = (await db.execute(
+        select(Practice.id, Practice.l2_type).select_from(
             Practice.__table__.join(
                 Timeline.__table__, Practice.timeline_id == Timeline.id,
-            ).join(
-                Element.__table__, Element.practice_id == Practice.id,
             )
         ).where(
             Timeline.sp_recommendation_id == sp_id,
-            Element.element_type == "BRAND_NAME",
-            Element.cosh_ref.isnot(None),
+            Practice.l0_type == PracticeL0.INPUT,
         )
     )).all()
-    if not rows:
-        return {"chips": {}}
-    brand_ids = {r[1] for r in rows if r[1]}
+    practice_l2: dict[str, str] = {pid: l2 for pid, l2 in pr_rows}
+    if not practice_l2:
+        return {"chips": {}, "images": {}, "pick_brand_candidates": {}}
 
-    # 2. Map brand cosh_id → manufacturer cosh_id.
-    mfr_by_brand = {
-        tn: mfr for tn, mfr in (await db.execute(
-            select(
-                BrandLookupCache.trade_name_cosh_id,
-                BrandLookupCache.manufacturer_cosh_id,
-            ).where(BrandLookupCache.trade_name_cosh_id.in_(brand_ids))
-        )).all()
-    }
+    el_rows = (await db.execute(
+        select(Element.practice_id, Element.element_type, Element.cosh_ref).where(
+            Element.practice_id.in_(practice_l2.keys()),
+            Element.element_type.in_((
+                "BRAND_NAME", "COMMON_NAME", "AI_CONCENTRATION", "FORMULATION",
+            )),
+        )
+    )).all()
+    cosh_by_practice: dict[str, dict[str, str]] = {}
+    for pid, et, cref in el_rows:
+        if not cref:
+            continue
+        bucket = cosh_by_practice.setdefault(pid, {})
+        if et not in bucket:
+            bucket[et] = cref
 
-    # 3. Client's linked manufacturers.
+    # 2. Client sets (one query each).
     linked = {
         r[0] for r in (await db.execute(
             select(ClientCoshManufacturer.cosh_manufacturer_id).where(
@@ -1944,8 +1961,6 @@ async def cp_sp_own_brand_chips(
             )
         )).all()
     }
-
-    # Phase 2 — Recommended Brand set for this client.
     recommended_ids = {
         r[0] for r in (await db.execute(
             select(ClientRecommendedBrand.brand_cosh_id).where(
@@ -1954,33 +1969,73 @@ async def cp_sp_own_brand_chips(
         )).all()
     }
 
+    # 3. Manufacturer map for the attached brands (branded practices only).
+    attached_brand_ids = {
+        v["BRAND_NAME"] for v in cosh_by_practice.values()
+        if v.get("BRAND_NAME")
+    }
+    mfr_by_brand: dict[str, str] = {}
+    if attached_brand_ids:
+        mfr_by_brand = {
+            tn: mfr for tn, mfr in (await db.execute(
+                select(
+                    BrandLookupCache.trade_name_cosh_id,
+                    BrandLookupCache.manufacturer_cosh_id,
+                ).where(BrandLookupCache.trade_name_cosh_id.in_(attached_brand_ids))
+            )).all()
+        }
+
     chips: dict[str, str] = {}
     brand_by_practice: dict[str, str] = {}
-    for practice_id, brand_cosh_ref in rows:
-        if not brand_cosh_ref:
-            continue
-        mfr = mfr_by_brand.get(brand_cosh_ref)
-        if mfr and mfr in linked:
-            chips[practice_id] = "OWN_BRAND"
-            brand_by_practice[practice_id] = brand_cosh_ref
-        elif brand_cosh_ref in recommended_ids:
-            chips[practice_id] = "RECOMMENDED_BRAND"
-            brand_by_practice[practice_id] = brand_cosh_ref
-        else:
-            # Phase 2b (2026-12-09) — brand attached but neither in the
-            # client's linked manufacturers (Own) nor in their curated
-            # Recommended list. Two scenarios:
-            #   - CA removed the brand from Recommended after it had
-            #     already auto-attached to practices.
-            #   - SE manually typed/picked a brand that was never on
-            #     either list.
-            # Either way, surface to the SE so they can decide whether
-            # to clear the brand or re-add it to Recommended. The chip
-            # is informational only — the farmer still sees the brand.
-            chips[practice_id] = "STALE_BRAND"
-            brand_by_practice[practice_id] = brand_cosh_ref
+    brandless_input_practices: list[str] = []
 
-    # 4. Library brand-image URLs for the OWN_BRAND practices' brands.
+    for pid, l2 in practice_l2.items():
+        elements = cosh_by_practice.get(pid, {})
+        brand_ref = elements.get("BRAND_NAME")
+        if brand_ref:
+            mfr = mfr_by_brand.get(brand_ref)
+            if mfr and mfr in linked:
+                chips[pid] = "OWN_BRAND"
+            elif brand_ref in recommended_ids:
+                chips[pid] = "RECOMMENDED_BRAND"
+            else:
+                # Phase 2b (2026-12-09) — brand attached but neither in
+                # Own (linked mfr) nor Recommended. Two scenarios:
+                #   - CA removed the brand from Recommended after attach.
+                #   - SE manually typed/picked a brand that was never
+                #     on either list.
+                # Informational chip only — farmer still sees the brand.
+                chips[pid] = "STALE_BRAND"
+            brand_by_practice[pid] = brand_ref
+        else:
+            # No BRAND_NAME on this INPUT practice → candidate for
+            # inline-resolve chip (Phase 2b). Matcher run below only
+            # if we have enough cosh_refs to make a sensible match.
+            brandless_input_practices.append(pid)
+
+    # 4. Inline-resolve chip (PICK_BRAND) — run matcher per brand-less
+    # INPUT practice; add chip when candidates >=1. Zero candidates →
+    # skip (no point in surfacing a picker that has nothing to show).
+    pick_brand_candidates: dict[str, int] = {}
+    for pid in brandless_input_practices:
+        els = cosh_by_practice.get(pid, {})
+        cn = els.get("COMMON_NAME")
+        if not cn:
+            continue  # matcher needs at least a common_name
+        l2 = practice_l2.get(pid) or ""
+        candidates = await match_brands_for_practice(
+            db,
+            client_id=client_id,
+            l2_type=l2,
+            common_name_cosh_id=cn,
+            ai_cosh_id=els.get("AI_CONCENTRATION"),
+            formulation_cosh_id=els.get("FORMULATION"),
+        )
+        if candidates:
+            chips[pid] = "PICK_BRAND"
+            pick_brand_candidates[pid] = len(candidates)
+
+    # 5. Library brand-image URLs for branded practices.
     images: dict[str, str] = {}
     if brand_by_practice:
         used_brand_ids = set(brand_by_practice.values())
@@ -1995,7 +2050,11 @@ async def cp_sp_own_brand_chips(
             url = url_by_brand.get(brand_id)
             if url:
                 images[pid] = url
-    return {"chips": chips, "images": images}
+    return {
+        "chips": chips,
+        "images": images,
+        "pick_brand_candidates": pick_brand_candidates,
+    }
 
 
 @router.post("/client/{client_id}/brand-list/retro-attach")
@@ -2533,4 +2592,118 @@ async def cp_add_recommended_brand(
         "added": True,
         "brand_cosh_id": brand_cosh_id,
         "retro_attach": retro,
+    }
+
+
+@router.get("/client/{client_id}/sp-recommendations/{sp_id}/practices/{practice_id}/brand-candidates")
+async def cp_sp_practice_brand_candidates(
+    client_id: str,
+    sp_id: str,
+    practice_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Phase 2b inline-resolve — fetch brand candidates for one
+    brand-less INPUT practice so the SpRec view can open a scoped
+    BrandChoiceModal.
+
+    Returns the same shape the compose response uses for
+    `needs_brand_choice` items so the CP can reuse the existing
+    BrandChoiceModal component without a special-case branch:
+
+        {
+          practice_id, sp_id, timeline, problem_name,
+          common_name, ai_concentration, formulation_type,
+          options: [{brand_cosh_id, brand_name, manufacturer_cosh_id,
+                     manufacturer_name, source}]
+        }
+
+    404 when the practice doesn't exist in this SpRec, is not INPUT,
+    or lacks a COMMON_NAME element (matcher can't fire).
+    422 when the matcher returns zero candidates (shouldn't happen if
+    the chip endpoint said there were candidates, but defensive).
+    """
+    from app.modules.advisory.router import _assert_can_view_client_advisory
+    from app.modules.advisory.models import (
+        Element, Practice, PracticeL0, SPRecommendation, Timeline,
+    )
+    from app.services.own_brand_matcher import match_brands_for_practice
+
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+
+    # Validate practice belongs to this SpRec of this client + INPUT L0.
+    pr = (await db.execute(
+        select(Practice, Timeline).select_from(
+            Practice.__table__.join(
+                Timeline.__table__, Practice.timeline_id == Timeline.id,
+            ).join(
+                SPRecommendation.__table__,
+                SPRecommendation.id == Timeline.sp_recommendation_id,
+            )
+        ).where(
+            Practice.id == practice_id,
+            SPRecommendation.id == sp_id,
+            SPRecommendation.client_id == client_id,
+            Practice.l0_type == PracticeL0.INPUT,
+        )
+    )).first()
+    if pr is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "practice_not_found",
+                    "message": "Practice not found in this SpRec or not INPUT."},
+        )
+    practice, timeline = pr
+
+    # Load the practice's Elements once + collect cosh_refs.
+    el_rows = (await db.execute(
+        select(Element.element_type, Element.value, Element.cosh_ref).where(
+            Element.practice_id == practice_id,
+        )
+    )).all()
+    by_type: dict[str, tuple[str | None, str | None]] = {}
+    for et, val, cref in el_rows:
+        if et not in by_type:
+            by_type[et] = (val, cref)
+
+    cn_cosh = (by_type.get("COMMON_NAME") or (None, None))[1]
+    ai_cosh = (by_type.get("AI_CONCENTRATION") or (None, None))[1]
+    form_cosh = (by_type.get("FORMULATION") or (None, None))[1]
+    if not cn_cosh:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "no_common_name",
+                    "message": "Practice has no COMMON_NAME cosh_ref — cannot match brands."},
+        )
+
+    candidates = await match_brands_for_practice(
+        db, client_id=client_id, l2_type=practice.l2_type,
+        common_name_cosh_id=cn_cosh, ai_cosh_id=ai_cosh,
+        formulation_cosh_id=form_cosh,
+    )
+    if not candidates:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "no_candidates",
+                    "message": "No eligible brands for this molecule in your Own or Recommended lists."},
+        )
+
+    return {
+        "practice_id": practice_id,
+        "sp_id": sp_id,
+        "timeline": timeline.name,
+        "problem_name": None,  # resolver has SpRec context; name is on the page
+        "common_name": (by_type.get("COMMON_NAME") or ("", None))[0],
+        "ai_concentration": (by_type.get("AI_CONCENTRATION") or ("", None))[0],
+        "formulation_type": (by_type.get("FORMULATION") or ("", None))[0],
+        "options": [
+            {
+                "brand_cosh_id": m["brand_cosh_id"],
+                "brand_name": m["brand_name"],
+                "manufacturer_cosh_id": m["manufacturer_cosh_id"],
+                "manufacturer_name": m["manufacturer_name"],
+                "source": m.get("source", "OWN"),
+            }
+            for m in candidates
+        ],
     }
