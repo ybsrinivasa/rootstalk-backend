@@ -2320,17 +2320,23 @@ async def cp_brand_list_common_names(
 async def cp_brand_list_brands_for_common_name(
     client_id: str,
     common_name_cosh_id: str,
+    l2: str | None = None,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Brands eligible to add as Recommended Brands for this common
-    name. Filtered to brands with (manufacturer + ai + formulation)
-    populated (same eligibility gate the Phase 1 matcher uses).
+    name + L2. Eligibility per Cosh's `L2_COMPLETENESS_REQUIREMENTS`
+    (Chunk J 2026-12-09): manufacturer always required; ai + formulation
+    required only for L2s whose Cosh spec marks them so (Chemical
+    Pesticides/Herbicides/etc). L2s without trade-name flow (NPK
+    Dosages) return [].
+
+    `l2` is optional for back-compat — if omitted, falls back to the
+    strict all-4-non-null gate (legacy behaviour).
 
     Annotates each row:
-      - `already_recommended`  — brand already in client's Recommended list
+      - `already_recommended` — brand already in client's Recommended list
       - `is_own_brand`        — brand's manufacturer in client's linked set
-                                 (CA may still deliberately double-list)
 
     Response: `[{brand_cosh_id, brand_name, manufacturer_cosh_id,
     manufacturer_name, ai_concentration, formulation_name,
@@ -2341,18 +2347,30 @@ async def cp_brand_list_brands_for_common_name(
         ClientCoshManufacturer, ClientRecommendedBrand,
     )
     from app.modules.orders.models import BrandLookupCache
-    from app.services.own_brands import _en_name
+    from app.services.own_brands import (
+        _en_name, l2_has_brand_flow, l2_requires,
+    )
 
     await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    if l2 and not l2_has_brand_flow(l2):
+        return []  # NPK Dosages — no brand flow
 
-    # 1. All brands in cache for this common_name with full eligibility.
+    # Per-L2 field requirements. Legacy path (no l2 passed) still enforces
+    # the strict 4-field gate for back-compat.
+    needs_ai = bool(l2) and l2_requires(l2, "ai")
+    needs_form = bool(l2) and l2_requires(l2, "formulation")
+    legacy = not l2
+
+    where = [
+        BrandLookupCache.common_name_cosh_id == common_name_cosh_id,
+        BrandLookupCache.manufacturer_cosh_id.isnot(None),
+    ]
+    if needs_ai or legacy:
+        where.append(BrandLookupCache.ai_concentration_cosh_id.isnot(None))
+    if needs_form or legacy:
+        where.append(BrandLookupCache.formulation_cosh_id.isnot(None))
     cache_rows = (await db.execute(
-        select(BrandLookupCache).where(
-            BrandLookupCache.common_name_cosh_id == common_name_cosh_id,
-            BrandLookupCache.manufacturer_cosh_id.isnot(None),
-            BrandLookupCache.ai_concentration_cosh_id.isnot(None),
-            BrandLookupCache.formulation_cosh_id.isnot(None),
-        )
+        select(BrandLookupCache).where(*where)
     )).scalars().all()
     if not cache_rows:
         return []

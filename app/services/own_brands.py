@@ -53,7 +53,27 @@ from app.services.cosh_constants import (
     COSH_L2_DATA_CORE,
     PYTHON_L2_TO_COSH_UUID,
 )
+from app.services.cosh_options_view import (
+    L2_COMPLETENESS_REQUIREMENTS, L2_TYPES_WITHOUT_TRADE_NAMES,
+)
 from app.services.practice_taxonomy import TAXONOMY
+
+
+def l2_requires(l2_type: str, field: str) -> bool:
+    """True if this L2 requires `field` (one of "ai", "formulation",
+    "manufacturer") per `L2_COMPLETENESS_REQUIREMENTS`. Returns False
+    for L2s not in the spec (e.g. NPK Dosages which use no trade-name
+    flow at all — their brand coverage is intentionally zero).
+    """
+    return field in L2_COMPLETENESS_REQUIREMENTS.get(l2_type, frozenset())
+
+
+def l2_has_brand_flow(l2_type: str) -> bool:
+    """False for L2s that don't use the trade-name flow (NPK Dosages).
+    Brand auto-attach + Own Brands list + Recommended Brand picker
+    all short-circuit these L2s to zero results.
+    """
+    return l2_type not in L2_TYPES_WITHOUT_TRADE_NAMES
 
 
 # Phase 1: Input L0 only. Build the set from TAXONOMY so adding a new
@@ -116,13 +136,13 @@ async def list_eligible_own_brands(
         return []
 
     # 2. BrandLookupCache rows where manufacturer is in the client's
-    # set AND the three required association fields are populated.
+    # set + common_name non-null. ai + formulation are L2-dependent
+    # (Chunk J 2026-12-09) — not required at query time; filtered
+    # per L2 during the fan-out loop.
     cache_rows = (await db.execute(
         select(BrandLookupCache).where(
             BrandLookupCache.manufacturer_cosh_id.in_(linked_mfr_ids),
             BrandLookupCache.common_name_cosh_id.isnot(None),
-            BrandLookupCache.formulation_cosh_id.isnot(None),
-            BrandLookupCache.ai_concentration_cosh_id.isnot(None),
         )
     )).scalars().all()
     if not cache_rows:
@@ -170,7 +190,9 @@ async def list_eligible_own_brands(
             cn_to_l2_uuids[cn].add(l2)
 
     # 5. Assemble output rows. Each cache row fans out across its
-    # common_name's L2s (filtered to INPUT only).
+    # common_name's L2s (filtered to INPUT only). Per-L2 eligibility
+    # check (Chunk J): a brand surfaces for an L2 only when every
+    # Cosh-required field for that L2 is populated on the cache row.
     out: list[dict] = []
     for row in cache_rows:
         cn_id = row.common_name_cosh_id
@@ -180,6 +202,13 @@ async def list_eligible_own_brands(
             l2_enum = _COSH_UUID_TO_PYTHON_L2.get(l2_uuid)
             if l2_enum is None or l2_enum not in INPUT_L2_TYPES:
                 continue  # not an Input L2 — Phase 1 scope
+            if not l2_has_brand_flow(l2_enum):
+                continue  # NPK Dosages — no trade-name flow by design
+            # Per-L2 field check
+            if l2_requires(l2_enum, "ai") and not row.ai_concentration_cosh_id:
+                continue
+            if l2_requires(l2_enum, "formulation") and not row.formulation_cosh_id:
+                continue
             out.append({
                 "brand_cosh_id": row.trade_name_cosh_id,
                 "brand_name": _en_name(

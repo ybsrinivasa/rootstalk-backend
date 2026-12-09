@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.clients.models import ClientCoshManufacturer, ClientRecommendedBrand
 from app.modules.orders.models import BrandLookupCache
+from app.services.own_brands import l2_has_brand_flow, l2_requires
 
 
 _BRAND_CACHE_SELECT = (
@@ -66,18 +67,26 @@ async def match_brands_for_practice(
     db: AsyncSession,
     *,
     client_id: str,
+    l2_type: Optional[str],
     common_name_cosh_id: Optional[str],
-    ai_cosh_id: Optional[str],
-    formulation_cosh_id: Optional[str],
+    ai_cosh_id: Optional[str] = None,
+    formulation_cosh_id: Optional[str] = None,
 ) -> list[dict]:
-    """Return brand candidates that match this practice's
-    (common_name, ai, formulation) triple, from either the Client's
-    Own Brands or Recommended Brands.
+    """Return brand candidates that match this practice, from either
+    the Client's Own Brands or Recommended Brands.
+
+    Match key is **per-L2** (Chunk J 2026-12-09):
+      - common_name always required (the anchor).
+      - ai + formulation required ONLY for L2s whose Cosh spec marks
+        them required — e.g. Chemical Pesticides needs both; Insect
+        Traps needs neither; Chemical Fertilizer Products needs
+        formulation but not ai.
+      - NPK Dosages L2s have no trade-name flow — short-circuit to [].
 
     Priority (settled 2026-12-09 for Phase 2):
       1. Query Own Brands first (manufacturer in `client_cosh_manufacturers`).
       2. If Own has ≥1 match → return those; skip Recommended entirely.
-      3. If Own has 0 matches → query Recommended (brand_cosh_id in
+      3. Else query Recommended (brand_cosh_id in
          `client_recommended_brands`); return those tagged
          `source="RECOMMENDED"`.
       4. If both empty → `[]`.
@@ -86,10 +95,33 @@ async def match_brands_for_practice(
     so the caller (attacher / resolver) can apply the right lock
     semantics.
 
-    Returns `[]` when any match-key input is None (can't match on empty).
+    Returns `[]` when a REQUIRED match-key input is None for this L2.
+    An absent-but-not-required cosh_id is fine — the query filter
+    simply doesn't restrict on that column.
     """
-    if not common_name_cosh_id or not ai_cosh_id or not formulation_cosh_id:
+    if not common_name_cosh_id:
         return []
+    if l2_type and not l2_has_brand_flow(l2_type):
+        return []  # NPK Dosages — no trade-name flow
+
+    # Per-L2 field requirements.
+    needs_ai = bool(l2_type) and l2_requires(l2_type, "ai")
+    needs_form = bool(l2_type) and l2_requires(l2_type, "formulation")
+    if needs_ai and not ai_cosh_id:
+        return []
+    if needs_form and not formulation_cosh_id:
+        return []
+
+    # Build filter list conditionally.
+    def _base_where():
+        where = [
+            BrandLookupCache.common_name_cosh_id == common_name_cosh_id,
+        ]
+        if needs_ai:
+            where.append(BrandLookupCache.ai_concentration_cosh_id == ai_cosh_id)
+        if needs_form:
+            where.append(BrandLookupCache.formulation_cosh_id == formulation_cosh_id)
+        return where
 
     # 1. Own Brands.
     linked_mfr_ids = {
@@ -104,9 +136,7 @@ async def match_brands_for_practice(
         own_rows = (await db.execute(
             select(*_BRAND_CACHE_SELECT).where(
                 BrandLookupCache.manufacturer_cosh_id.in_(linked_mfr_ids),
-                BrandLookupCache.common_name_cosh_id == common_name_cosh_id,
-                BrandLookupCache.ai_concentration_cosh_id == ai_cosh_id,
-                BrandLookupCache.formulation_cosh_id == formulation_cosh_id,
+                *_base_where(),
             )
         )).all()
         if own_rows:
@@ -126,9 +156,7 @@ async def match_brands_for_practice(
     rec_rows = (await db.execute(
         select(*_BRAND_CACHE_SELECT).where(
             BrandLookupCache.trade_name_cosh_id.in_(recommended_ids),
-            BrandLookupCache.common_name_cosh_id == common_name_cosh_id,
-            BrandLookupCache.ai_concentration_cosh_id == ai_cosh_id,
-            BrandLookupCache.formulation_cosh_id == formulation_cosh_id,
+            *_base_where(),
         )
     )).all()
     return [_row_to_brand_dict(r, "RECOMMENDED") for r in rec_rows]

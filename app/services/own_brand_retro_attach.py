@@ -126,10 +126,14 @@ async def retro_attach_for_client(
         cn_cosh = cn.cosh_ref if cn else None
         ai_cosh = ai.cosh_ref if ai else None
         form_cosh = form.cosh_ref if form else None
-        if not (cn_cosh and ai_cosh and form_cosh):
-            continue  # can't match without all three cosh_ids
+        if not cn_cosh:
+            continue  # common_name is always required
+        # Per-L2 matcher handles the ai/formulation requirement check
+        # itself (Chunk J) — pass the practice's L2 so the matcher
+        # drops only the required ones.
         matches = await match_brands_for_practice(
             db, client_id=client_id,
+            l2_type=p.l2_type,
             common_name_cosh_id=cn_cosh,
             ai_cosh_id=ai_cosh,
             formulation_cosh_id=form_cosh,

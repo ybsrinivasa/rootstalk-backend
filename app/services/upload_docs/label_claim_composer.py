@@ -491,6 +491,7 @@ async def compose_from_label_claim(
         brand_matches = await match_brands_for_practice(
             db,
             client_id=client_id,
+            l2_type=l2_type,
             common_name_cosh_id=cn_cosh_id,
             ai_cosh_id=ai_cosh_id,
             formulation_cosh_id=form_cosh_id,
