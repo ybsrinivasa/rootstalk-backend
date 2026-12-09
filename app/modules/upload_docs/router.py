@@ -242,6 +242,40 @@ async def upload_crop_health_doc(
         db, "formulations", expand_paren_aliases=True,
     )
 
+    # Per-L2 CN set for Pass 5.5's L2-linkage check (2026-12-09 user
+    # call: `Yellow sticky trap` passed the flat Cosh check but was
+    # orphan from INSECT_TRAPS). Loose check per user instruction —
+    # L2-link only, no TN-completeness filter (separate check for that).
+    from app.services.cosh_options_view import list_common_names_linked_to_l2
+    _FILE_L2_TO_COSH_L2 = {
+        "Chemical Pesticides":  ("CHEMICAL_PESTICIDES",),
+        "Chemical Herbicides":  ("CHEMICAL_HERBICIDES",),
+        "Botanical Pesticides": ("BOTANICAL_PESTICIDES",),
+        "Microbial Pesticides": ("MICROBIAL_PESTICIDES",),
+        "Insect Biocontrol Agents": ("INSECT_BIOCONTROL_AGENTS",),
+        "Insect Traps":         ("INSECT_TRAPS",),
+        "Other Pesticides":     ("OTHER_PESTICIDES",),
+        "Adjuvants":            ("ADJUVANTS",),
+        "Manures":              ("MANURES",),
+        # "Chemical Fertilizers" in the file doesn't distinguish
+        # fertigation vs product sub-L2s; accept if the CN is linked
+        # to either.
+        "Chemical Fertilizers": (
+            "CHEMICAL_FERTILIZER_PRODUCTS",
+            "CHEMICAL_FERTILIZER_FERTIGATION_PRODUCTS",
+        ),
+        "Biofertilizers":       ("BIOFERTILIZERS",),
+        "PGR Tonics":           ("PGR_TONICS",),
+        "Soil Amendments":      ("SOIL_AMENDMENTS",),
+    }
+    cosh_cn_by_file_l2: dict[str, set[str]] = {}
+    for file_l2, cosh_enums in _FILE_L2_TO_COSH_L2.items():
+        merged: set[str] = set()
+        for enum in cosh_enums:
+            rows = await list_common_names_linked_to_l2(db, enum)
+            merged |= {r["name"] for r in rows if r.get("name")}
+        cosh_cn_by_file_l2[file_l2] = merged
+
     # Run normaliser.
     try:
         normalised_bytes, report = normalise_crop_health_xlsx(
@@ -250,6 +284,7 @@ async def upload_crop_health_doc(
             cosh_application_methods=cosh_appl,
             cosh_dosage_units=cosh_unit,
             cosh_formulations=cosh_form,
+            cosh_common_names_by_file_l2=cosh_cn_by_file_l2,
         )
     except Exception as e:
         raise HTTPException(

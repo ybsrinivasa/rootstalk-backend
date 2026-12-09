@@ -360,6 +360,43 @@ _L2_WITH_FERT_CONCENTRATIONS = frozenset({
 })
 
 
+async def list_common_names_linked_to_l2(
+    db: AsyncSession, l2_type: str,
+) -> list[dict]:
+    """L2-linked CNs WITHOUT the Trade Name completeness filter
+    that `list_common_names_for_l2` applies. Returns every CN that
+    has a `commonnames_l2` Connect row for the given L2, regardless
+    of whether the CN has a TN satisfying the L2's required connects.
+
+    Used by the Crop Health uploader (2026-12-09) to validate that
+    each Input CN in the file is linked to the row's L2 — independent
+    of Cosh-side Trade Name data-quality. User framing:
+
+      > We do take some care to see that every Input CN associated
+      > with an L2 does have at least one Trade Name associated with
+      > it. We can run a separate check for that and leave that part
+      > out of this now.
+
+    Mirrors the first half of `list_common_names_for_l2` (L2-link
+    accumulation) + skips the completeness intersection.
+    """
+    l2_uuid = _l2_uuid(l2_type)
+    if l2_uuid is None:
+        return []
+    rows = await _walk_connect(db, connect_type=COSH_COMMONNAMES_L2_CONNECT)
+    common_name_ids: set[str] = set()
+    for r in rows:
+        ep = {e.get("role"): e.get("cosh_id") for e in (r.endpoints or [])}
+        if ep.get(COSH_L2_DATA_CORE) != l2_uuid:
+            continue
+        cn = ep.get(COSH_COMMON_NAMES_CORE)
+        if cn:
+            common_name_ids.add(cn)
+    return await _resolve_names(
+        db, core_type=COSH_COMMON_NAMES_CORE, cosh_ids=common_name_ids,
+    )
+
+
 async def list_common_names_for_l2(
     db: AsyncSession, l2_type: str,
 ) -> list[dict]:

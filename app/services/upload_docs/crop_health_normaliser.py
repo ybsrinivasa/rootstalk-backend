@@ -385,6 +385,11 @@ def normalise_crop_health_xlsx(
     cosh_application_methods: Optional[set[str]] = None,
     cosh_dosage_units: Optional[set[str]] = None,
     cosh_formulations: Optional[set[str]] = None,
+    # 2026-12-09: per-L2 CN set for the L2-link check (Pass 5.5).
+    # Keyed on the FILE's L2 string (e.g. "Insect Traps") → set of
+    # CN names linked to that L2 via Cosh's `commonnames_l2` Connect.
+    # Pass None/empty to skip the check (e.g. in unit tests).
+    cosh_common_names_by_file_l2: Optional[dict[str, set[str]]] = None,
 ) -> tuple[bytes, dict]:
     """Main entry. Returns (normalised_xlsx_bytes, report_dict).
 
@@ -464,6 +469,18 @@ def normalise_crop_health_xlsx(
         cosh_dosage_units=cosh_dosage_units or set(),
         cosh_formulations=cosh_formulations or set(),
     )
+
+    # Pass 5.5 — L2-aware CN linkage check (2026-12-09).
+    # Catches CNs that exist in Cosh (status=active) but aren't linked
+    # to the row's L2 via the `commonnames_l2` Connect — the
+    # practice-edit modal fetches per-L2, so an orphan CN renders a
+    # blank Common Name dropdown. User hit this on `Yellow sticky trap`
+    # under INSECT_TRAPS; the earlier (flat-set) Cosh match passed it
+    # as a known CN but it's actually unusable in this L2.
+    if cosh_common_names_by_file_l2:
+        _check_cn_l2_linkage(
+            processed, warnings, cosh_common_names_by_file_l2,
+        )
 
     # Build summary stats.
     problems = Counter(p["data"].get(COL_PROBLEM) for p in processed if p["data"].get(COL_PROBLEM))
@@ -1000,6 +1017,65 @@ _COSH_SPEC = [
     (COL_DOSAGE_UNIT, "cosh_dosage_units"),
     (COL_FORMULATION, "cosh_formulations"),
 ]
+
+
+def _check_cn_l2_linkage(
+    processed: list[dict], warnings: list[dict],
+    cn_by_l2: dict[str, set[str]],
+) -> None:
+    """Pass 5.5 — per-row check that `Common Name of Input` is linked
+    to the row's L2 in Cosh (via the `commonnames_l2` Connect).
+
+    Fires AFTER the flat Cosh match (Pass 5). A CN that passes the
+    flat check (exists active in Cosh) but fails here (not L2-linked)
+    is the specific failure mode that leaves the practice-edit modal's
+    Common Name dropdown blank — unusable library row. User call
+    2026-12-09.
+
+    Only runs on L0=Input rows. Non-Input/ITKs rows pull from the
+    `itk_data` catalog, not an L2-scoped CN list; General Information
+    rows carry no CN. Also silently skips L2s not in `cn_by_l2`
+    (unknown L2 → caught by `_validate_row`'s ALLOWED_L1_L2 check).
+
+    Emits one warning per failing row — not an error; SA can still
+    publish, but the orphan CN should be fixed in Cosh first (add the
+    `commonnames_l2` Connect row) or renamed in the file.
+    """
+    # Dedupe warnings by (L2, CN) so we don't spam the report once
+    # per occurrence — one line per unique orphan is enough signal.
+    emitted: set[tuple[str, str]] = set()
+    for p in processed:
+        row = p["data"]
+        row_num = p["row"]
+        if _trim(row.get(COL_L0)) != "Input":
+            continue
+        l2 = _trim(row.get(COL_L2))
+        cn = _trim(row.get(COL_COMMON_NAME))
+        if not cn or not l2:
+            continue
+        allowed = cn_by_l2.get(l2)
+        if allowed is None:
+            # L2 isn't one we probe for CN linkage (Information/ITKs
+            # fall through here — their CN validation is separate).
+            continue
+        if cn.lower() in {a.lower() for a in allowed}:
+            continue
+        key = (l2, cn)
+        if key in emitted:
+            continue
+        emitted.add(key)
+        warnings.append({
+            "row": row_num,
+            "field": COL_COMMON_NAME,
+            "rule": "cn_not_linked_to_l2",
+            "message": (
+                f"Cosh has no active link between {cn!r} and L2 "
+                f"{l2!r}. Add the `commonnames_l2` Connect row in "
+                f"Cosh OR rename in the file — otherwise the Common "
+                f"Name dropdown will render blank in the practice "
+                f"edit modal."
+            ),
+        })
 
 
 def _cosh_match(
