@@ -2026,7 +2026,7 @@ async def cp_list_recommended_brands(
     from app.modules.advisory.router import _assert_can_view_client_advisory
     from app.modules.clients.models import ClientBrandImage, ClientRecommendedBrand
     from app.modules.orders.models import BrandLookupCache
-    from app.modules.auth.models import User as UserModel
+    from app.modules.platform.models import User as UserModel
     from app.services.own_brands import (
         _COSH_UUID_TO_PYTHON_L2, _en_name, _l1_for_l2, INPUT_L2_TYPES,
     )
@@ -2100,7 +2100,7 @@ async def cp_list_recommended_brands(
     users_by_id: dict[str, str] = {}
     if added_by_ids:
         u_rows = (await db.execute(
-            select(UserModel.id, UserModel.full_name, UserModel.phone).where(
+            select(UserModel.id, UserModel.name, UserModel.phone).where(
                 UserModel.id.in_(added_by_ids),
             )
         )).all()
