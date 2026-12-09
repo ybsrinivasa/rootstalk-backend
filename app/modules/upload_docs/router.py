@@ -929,10 +929,7 @@ async def cp_composed_state(
             "source": p.source,
             "dedup_key": {
                 "common_name": (
-                    els.get("COMMON_NAME")
-                    or els.get("ITK_NAME")
-                    or els.get("TITLE")
-                    or ""
+                    els.get("COMMON_NAME") or els.get("ITK_NAME") or ""
                 ),
                 "ai_concentration": ai,
                 "formulation_type": form,
@@ -1124,11 +1121,13 @@ async def cp_composed_state_by_crop(
         # Without the `description` discriminator, three GI practices on
         # the same (problem, timing) all collapse to `||||` and compose
         # of one marks all three (user hit 2026-12-09, Mealy Bug).
+        # NOTE: don't fall back to TITLE here — TITLE is a derived
+        # snippet of general_information (first 60 chars), while the
+        # library-row equivalent is `common_name_of_input` which is
+        # EMPTY for GI practices. For GI the discriminator is the
+        # description field alone.
         name_discriminator = (
-            els.get("COMMON_NAME")
-            or els.get("ITK_NAME")
-            or els.get("TITLE")
-            or ""
+            els.get("COMMON_NAME") or els.get("ITK_NAME") or ""
         )
         description = els.get("INSTRUCTIONS") or ""
         for problem_name in problem_names:
