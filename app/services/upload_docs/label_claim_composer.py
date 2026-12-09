@@ -159,6 +159,7 @@ async def _existing_dedup_keys_in_timeline(
 def _make_elements_for_label_claim(
     lib: CibrcLabelClaimPractice,
     cosh_lookups: dict[str, dict[str, str]],
+    ai_lookup: Optional[dict[tuple[str, str], str]] = None,
 ) -> list[Element]:
     """Convert a CibrcLabelClaimPractice row to Element rows. Shape
     matches CHEMICAL_PESTICIDES L2 spec: COMMON_NAME, AI_CONCENTRATION,
@@ -173,6 +174,14 @@ def _make_elements_for_label_claim(
     Waiting period is folded into INSTRUCTIONS as a prose note since
     the Practice shape doesn't carry a dedicated waiting-period field;
     the farmer-facing display needs the information.
+
+    2026-12-09 — `ai_lookup` added so the AI_CONCENTRATION Element
+    carries its `cosh_ref` (keyed on `(common_name_cosh_id, normalised
+    ai_text)`). Without it, the SP edit modal's AI dropdown binds to
+    the raw text "04.90" instead of a cosh_id and the cross-filter on
+    Formulation receives the text as a bad cosh_id → cascaded
+    Formulation dropdown goes empty. Mirrors what sp_composer already
+    does for the AL side.
     """
     els: list[Element] = []
     order = 0
@@ -196,12 +205,19 @@ def _make_elements_for_label_claim(
 
     # Common name — prefer the library's resolved cosh_id over the
     # name-lookup fallback.
+    cn_ref = None
     if lib.common_name_of_input:
         cn_ref = lib.common_name_cosh_id or lookup("common_name", lib.common_name_of_input)
         add("COMMON_NAME", lib.common_name_of_input, cosh_ref=cn_ref)
 
     if lib.ai_concentration:
-        add("AI_CONCENTRATION", lib.ai_concentration)
+        ai_ref = None
+        if ai_lookup and cn_ref:
+            ai_norm = _normalize_ai_text(lib.ai_concentration)
+            ai_ref = ai_lookup.get((cn_ref, ai_norm)) or ai_lookup.get(
+                (cn_ref, _lower(lib.ai_concentration)),
+            )
+        add("AI_CONCENTRATION", lib.ai_concentration, cosh_ref=ai_ref)
 
     if lib.formulation_type:
         add("FORMULATION", lib.formulation_type,
@@ -445,8 +461,11 @@ async def compose_from_label_claim(
         await db.flush()
         next_display_order += 1
 
-        # Elements from the library row.
-        for el in _make_elements_for_label_claim(lib, cosh_lookups):
+        # Elements from the library row. `ai_lookup` was built at the
+        # top of this compose; threading it through so AI_CONCENTRATION
+        # carries its cosh_ref (prevents the SP modal's AI ↔ Formulation
+        # cross-filter from going blank on LC-composed practices).
+        for el in _make_elements_for_label_claim(lib, cosh_lookups, ai_lookup):
             el.practice_id = practice.id
             db.add(el)
 
