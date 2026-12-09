@@ -46,6 +46,9 @@ from app.modules.advisory.models import (
 from app.services.upload_docs.dedup_keys import (
     dedup_key_for_elements, dedup_key_for_lib_row,
 )
+from app.services.own_brand_matcher import (
+    attach_brand_to_practice, match_brands_for_practice,
+)
 from app.services.relations import encode_role
 from app.modules.sync.models import CoshCoreItem
 from app.modules.upload_docs.models import SpecificProblemPractice
@@ -675,6 +678,7 @@ async def compose_recommendations_from_library(
     created: list[dict] = []
     unresolved: list[str] = []
     blocked_by_active: list[dict] = []
+    needs_brand_choice: list[dict] = []
     totals = {"recommendations": 0, "timelines": 0, "practices": 0}
 
     # Collect all library practice ids up-front so we can bulk-fetch.
@@ -685,7 +689,13 @@ async def compose_recommendations_from_library(
                 for pid in t.get("practice_ids", []):
                     all_lib_ids.add(pid)
     if not all_lib_ids:
-        return {"created": created, "unresolved_problems": unresolved, "totals": totals}
+        return {
+            "created": created,
+            "unresolved_problems": unresolved,
+            "blocked_by_active": blocked_by_active,
+            "needs_brand_choice": needs_brand_choice,
+            "totals": totals,
+        }
 
     lib_by_id: dict[str, SpecificProblemPractice] = {
         r.id: r for r in (await db.execute(
@@ -941,6 +951,50 @@ async def compose_recommendations_from_library(
                 ):
                     el.practice_id = practice.id
                     db.add(el)
+                # Phase 5 Chunk D (2026-12-09) — Own Brand auto-attach.
+                # Resolve the practice's (common_name, ai, formulation)
+                # cosh_ids from the library row + the cascaded lookups,
+                # then try to match against the Client's Own Brands.
+                # Scope: INPUT L0 only (Phase 1). Behaviour per match
+                # count: 0 → no attach · 1 → attach immediately · >1 →
+                # add to needs_brand_choice for sync SE resolution.
+                if l0 == PracticeL0.INPUT:
+                    cn_text = (lib.common_name_of_input or "").strip().lower()
+                    ai_text = (lib.ai_concentration or "").strip().lower()
+                    form_text = (lib.formulation_type or "").strip().lower()
+                    cn_cosh_id = cosh_lookups.get("common_name", {}).get(cn_text) if cn_text else None
+                    ai_cosh_id = ai_lookup.get((cn_cosh_id or "", ai_text)) if (cn_cosh_id and ai_text) else None
+                    form_cosh_id = cosh_lookups.get("formulation", {}).get(form_text) if form_text else None
+                    matches = await match_brands_for_practice(
+                        db,
+                        client_id=client_id,
+                        common_name_cosh_id=cn_cosh_id,
+                        ai_cosh_id=ai_cosh_id,
+                        formulation_cosh_id=form_cosh_id,
+                    )
+                    if len(matches) == 1:
+                        await attach_brand_to_practice(
+                            db, practice=practice, brand=matches[0],
+                        )
+                    elif len(matches) > 1:
+                        needs_brand_choice.append({
+                            "practice_id": practice.id,
+                            "sp_id": sp.id,
+                            "problem_name": problem_name,
+                            "timeline": timing,
+                            "common_name": lib.common_name_of_input,
+                            "ai_concentration": lib.ai_concentration,
+                            "formulation_type": lib.formulation_type,
+                            "options": [
+                                {
+                                    "brand_cosh_id": m["brand_cosh_id"],
+                                    "brand_name": m["brand_name"],
+                                    "manufacturer_cosh_id": m["manufacturer_cosh_id"],
+                                    "manufacturer_name": m["manufacturer_name"],
+                                }
+                                for m in matches
+                            ],
+                        })
                 tl_practice_meta.append({
                     "practice": practice,
                     "or_group": lib.or_group,
@@ -971,5 +1025,6 @@ async def compose_recommendations_from_library(
         "created": created,
         "unresolved_problems": unresolved,
         "blocked_by_active": blocked_by_active,
+        "needs_brand_choice": needs_brand_choice,
         "totals": totals,
     }

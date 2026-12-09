@@ -57,9 +57,13 @@ from app.modules.upload_docs.models import (
     CHEMISTRY_CLASS_INSECTICIDE, CibrcLabelClaimPractice,
 )
 from app.services.upload_docs.sp_composer import (
-    _build_cosh_lookups, _parse_timing, _build_relations_for_timeline,
+    _build_ai_lookup_for_common_names, _build_cosh_lookups,
+    _parse_timing, _build_relations_for_timeline,
 )
 from app.services.upload_docs.dedup_keys import dedup_key_for_elements
+from app.services.own_brand_matcher import (
+    attach_brand_to_practice, match_brands_for_practice,
+)
 
 
 # Group type sent by the picker. INDEPENDENT = no Relation; OR =
@@ -274,6 +278,7 @@ async def compose_from_label_claim(
         return {
             "sp_rec_id": None, "timeline_id": None,
             "composed": [], "duplicates": [],
+            "needs_brand_choice": [],
             "relation_type": group_type,
         }
 
@@ -384,6 +389,7 @@ async def compose_from_label_claim(
     # 7. Materialise new Practices, deduped.
     composed: list[dict] = []
     duplicates: list[dict] = []
+    needs_brand_choice: list[dict] = []
     new_practice_meta: list[dict] = []  # for _build_relations_for_timeline
     next_display_order = (await db.execute(
         select(Practice.display_order)
@@ -398,6 +404,19 @@ async def compose_from_label_claim(
     l2_type = _CHEMISTRY_TO_L2.get(chemistry_class, "CHEMICAL_PESTICIDES")
     l1_type = "PESTICIDE"
     l0_enum = PracticeL0.INPUT
+
+    # Phase 5 Chunk D (2026-12-09) — build the AI cosh_id lookup once
+    # per batch so brand auto-attach can match on cosh_ids. AI is
+    # scoped per common_name — see `_build_ai_lookup_for_common_names`
+    # docstring for the cascade semantics. Keyed on the distinct
+    # common_name_cosh_ids present in this batch.
+    cn_cosh_ids_for_ai: set[str] = set()
+    for lib in lib_rows:
+        if lib.common_name_cosh_id:
+            cn_cosh_ids_for_ai.add(lib.common_name_cosh_id)
+    ai_lookup = await _build_ai_lookup_for_common_names(
+        db, cn_cosh_ids_for_ai, l2_type=l2_type,
+    )
 
     # Iterate in the order the caller sent the ids — so OR group
     # ordinals reflect the picker selection order.
@@ -430,6 +449,46 @@ async def compose_from_label_claim(
         for el in _make_elements_for_label_claim(lib, cosh_lookups):
             el.practice_id = practice.id
             db.add(el)
+
+        # Phase 5 Chunk D (2026-12-09) — Own Brand auto-attach. CIBRC
+        # rows always land under INPUT L2 (Chemical / Microbial /
+        # Botanical pesticides etc.), so no L0 guard needed. Resolve
+        # cosh_ids: common_name comes from the library row directly,
+        # ai via the cascaded lookup, formulation via cosh_lookups.
+        cn_cosh_id = lib.common_name_cosh_id
+        ai_text = (lib.ai_concentration or "").strip().lower()
+        form_text = (lib.formulation_type or "").strip().lower()
+        ai_cosh_id = ai_lookup.get((cn_cosh_id or "", ai_text)) if (cn_cosh_id and ai_text) else None
+        form_cosh_id = cosh_lookups.get("formulation", {}).get(form_text) if form_text else None
+        brand_matches = await match_brands_for_practice(
+            db,
+            client_id=client_id,
+            common_name_cosh_id=cn_cosh_id,
+            ai_cosh_id=ai_cosh_id,
+            formulation_cosh_id=form_cosh_id,
+        )
+        if len(brand_matches) == 1:
+            await attach_brand_to_practice(
+                db, practice=practice, brand=brand_matches[0],
+            )
+        elif len(brand_matches) > 1:
+            needs_brand_choice.append({
+                "practice_id": practice.id,
+                "sp_id": sp.id,
+                "timeline": timeline_band,
+                "common_name": lib.common_name_of_input,
+                "ai_concentration": lib.ai_concentration,
+                "formulation_type": lib.formulation_type,
+                "options": [
+                    {
+                        "brand_cosh_id": m["brand_cosh_id"],
+                        "brand_name": m["brand_name"],
+                        "manufacturer_cosh_id": m["manufacturer_cosh_id"],
+                        "manufacturer_name": m["manufacturer_name"],
+                    }
+                    for m in brand_matches
+                ],
+            })
 
         composed.append({
             "library_id": lib_id,
@@ -465,5 +524,6 @@ async def compose_from_label_claim(
         "timeline_id": tl.id,
         "composed": composed,
         "duplicates": duplicates,
+        "needs_brand_choice": needs_brand_choice,
         "relation_type": group_type,
     }

@@ -1707,3 +1707,208 @@ async def cp_delete_own_brand_image(
     )
     await db.commit()
     return {"brand_cosh_id": brand_cosh_id, "image_url": None}
+
+
+@router.post("/client/{client_id}/brand-list/resolve-choices")
+async def cp_resolve_brand_choices(
+    client_id: str,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Phase 5 Chunk D — commit SE brand picks from the compose modal.
+
+    Payload: `{"choices": [{"practice_id": "...", "brand_cosh_id": "..."}]}`
+
+    Writes BRAND_NAME + MANUFACTURER Elements for each practice +
+    sets `is_brand_locked = True`. Validates:
+      - Practice belongs to a DRAFT SpRec of this client.
+      - Brand's manufacturer is in the client's `client_cosh_manufacturers`.
+
+    Response: `{"attached": N, "errors": [{practice_id, code, message}]}`.
+    Partial success — practices that fail validation report errors;
+    the rest still attach.
+    """
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.advisory.models import (
+        Practice, SPRecommendation, Timeline,
+    )
+    from app.modules.clients.models import ClientCoshManufacturer
+    from app.modules.orders.models import BrandLookupCache
+    from app.services.own_brand_matcher import attach_brand_to_practice
+
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+
+    choices = payload.get("choices") or []
+    if not isinstance(choices, list) or not choices:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "no_choices", "message": "At least one choice required."},
+        )
+
+    linked_mfr_ids = {
+        r[0] for r in (await db.execute(
+            select(ClientCoshManufacturer.cosh_manufacturer_id).where(
+                ClientCoshManufacturer.client_id == client_id,
+            )
+        )).all()
+    }
+
+    attached = 0
+    errors: list[dict] = []
+    for choice in choices:
+        practice_id = choice.get("practice_id")
+        brand_cosh_id = choice.get("brand_cosh_id")
+        if not practice_id or not brand_cosh_id:
+            errors.append({
+                "practice_id": practice_id,
+                "code": "missing_field",
+                "message": "practice_id and brand_cosh_id required.",
+            })
+            continue
+        # Validate practice is in a DRAFT SpRec of this client.
+        pr = (await db.execute(
+            select(Practice, SPRecommendation).join(
+                Timeline, Timeline.id == Practice.timeline_id,
+            ).join(
+                SPRecommendation, SPRecommendation.id == Timeline.sp_recommendation_id,
+            ).where(
+                Practice.id == practice_id,
+                SPRecommendation.client_id == client_id,
+                SPRecommendation.status == "DRAFT",
+            )
+        )).first()
+        if pr is None:
+            errors.append({
+                "practice_id": practice_id,
+                "code": "practice_not_found",
+                "message": "Practice not found in a DRAFT SpRec of this client.",
+            })
+            continue
+        practice = pr[0]
+        # Validate brand's manufacturer is in client's linked set.
+        brand_row = (await db.execute(
+            select(
+                BrandLookupCache.trade_name_cosh_id,
+                BrandLookupCache.trade_name,
+                BrandLookupCache.trade_name_translations,
+                BrandLookupCache.manufacturer_cosh_id,
+                BrandLookupCache.manufacturer_name,
+                BrandLookupCache.manufacturer_translations,
+            ).where(BrandLookupCache.trade_name_cosh_id == brand_cosh_id).limit(1)
+        )).first()
+        if brand_row is None:
+            errors.append({
+                "practice_id": practice_id,
+                "code": "brand_not_found",
+                "message": "Brand not found in cache.",
+            })
+            continue
+        tn_id, tn_name, tn_tr, mfr_id, mfr_name, mfr_tr = brand_row
+        if mfr_id not in linked_mfr_ids:
+            errors.append({
+                "practice_id": practice_id,
+                "code": "brand_not_in_own_brands",
+                "message": "Brand's manufacturer is not linked to this client.",
+            })
+            continue
+        await attach_brand_to_practice(
+            db,
+            practice=practice,
+            brand={
+                "brand_cosh_id": tn_id,
+                "brand_name": tn_name,
+                "brand_translations": tn_tr or {},
+                "manufacturer_cosh_id": mfr_id,
+                "manufacturer_name": mfr_name,
+                "manufacturer_translations": mfr_tr or {},
+            },
+        )
+        attached += 1
+
+    await db.commit()
+    return {"attached": attached, "errors": errors}
+
+
+@router.get("/client/{client_id}/sp-recommendations/{sp_id}/own-brand-chips")
+async def cp_sp_own_brand_chips(
+    client_id: str,
+    sp_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Phase 5 Chunk D — for each Practice in this SpRec, report
+    whether it has an Own Brand attached. CP SpRec detail renders an
+    `Own Brand` chip next to Pest/Crop Label Claim chips.
+
+    "Own Brand" means the Practice has a BRAND_NAME element whose
+    cosh_ref is in the Client's Own Brands set (manufacturer_cosh_id
+    in `client_cosh_manufacturers`). Live derivation — no stored
+    state.
+
+    Response shape: `{"chips": {practice_id: "OWN_BRAND" | null}}`.
+    Non-OWN_BRAND practices are omitted from the dict.
+    """
+    from app.modules.advisory.router import _assert_can_view_client_advisory
+    from app.modules.advisory.models import (
+        Element, Practice, SPRecommendation, Timeline,
+    )
+    from app.modules.clients.models import ClientCoshManufacturer
+    from app.modules.orders.models import BrandLookupCache
+
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+
+    # 1. All INPUT Practices in this SpRec with a BRAND_NAME element.
+    sp = (await db.execute(
+        select(SPRecommendation).where(
+            SPRecommendation.id == sp_id,
+            SPRecommendation.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if sp is None:
+        return {"chips": {}}
+
+    rows = (await db.execute(
+        select(Practice.id, Element.cosh_ref).select_from(
+            Practice.__table__.join(
+                Timeline.__table__, Practice.timeline_id == Timeline.id,
+            ).join(
+                Element.__table__, Element.practice_id == Practice.id,
+            )
+        ).where(
+            Timeline.sp_recommendation_id == sp_id,
+            Element.element_type == "BRAND_NAME",
+            Element.cosh_ref.isnot(None),
+        )
+    )).all()
+    if not rows:
+        return {"chips": {}}
+    brand_ids = {r[1] for r in rows if r[1]}
+
+    # 2. Map brand cosh_id → manufacturer cosh_id.
+    mfr_by_brand = {
+        tn: mfr for tn, mfr in (await db.execute(
+            select(
+                BrandLookupCache.trade_name_cosh_id,
+                BrandLookupCache.manufacturer_cosh_id,
+            ).where(BrandLookupCache.trade_name_cosh_id.in_(brand_ids))
+        )).all()
+    }
+
+    # 3. Client's linked manufacturers.
+    linked = {
+        r[0] for r in (await db.execute(
+            select(ClientCoshManufacturer.cosh_manufacturer_id).where(
+                ClientCoshManufacturer.client_id == client_id,
+            )
+        )).all()
+    }
+
+    chips: dict[str, str] = {}
+    for practice_id, brand_cosh_ref in rows:
+        if not brand_cosh_ref:
+            continue
+        mfr = mfr_by_brand.get(brand_cosh_ref)
+        if mfr and mfr in linked:
+            chips[practice_id] = "OWN_BRAND"
+    return {"chips": chips}
