@@ -581,6 +581,19 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # crops, so these are scoped not global.
     ("chilli", "helicoverpa armigera"): "Fruit Borer",
     ("tomato", "helicoverpa armigera"): "Fruit Borer",
+    # 2026-12-09 — Crop Health advisory authors use common vernacular;
+    # Cosh biological_names carry more specific canonicals. Verified
+    # against live Cosh Tomato entries.
+    #   file 'Mosaic Virus'          → Cosh 'Mosaic Disease'
+    #   file 'Leaf Curl Virus'       → Cosh 'Tomato Yellow Leaf Curl Virus'
+    #   file 'Nematode'              → Cosh 'Root Knot Nematode' (primary
+    #                                   tomato nematode in Indian farming)
+    #   file 'Phosphorus Deficiency' → Cosh 'Phosphorous Deficiency'
+    #                                   (Cosh carries British/misspelled form)
+    ("tomato", "mosaic virus"): "Mosaic Disease",
+    ("tomato", "leaf curl virus"): "Tomato Yellow Leaf Curl Virus",
+    ("tomato", "nematode"): "Root Knot Nematode",
+    ("tomato", "phosphorus deficiency"): "Phosphorous Deficiency",
     ("soybean", "helicoverpa armigera"): "Pod Borer/Helicoverpa Caterpillar",
     ("groundnut", "helicoverpa armigera"): "Gram Pod Borer/Helicoverpa Caterpillar",
     ("groundnut", "american bollworm"): "Gram Pod Borer/Helicoverpa Caterpillar",

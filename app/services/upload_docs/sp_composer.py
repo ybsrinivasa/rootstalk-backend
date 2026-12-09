@@ -487,32 +487,70 @@ def _normalize_ai_text(s: Optional[str]) -> str:
     return f"{f:g}"
 
 
+def _ws_collapse(s: str) -> str:
+    """Lowercase + strip + collapse internal whitespace to nothing.
+
+    Used by the Cosh biological_names resolver to tolerate agri-team
+    vs Cosh spacing drift: `Mealy Bug` ↔ `Mealybug`, `Catface` ↔
+    `Cat Face`, `Sunscald` ↔ `Sun Scald`. Collapses ONLY whitespace
+    (not hyphens or other punctuation) so we don't accidentally merge
+    entries that are legitimately distinct.
+    """
+    return "".join(s.strip().lower().split())
+
+
 async def _resolve_problem_cosh_id(
     db: AsyncSession, crop_name_en: str, problem_name: str,
 ) -> Optional[str]:
     """Look up a Cosh biological_names entry matching
-    "{crop_name_en} - {problem_name}". Case-insensitive on the
-    English surface form. Returns the Cosh id or None.
+    "{crop_name_en} - {problem_name}". Returns the Cosh id or None.
 
     `biological_names` is the core_type that actually carries the
     "crop + problem" composite (confirmed on staging 2026-12-01 —
     e.g. "Sweet Corn - Leaf Blight", "Tomato - Aphid").
 
-    **Slash-form tolerance**: Cosh encodes synonym pairs as slash-
-    separated names in the problem part — e.g. the canonical for
-    `Tomato - Root Grub/White Grub` means "Root Grub" and
-    "White Grub" are the same pest. User call 2026-12-09 after a CA
-    hit "Problem not in Cosh" on `Tomato - Root Grub` while Cosh
-    carried the slash-form. We now split the problem part on `/`
-    and match on ANY alternate (symmetric on both sides — handles
-    both uploaded `Root Grub` AND a future upload of
-    `Root Grub/White Grub` compound).
+    Three layers of tolerance (2026-12-09, after agri team's current
+    Tomato library carried 7 problem names that weren't exact Cosh
+    matches; see MEMORY `project_pest_alias_shared_module_2026_12_09`):
+
+    1. **Pest alias rewrite** via the shared `pest_aliases.resolve_pest`
+       facade — turns `Mosaic Virus` into `Mosaic Disease`,
+       `Leaf Curl Virus` into `Tomato Yellow Leaf Curl Virus`, etc.
+       Same dicts the Crop Health + CIBRC normalisers use at upload
+       time, so already-published library rows benefit without a
+       re-upload.
+
+    2. **Whitespace-collapse match** — case-insensitive + strip +
+       collapse internal whitespace. Catches `Mealy Bug` ↔ `Mealybug`,
+       `Catface` ↔ `Cat Face`, `Sunscald` ↔ `Sun Scald`.
+
+    3. **Slash-form synonym tolerance** — Cosh encodes synonym pairs
+       as slash-separated names in the problem part (e.g.
+       `Tomato - Root Grub/White Grub`). We split on `/` on both
+       sides and match on any alternate overlap.
     """
-    needle_crop = (crop_name_en or "").strip().lower()
-    needle_problem = (problem_name or "").strip().lower()
-    needle_problem_alts = {
-        p.strip() for p in needle_problem.split("/") if p.strip()
-    }
+    from app.services.upload_docs.pest_aliases import resolve_pest
+
+    # Candidate problem names: raw + alias-rewritten. Include both so
+    # we try whatever the library row has AND the canonical form.
+    raw_problem = (problem_name or "").strip()
+    alias_result = resolve_pest(crop_name_en or "", raw_problem)
+    candidate_problems: list[str] = [raw_problem]
+    if alias_result.rule is not None:
+        for c in alias_result.canonical_pests:
+            if c and c not in candidate_problems:
+                candidate_problems.append(c)
+
+    needle_crop = _ws_collapse(crop_name_en or "")
+
+    # Build the set of alphanumeric-only alternates for each candidate.
+    needle_alts: set[str] = set()
+    for cp in candidate_problems:
+        for part in cp.split("/"):
+            key = _ws_collapse(part)
+            if key:
+                needle_alts.add(key)
+
     rows = (await db.execute(
         select(CoshCoreItem.cosh_id, CoshCoreItem.translations)
         .where(CoshCoreItem.core_type == "biological_names")
@@ -521,18 +559,23 @@ async def _resolve_problem_cosh_id(
     for cosh_id, tr in rows:
         if not isinstance(tr, dict):
             continue
-        en = (tr.get("en") or tr.get("English") or "").strip().lower()
-        # Expect "{crop} - {problem}"; fall back to full-string equality
-        # for any entries that don't follow the composite convention.
-        if " - " not in en:
-            if en == f"{needle_crop} - {needle_problem}":
+        en = (tr.get("en") or tr.get("English") or "").strip()
+        if not en:
+            continue
+        en_l = en.lower()
+        # Expect "{crop} - {problem}"; fall back to whole-string match
+        # for entries that don't follow the composite convention.
+        if " - " not in en_l:
+            if _ws_collapse(en) == needle_crop + next(iter(needle_alts), ""):
                 return cosh_id
             continue
         en_crop, en_problem = en.split(" - ", 1)
-        if en_crop.strip() != needle_crop:
+        if _ws_collapse(en_crop) != needle_crop:
             continue
-        en_alts = {p.strip() for p in en_problem.split("/") if p.strip()}
-        if en_alts & needle_problem_alts:
+        en_alts = {
+            _ws_collapse(p) for p in en_problem.split("/") if p.strip()
+        }
+        if en_alts & needle_alts:
             return cosh_id
     return None
 

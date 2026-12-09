@@ -1014,19 +1014,39 @@ async def cp_composed_state_by_crop(
     crop_name = (crop_name_map.get(crop_cosh_id) or "").strip()
     crop_prefix = f"{crop_name} - "
     pest_name_map = await resolve_names_by_cosh_id(db, pest_cosh_ids, "en")
-    # Cosh encodes synonym pairs as slash-form like `Root Grub/White
-    # Grub` — library rows may carry EITHER alternate as their
-    # `problem_name`, so we fan out to all alternates here (symmetric
-    # to the slash-tolerance in sp_composer._resolve_problem_cosh_id,
-    # 2026-12-09). Each library row only needs one of its names to
-    # match any composed entry's `problem_name` for the "Added" badge
-    # to light up.
+    # Fan out one composed entry per label the library might carry:
+    #   (a) slash alternates — `Root Grub/White Grub` → both.
+    #   (b) reverse aliases — any raw name that pest_aliases maps to
+    #       this Cosh canonical (e.g. library row says `Mosaic Virus`
+    #       but the SpRec was composed against `Mosaic Disease`).
+    # Symmetric to the slash + alias tolerance in
+    # sp_composer._resolve_problem_cosh_id (2026-12-09).
+    from app.services.upload_docs.pest_aliases import (
+        PEST_ALIASES as _PA, PEST_ALIASES_GLOBAL as _PAG,
+    )
+    crop_key = crop_name.strip().lower()
+    _reverse_aliases: dict[str, list[str]] = {}
+    for (ck, raw_lower), canonical in _PA.items():
+        if ck == crop_key:
+            _reverse_aliases.setdefault(
+                canonical.strip().lower(), []
+            ).append(raw_lower)
+    for raw_lower, canonical in _PAG.items():
+        _reverse_aliases.setdefault(
+            canonical.strip().lower(), []
+        ).append(raw_lower)
+
     problem_names_by_pest: dict[str, list[str]] = {}
     for pid, full in pest_name_map.items():
         full = (full or "").strip()
         bare = full[len(crop_prefix):] if full.startswith(crop_prefix) else full
-        alts = [p.strip() for p in bare.split("/") if p.strip()] or [bare]
-        problem_names_by_pest[pid] = alts
+        alts: list[str] = [p.strip() for p in bare.split("/") if p.strip()] or [bare]
+        expanded: list[str] = list(alts)
+        for a in alts:
+            for raw in _reverse_aliases.get(a.strip().lower(), []):
+                if raw not in expanded:
+                    expanded.append(raw)
+        problem_names_by_pest[pid] = expanded
 
     # All Timelines + Practices + Elements + Relations for these SpRecs
     # in bulk.
