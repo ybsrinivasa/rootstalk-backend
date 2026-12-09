@@ -497,8 +497,22 @@ async def _resolve_problem_cosh_id(
     `biological_names` is the core_type that actually carries the
     "crop + problem" composite (confirmed on staging 2026-12-01 —
     e.g. "Sweet Corn - Leaf Blight", "Tomato - Aphid").
+
+    **Slash-form tolerance**: Cosh encodes synonym pairs as slash-
+    separated names in the problem part — e.g. the canonical for
+    `Tomato - Root Grub/White Grub` means "Root Grub" and
+    "White Grub" are the same pest. User call 2026-12-09 after a CA
+    hit "Problem not in Cosh" on `Tomato - Root Grub` while Cosh
+    carried the slash-form. We now split the problem part on `/`
+    and match on ANY alternate (symmetric on both sides — handles
+    both uploaded `Root Grub` AND a future upload of
+    `Root Grub/White Grub` compound).
     """
-    needle = f"{crop_name_en} - {problem_name}".strip().lower()
+    needle_crop = (crop_name_en or "").strip().lower()
+    needle_problem = (problem_name or "").strip().lower()
+    needle_problem_alts = {
+        p.strip() for p in needle_problem.split("/") if p.strip()
+    }
     rows = (await db.execute(
         select(CoshCoreItem.cosh_id, CoshCoreItem.translations)
         .where(CoshCoreItem.core_type == "biological_names")
@@ -508,7 +522,17 @@ async def _resolve_problem_cosh_id(
         if not isinstance(tr, dict):
             continue
         en = (tr.get("en") or tr.get("English") or "").strip().lower()
-        if en == needle:
+        # Expect "{crop} - {problem}"; fall back to full-string equality
+        # for any entries that don't follow the composite convention.
+        if " - " not in en:
+            if en == f"{needle_crop} - {needle_problem}":
+                return cosh_id
+            continue
+        en_crop, en_problem = en.split(" - ", 1)
+        if en_crop.strip() != needle_crop:
+            continue
+        en_alts = {p.strip() for p in en_problem.split("/") if p.strip()}
+        if en_alts & needle_problem_alts:
             return cosh_id
     return None
 
