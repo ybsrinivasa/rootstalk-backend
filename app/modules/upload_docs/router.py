@@ -471,6 +471,16 @@ async def upload_label_claim_insecticide(
         db, "formulations", expand_paren_aliases=True,
     )
 
+    # 2026-12-09 — L2-link check parity with Crop Health. CIBRC
+    # Insecticides is single-L2 per file (CHEMICAL_PESTICIDES); fetch
+    # the L2-linked CN set and pass it through for the orphan warning.
+    # Dry-run on current library found 134/232 CNs orphan — mostly
+    # combination molecules. Normaliser flags + Cosh data-ops team
+    # populates the `commonnames_l2` Connect.
+    from app.services.cosh_options_view import list_common_names_linked_to_l2
+    _l2_rows = await list_common_names_linked_to_l2(db, "CHEMICAL_PESTICIDES")
+    cosh_common_l2 = {r["name"] for r in _l2_rows if r.get("name")}
+
     try:
         normalised_bytes, report = normalise_cibrc_insecticide_xlsx(
             raw,
@@ -480,6 +490,7 @@ async def upload_label_claim_insecticide(
             cosh_application_methods=cosh_appl,
             cosh_dosage_units=cosh_unit,
             cosh_formulations=cosh_form,
+            cosh_common_names_l2_linked=cosh_common_l2,
         )
     except Exception as e:
         raise HTTPException(

@@ -1229,6 +1229,14 @@ def normalise_cibrc_insecticide_xlsx(
     cosh_application_methods: set[str],
     cosh_dosage_units: set[str],
     cosh_formulations: set[str],
+    # 2026-12-09 — CNs linked to CHEMICAL_PESTICIDES via the Cosh
+    # `commonnames_l2` Connect. Separate from the flat cosh_common_names
+    # (which unions ALL L2s) so we can emit a specific warning when a
+    # CN exists in Cosh but isn't L2-linked — the practice-edit modal
+    # renders a blank Common Name dropdown in that case. Dry-run 2026-
+    # 12-09 found 134/232 CIBRC-Insecticides CNs orphan (mostly
+    # combination molecules). Pass None/empty to skip the check.
+    cosh_common_names_l2_linked: Optional[set[str]] = None,
 ) -> tuple[bytes, dict]:
     """Returns (normalised_xlsx_bytes, report_dict).
 
@@ -1548,6 +1556,40 @@ def normalise_cibrc_insecticide_xlsx(
                     f"cibrc_insecticide_normaliser.py or ask Cosh ops "
                     f"to catalogue it. Row will not surface in CP "
                     f"until this resolves."
+                ),
+            })
+
+    # 2026-12-09 — Pass 5.5 equivalent: per-CN check that the molecule
+    # is linked to L2=CHEMICAL_PESTICIDES in Cosh. Separate from the
+    # cosh_match report (which only checks existence in the flat CN
+    # catalog). Fires when the CN passes the flat check (in catalog,
+    # active) but is missing a `commonnames_l2` Connect row — makes
+    # the practice-edit modal's Common Name dropdown render blank
+    # downstream. Mirrors crop_health_normaliser._check_cn_l2_linkage;
+    # single-L2 per file (INSECTICIDE → CHEMICAL_PESTICIDES) so no
+    # per-row L2 lookup needed.
+    if cosh_common_names_l2_linked:
+        l2_lower = {c.strip().lower() for c in cosh_common_names_l2_linked}
+        emitted_cns: set[str] = set()
+        for p in processed:
+            cn = _trim(p["data"].get(COL_COMMON_NAME))
+            if not cn:
+                continue
+            cn_lower = cn.lower()
+            if cn_lower in l2_lower:
+                continue
+            if cn_lower in emitted_cns:
+                continue
+            emitted_cns.add(cn_lower)
+            warnings.append({
+                "row": p["row"], "field": COL_COMMON_NAME,
+                "rule": "cn_not_linked_to_l2",
+                "message": (
+                    f"Cosh has no active link between {cn!r} and L2 "
+                    f"'Chemical Pesticides'. Add the `commonnames_l2` "
+                    f"Connect row in Cosh — otherwise the Common Name "
+                    f"dropdown will render blank in the practice edit "
+                    f"modal for this molecule."
                 ),
             })
 
