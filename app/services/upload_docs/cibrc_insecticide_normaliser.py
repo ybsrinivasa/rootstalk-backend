@@ -793,6 +793,13 @@ _PEST_ALIASES_GLOBAL: dict[str, str] = {
     # Plural → singular Cosh canonicals (user call 2026-12-06).
     "aphids": "Aphid",
     "whiteflies": "Whitefly",
+    # Root Grub(s) ↔ White Grub(s): universally equivalent in Cosh
+    # (slash-form canonical `{Crop} - Root Grub/White Grub`). CIBRC
+    # canonical is `White Grub` (set by the whitegrub-regex rewrite
+    # a few blocks up). Crop Health advisory authors use `Root Grub`.
+    # User call 2026-12-09: align Crop Health to CIBRC canonical.
+    "root grub": "White Grub",
+    "root grubs": "White Grubs",
 }
 
 # (3) One → many expansion: (crop_canonical_lower, raw_pest_suffix_key)
