@@ -73,6 +73,7 @@ from app.modules.messaging.pwa_router import router as messaging_pwa_router
 from app.modules.touchpoints.router import router as touchpoints_router
 from app.modules.touchpoints.pwa_router import router as touchpoints_pwa_router
 from app.modules.upload_docs.router import router as upload_docs_router
+from app.modules.package_library.router import router as package_library_router
 
 # 2026-06-28 — Subscription soft-delete read-path filter. Installs a
 # session-level SQLAlchemy listener that appends
@@ -128,6 +129,7 @@ app.include_router(messaging_pwa_router)
 app.include_router(touchpoints_router)
 app.include_router(touchpoints_pwa_router)
 app.include_router(upload_docs_router)
+app.include_router(package_library_router)
 
 
 @app.get("/health")
