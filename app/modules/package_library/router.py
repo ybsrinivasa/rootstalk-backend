@@ -67,46 +67,42 @@ def _require_sa_or_cm(current_user: User) -> None:
         )
 
 
-# ── L0 / L1 / L2 whitelist (mirror of crop_health_normaliser) ────────
-
-_ALLOWED_L0 = {"Input", "Non-Input", "General Information"}
-_ALLOWED_L1_L2 = {
-    "Pesticides": {
-        "Chemical Pesticides", "Botanical Pesticides",
-        "Microbial Pesticides", "Insect Traps", "Other Pesticides",
-    },
-    "Fertilizer": {
-        "Chemical Fertilizers", "Manures", "PGR Tonics", "Biofertilizers",
-    },
-    "Information": {"Information"},
-    "ITKs": {"ITKs"},
-}
+# ── L0 / L1 / L2 whitelist (reuses the real Practice taxonomy) ───────
+# Use the shared TAXONOMY dict (app/services/practice_taxonomy.py) as
+# the single source of truth. Values are SCREAMING_SNAKE enum IDs
+# (INPUT / PESTICIDE / CHEMICAL_PESTICIDES etc.) — same as what the
+# PracticeFormModal emits and what the destination Practice/Element
+# model stores. Previous attempt used human-readable Crop Health xlsx
+# conventions ('Input' / 'Pesticides' / 'Chemical Pesticides') which
+# the modal never produces — user-flagged 2026-12-10 PM.
+from app.services.practice_taxonomy import TAXONOMY as _TAXONOMY
 
 
 def _validate_taxonomy_fields(l0: str, l1: str, l2: str) -> None:
-    if l0 not in _ALLOWED_L0:
+    allowed_l0 = set(_TAXONOMY.keys())
+    if l0 not in allowed_l0:
         raise HTTPException(
             status_code=422,
             detail={
                 "code": "invalid_l0",
                 "message": (
-                    f"L0 must be one of {sorted(_ALLOWED_L0)}. "
-                    f"Got {l0!r}."
+                    f"L0 must be one of {sorted(allowed_l0)}. Got {l0!r}."
                 ),
             },
         )
-    allowed_l2 = _ALLOWED_L1_L2.get(l1)
-    if allowed_l2 is None:
+    l1_map = _TAXONOMY[l0]
+    if l1 not in l1_map:
         raise HTTPException(
             status_code=422,
             detail={
                 "code": "invalid_l1",
                 "message": (
-                    f"L1 must be one of {sorted(_ALLOWED_L1_L2.keys())}. "
-                    f"Got {l1!r}."
+                    f"L1 must be one of {sorted(l1_map.keys())} for "
+                    f"L0={l0!r}. Got {l1!r}."
                 ),
             },
         )
+    allowed_l2 = set(l1_map[l1])
     if l2 not in allowed_l2:
         raise HTTPException(
             status_code=422,
