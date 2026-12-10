@@ -27,6 +27,7 @@ gate on `l2_uses_trade_names(l2_type)` before showing those columns.
 """
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 from sqlalchemy import select
@@ -358,6 +359,43 @@ _L2_WITH_FERT_CONCENTRATIONS = frozenset({
     "CHEMICAL_FERTILIZER_PRODUCTS",
     "CHEMICAL_FERTILIZER_FERTIGATION_PRODUCTS",
 })
+
+
+# 2026-12-10 — Combination-product CN comparison helper.
+# Cosh stores combination products with embedded concentrations + the
+# formulation code — e.g. `Acephate 45% + Cypermethrin 5% DF`.
+# CIBRC gives molecule names in CN + concentrations in ai_concentration
+# + the code in formulation_type — e.g. CN=`Acephate + Cypermethrin`.
+# For CN↔Cosh equality the embedded tokens have to be stripped from
+# the Cosh side. User flagged 2026-12-10 after the L2-link check
+# false-positived 70+ combination molecules.
+_EMBEDDED_PCT_RE = re.compile(r"\s*\d+(?:\.\d+)?\s*%")
+_STRIPPABLE_FORMULATION_CODES = frozenset({
+    "SC", "SL", "EC", "OD", "ME", "CS", "SE", "EW", "EO", "DC",
+    "FS", "ZC", "ZE", "ZW", "OF", "OL", "AL", "GL",
+    "WP", "WG", "GR", "DP", "SG", "SP", "FG", "WS", "DS",
+    "CG", "DF", "AF", "DT", "RTU", "RB", "WDG", "WDP",
+    "ES", "ULV", "WSC", "WSG", "TC", "FF", "F",
+})
+
+
+def strip_combo_concentrations(name: str) -> str:
+    """Remove embedded `<n>%` tokens and a trailing formulation code
+    from a Cosh combination CN, leaving the bare molecule-name form
+    that matches CIBRC's split-column convention.
+
+    `Acephate 45% + Cypermethrin 5% DF` → `Acephate + Cypermethrin`
+    `Imidacloprid 70% WG`               → `Imidacloprid`
+    `Acephate`                          → `Acephate`
+    `N:P:K(19:19:19)`                   → `N:P:K(19:19:19)` (no match)
+    """
+    if not name:
+        return name
+    out = _EMBEDDED_PCT_RE.sub("", name)
+    parts = out.rsplit(None, 1)
+    if len(parts) == 2 and parts[1].strip().upper() in _STRIPPABLE_FORMULATION_CODES:
+        out = parts[0]
+    return re.sub(r"\s+", " ", out).strip()
 
 
 async def list_formulations_reachable_for_l2(

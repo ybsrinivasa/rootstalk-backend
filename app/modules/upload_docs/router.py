@@ -246,7 +246,9 @@ async def upload_crop_health_doc(
     # call: `Yellow sticky trap` passed the flat Cosh check but was
     # orphan from INSECT_TRAPS). Loose check per user instruction —
     # L2-link only, no TN-completeness filter (separate check for that).
-    from app.services.cosh_options_view import list_common_names_linked_to_l2
+    from app.services.cosh_options_view import (
+        list_common_names_linked_to_l2, strip_combo_concentrations,
+    )
     _FILE_L2_TO_COSH_L2 = {
         "Chemical Pesticides":  ("CHEMICAL_PESTICIDES",),
         "Chemical Herbicides":  ("CHEMICAL_HERBICIDES",),
@@ -273,7 +275,17 @@ async def upload_crop_health_doc(
         merged: set[str] = set()
         for enum in cosh_enums:
             rows = await list_common_names_linked_to_l2(db, enum)
-            merged |= {r["name"] for r in rows if r.get("name")}
+            for r in rows:
+                name = r.get("name")
+                if not name:
+                    continue
+                merged.add(name)
+                # Cosh combination CNs embed concentrations + formulation
+                # (`Acephate 45% + Cypermethrin 5% DF`); add the stripped
+                # molecule-only form so bare-CN agri-team files match too.
+                stripped = strip_combo_concentrations(name)
+                if stripped and stripped != name:
+                    merged.add(stripped)
         cosh_cn_by_file_l2[file_l2] = merged
 
     # Run normaliser.
@@ -480,9 +492,23 @@ async def upload_label_claim_insecticide(
     from app.services.cosh_options_view import (
         list_common_names_linked_to_l2,
         list_formulations_reachable_for_l2,
+        strip_combo_concentrations,
     )
     _l2_rows = await list_common_names_linked_to_l2(db, "CHEMICAL_PESTICIDES")
-    cosh_common_l2 = {r["name"] for r in _l2_rows if r.get("name")}
+    # Include BOTH the raw Cosh CN AND the stripped molecule-only form
+    # so CIBRC's split-column convention (`Acephate + Cypermethrin`)
+    # matches Cosh's combo-embedded convention
+    # (`Acephate 45% + Cypermethrin 5% DF`). User call 2026-12-10 —
+    # 70+ combination false positives collapsed to zero by this pass.
+    cosh_common_l2: set[str] = set()
+    for r in _l2_rows:
+        name = r.get("name")
+        if not name:
+            continue
+        cosh_common_l2.add(name)
+        stripped = strip_combo_concentrations(name)
+        if stripped and stripped != name:
+            cosh_common_l2.add(stripped)
     # 2026-12-10 — formulation reachability under CHEMICAL_PESTICIDES.
     # Also expand the paren-code aliases ("Suspension Concentrate (SC)"
     # → "SC") so SE's short-code forms match.
