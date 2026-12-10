@@ -28,7 +28,7 @@ from app.dependencies import get_current_user
 from app.modules.platform.models import RoleType, StatusEnum, User
 
 from app.modules.package_library.models import (
-    PackageCategory, PackageCropPractice,
+    PackageCategory, PackageCropPractice, PackagePracticeStatus,
 )
 from app.modules.package_library.schemas import (
     CategoryCreateIn, CategoryNodeOut, CategoryPatchIn, CategoryTreeOut,
@@ -537,6 +537,7 @@ def _practice_to_out(row: PackageCropPractice) -> PracticeOut:
         crop_cosh_id=row.crop_cosh_id,
         category_id=row.category_id,
         display_order=row.display_order,
+        status=(row.status.value if hasattr(row.status, "value") else str(row.status)),
         l0_type=row.l0,
         l1_type=row.l1,
         l2_type=row.l2,
@@ -687,11 +688,58 @@ async def delete_practice(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Hard delete. No downstream FK — destination Timeline Practices
-    composed from a library row are independent copies."""
+    """Hard delete, regardless of status. No downstream FK —
+    destination Timeline Practices composed from a library row are
+    independent copies, so deleting a published library row doesn't
+    orphan anything farmer-facing."""
     _require_sa_or_cm(current_user)
     row = await db.get(PackageCropPractice, practice_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Practice not found")
     await db.delete(row)
     await db.commit()
+
+
+@router.post(
+    "/sa/package-practices/{practice_id}/publish",
+    response_model=PracticeOut,
+)
+async def publish_practice(
+    practice_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Flip DRAFT → ACTIVE. CP picker starts surfacing immediately on
+    next refresh. No-op if already ACTIVE."""
+    _require_sa_or_cm(current_user)
+    row = await db.get(PackageCropPractice, practice_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Practice not found")
+    if row.status != PackagePracticeStatus.ACTIVE:
+        row.status = PackagePracticeStatus.ACTIVE
+        await db.commit()
+        await db.refresh(row)
+    return _practice_to_out(row)
+
+
+@router.post(
+    "/sa/package-practices/{practice_id}/unpublish",
+    response_model=PracticeOut,
+)
+async def unpublish_practice(
+    practice_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Flip ACTIVE → DRAFT. CP picker stops surfacing on next refresh.
+    No-op if already DRAFT. Non-destructive: practice stays queryable
+    + editable, just hidden from clients."""
+    _require_sa_or_cm(current_user)
+    row = await db.get(PackageCropPractice, practice_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Practice not found")
+    if row.status != PackagePracticeStatus.DRAFT:
+        row.status = PackagePracticeStatus.DRAFT
+        await db.commit()
+        await db.refresh(row)
+    return _practice_to_out(row)

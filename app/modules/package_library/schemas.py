@@ -149,6 +149,7 @@ class PracticeOut(BaseModel):
     crop_cosh_id: str
     category_id: str
     display_order: int
+    status: str = "DRAFT"
     l0_type: Optional[str] = None
     l1_type: Optional[str] = None
     l2_type: Optional[str] = None

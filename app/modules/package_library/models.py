@@ -4,6 +4,13 @@ within a crop. Settled 2026-12-10 — replaces the previous global CCA
 creation flow (Crop → Package → Timeline → Practices). See memory
 `project_package_library_design_parked_2026_12_10.md`.
 
+Lifecycle (added 2026-12-10 PM): practices carry a status DRAFT ↔
+ACTIVE. New rows default to DRAFT. Only ACTIVE rows surface to the
+client-portal picker. CM clicks a "Publish" button (CP-equivalent
+visibility flip) + can "Unpublish" back to DRAFT. Edits apply in
+place regardless of status (no DRAFT-copy-on-edit versioning in v1 —
+matches how CHA advisory library behaves).
+
 Division of labour:
   * SA role  — owns the Category taxonomy (CRUD on `sa_package_category`).
   * CM role  — owns the Practices themselves (CRUD on
@@ -29,18 +36,31 @@ Intentional omissions vs `sa_specific_problem_practice`:
 """
 from __future__ import annotations
 
+import enum
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import (
-    Boolean, DateTime, ForeignKey, Index, Integer, String, Text,
+    Boolean, DateTime, Enum as SAEnum, ForeignKey, Index, Integer, String, Text,
     UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
+
+
+class PackagePracticeStatus(str, enum.Enum):
+    """Lifecycle: new rows start DRAFT; CM publishes (→ ACTIVE) to
+    surface them in the client-portal picker. Can unpublish (→ DRAFT)
+    later to pull them back without deleting. Mirror of the
+    PackageStatus / SPRecommendationStatus pattern used elsewhere in
+    the codebase (ACTIVE as the visible state, not PUBLISHED, for
+    name consistency — UI buttons still say Publish/Unpublish since
+    that's the farmer-facing verb)."""
+    DRAFT = "DRAFT"
+    ACTIVE = "ACTIVE"
 
 
 def _new_uuid() -> str:
@@ -197,6 +217,17 @@ class PackageCropPractice(Base):
     )
     frequency_days: Mapped[Optional[int]] = mapped_column(
         Integer, nullable=True,
+    )
+    # 2026-12-10 PM — Draft/Active lifecycle. New rows default DRAFT.
+    # CP picker filters to ACTIVE only via the cp_router.
+    status: Mapped[PackagePracticeStatus] = mapped_column(
+        SAEnum(
+            PackagePracticeStatus,
+            name="packagepracticestatus",
+            native_enum=True,
+        ),
+        nullable=False, default=PackagePracticeStatus.DRAFT,
+        server_default=PackagePracticeStatus.DRAFT.value,
     )
 
     created_by: Mapped[Optional[str]] = mapped_column(

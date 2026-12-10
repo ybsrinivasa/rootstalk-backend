@@ -31,7 +31,7 @@ from app.modules.advisory.models import (
 from app.modules.platform.models import User
 
 from app.modules.package_library.models import (
-    PackageCategory, PackageCropPractice,
+    PackageCategory, PackageCropPractice, PackagePracticeStatus,
 )
 
 
@@ -60,13 +60,17 @@ async def cp_list_package_library_crops(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Crops that have at least one Package Library practice. Driven
-    by distinct `crop_cosh_id`s on `sa_package_crop_practice`. Resolve
-    each id to its Cosh English name for display.
+    """Crops that have at least one ACTIVE (published) Package Library
+    practice. Driven by distinct `crop_cosh_id`s on
+    `sa_package_crop_practice` filtered by status=ACTIVE. Resolve
+    each id to its Cosh English name for display. DRAFT-only crops
+    are hidden so the picker stays clean (user call 2026-12-10 PM).
     """
     await _assert_view(db, current_user.id, client_id)
     rows = (await db.execute(
-        select(PackageCropPractice.crop_cosh_id).distinct()
+        select(PackageCropPractice.crop_cosh_id).distinct().where(
+            PackageCropPractice.status == PackagePracticeStatus.ACTIVE,
+        )
     )).scalars().all()
     if not rows:
         return []
@@ -108,9 +112,15 @@ async def cp_get_package_library_for_crop(
             PackageCategory.display_order, PackageCategory.name,
         )
     )).scalars().all()
+    # ACTIVE-only — DRAFT rows stay invisible to clients. Combined
+    # with the "omit categories with zero visible practices OR zero
+    # non-empty children" rule in build() below, this naturally hides
+    # categories that only contain DRAFT content (user call 2026-12-10
+    # PM: "gate empty categories too").
     prac_rows = (await db.execute(
         select(PackageCropPractice).where(
             PackageCropPractice.crop_cosh_id == crop_cosh_id,
+            PackageCropPractice.status == PackagePracticeStatus.ACTIVE,
         ).order_by(
             PackageCropPractice.display_order,
             PackageCropPractice.created_at,
@@ -318,9 +328,12 @@ async def cp_compose_from_package_library(
             ),
         )
 
+    # ACTIVE-only — defence against a stale client sending a DRAFT id
+    # (UI wouldn't surface DRAFTs but guard server-side anyway).
     lib_rows = (await db.execute(
         select(PackageCropPractice).where(
             PackageCropPractice.id.in_(body.library_practice_ids),
+            PackageCropPractice.status == PackagePracticeStatus.ACTIVE,
         )
     )).scalars().all()
     lib_by_id = {r.id: r for r in lib_rows}
