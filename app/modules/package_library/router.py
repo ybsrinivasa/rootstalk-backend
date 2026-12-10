@@ -446,17 +446,37 @@ def _elements_to_json(elements: list[ElementIn]) -> dict:
 
 def _apply_derived_columns(
     row: PackageCropPractice, elements_json: dict, l0: Optional[str],
+    cosh_name_map: Optional[dict[str, str]] = None,
 ) -> None:
     """Project well-known elements onto the flat columns. Used by
     both create + update so the two code paths stay symmetric.
 
-    INSTRUCTIONS has a special-case: for L0=General Information the
+    Prefers `value` on the element; falls back to resolving `cosh_ref`
+    against `cosh_name_map` (which the caller pre-fetches in bulk via
+    resolve_names_by_cosh_id). That handles Cosh-cascade dropdowns
+    like COMMON_NAME which the PracticeFormModal emits as
+    `{cosh_ref: "..."}` with no `value` — without this, the flat
+    column stays NULL and the list view shows "(blank)" for every
+    molecule-picked practice.
+
+    INSTRUCTIONS has a special-case: for L0=INSTRUCTION the
     modal stores the prose in INSTRUCTIONS (TITLE is a derived
     60-char snippet), so we also populate the `general_information`
     column from it. For other L0s, the same INSTRUCTIONS value lives
     in `instructions` (non-GI practices have short per-step text).
     Mirror of the CHA sp_composer._make_elements_for_practice logic.
     """
+    name_map = cosh_name_map or {}
+
+    def _display(node: dict) -> Optional[str]:
+        v = node.get("value")
+        if v:
+            return v
+        ref = node.get("cosh_ref")
+        if ref:
+            return name_map.get(ref) or ref  # fallback to raw id
+        return None
+
     # Reset all derived columns so re-saves with fewer elements clear
     # the stale values.
     for col in _DERIVED_COLUMN_BY_ELEMENT.values():
@@ -467,14 +487,39 @@ def _apply_derived_columns(
         node = elements_json.get(el_type)
         if not node:
             continue
-        setattr(row, col, node.get("value"))
+        setattr(row, col, _display(node))
 
-    # GI special-case: INSTRUCTIONS text also lands in general_information.
-    if (l0 or "").strip() == "General Information":
+    # L0=INSTRUCTION special-case: INSTRUCTIONS text also lands in
+    # general_information. (The old 'General Information' label was
+    # the Crop Health xlsx convention; the real L0 enum is
+    # INSTRUCTION.)
+    if (l0 or "").strip() == "INSTRUCTION":
         node = elements_json.get("INSTRUCTIONS")
-        if node and node.get("value"):
-            row.general_information = node["value"]
-            row.instructions = None  # avoid duplicating the prose
+        if node:
+            text = _display(node)
+            if text:
+                row.general_information = text
+                row.instructions = None  # avoid duplicating the prose
+
+
+async def _resolve_cosh_names_for_elements(
+    db: AsyncSession, elements_json: dict,
+) -> dict[str, str]:
+    """Bulk-resolve every cosh_ref referenced in the elements map to
+    its English display name. Returns `{cosh_id: name}`. Used by
+    _apply_derived_columns to populate flat columns from Cosh-cascade
+    picks (COMMON_NAME / FORMULATION / APPLICATION_METHOD etc.).
+    """
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    cosh_ids: set[str] = set()
+    for node in (elements_json or {}).values():
+        if isinstance(node, dict):
+            ref = node.get("cosh_ref")
+            if ref:
+                cosh_ids.add(ref)
+    if not cosh_ids:
+        return {}
+    return await resolve_names_by_cosh_id(db, cosh_ids, "en")
 
 
 def _practice_to_out(row: PackageCropPractice) -> PracticeOut:
@@ -574,6 +619,7 @@ async def create_practice(
     await _assert_category_exists(db, category_id)
     _validate_taxonomy_fields(body.l0, body.l1, body.l2)
     elements_json = _elements_to_json(body.elements)
+    cosh_names = await _resolve_cosh_names_for_elements(db, elements_json)
     row = PackageCropPractice(
         crop_cosh_id=crop_cosh_id,
         category_id=category_id,
@@ -585,7 +631,7 @@ async def create_practice(
         elements=elements_json,
         created_by=current_user.id,
     )
-    _apply_derived_columns(row, elements_json, body.l0)
+    _apply_derived_columns(row, elements_json, body.l0, cosh_names)
     db.add(row)
     await db.commit()
     await db.refresh(row)
@@ -626,7 +672,8 @@ async def update_practice(
     # Re-derive the flat columns if elements OR L0 moved. Cheap +
     # keeps convenience fields honest after any edit touching them.
     if elements_patch_present or "l0" in patch:
-        _apply_derived_columns(row, row.elements or {}, row.l0)
+        cosh_names = await _resolve_cosh_names_for_elements(db, row.elements or {})
+        _apply_derived_columns(row, row.elements or {}, row.l0, cosh_names)
     await db.commit()
     await db.refresh(row)
     return _practice_to_out(row)
