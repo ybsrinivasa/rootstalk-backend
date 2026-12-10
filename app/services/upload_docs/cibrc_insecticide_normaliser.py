@@ -49,6 +49,20 @@ from openpyxl import Workbook, load_workbook
 COL_COMMON_NAME = "Common Name of Input"
 COL_PRODUCT_TYPE = "Product Type"
 COL_AI_CONC = "a.i. (%)"
+
+# 2026-12-10 — liquid formulation codes where CIBRC's 'a.i. (%)'
+# column actually carries g/L values for molecules labelled per the
+# global "300 SC" shorthand (= 300 g/L SC, ≈ 30 %w/v at SG=1). User
+# call: CIBRC lists Broflanilide as `300% SC` / Chlorfenapyr `240% SC`
+# / Dimpropyridaz `120% SL` — physically impossible as percentages.
+# Standard trade conversion is ÷10. Solid formulations (WP, WG, GR,
+# DP, SG, SP, FG, WS, DS) are NOT in this set — a value >100 there is
+# more likely a data-entry mistake worth human review, not a
+# convention mis-label.
+_LIQUID_FORMULATION_CODES = frozenset({
+    "SC", "SL", "EC", "OD", "ME", "CS", "SE", "EW", "EO",
+    "DC", "FS", "ZC", "ZE", "ZW", "OF", "OL", "AL", "GL",
+})
 COL_FORMULATION = "Formulation Type"
 COL_CROP = "Crop Name"
 COL_PEST = "Pest Name"
@@ -1220,6 +1234,43 @@ def _combo_match(needle: str, catalog_lower: set[str] | dict[str, Any]) -> bool:
 
 # ── Main entry point ─────────────────────────────────────────────────
 
+def _maybe_convert_ai_gperlitre(
+    corrected: dict, row_idx: int, auto_corrections: list[dict],
+) -> None:
+    """Rewrite CIBRC's g/L-labelled-as-% a.i. values for liquid
+    formulations. For liquids the global trade shorthand '300 SC'
+    means 300 g/L SC ≈ 30 %w/v (specific gravity ≈ 1). CIBRC's
+    `a.i. (%)` column carries the bare 300 but a %w/v > 100 is
+    physically impossible. We divide by 10 + log an auto_correction.
+    """
+    ai_raw = _trim(corrected.get(COL_AI_CONC))
+    form_raw = _trim(corrected.get(COL_FORMULATION)).upper()
+    if not ai_raw or not form_raw:
+        return
+    try:
+        ai_val = float(ai_raw)
+    except (ValueError, TypeError):
+        return
+    if ai_val <= 100:
+        return
+    if form_raw not in _LIQUID_FORMULATION_CODES:
+        return
+    new_val = ai_val / 10.0
+    new_str = f"{new_val:g}"  # drops trailing zeros (30.0 → "30")
+    auto_corrections.append({
+        "row": row_idx, "field": COL_AI_CONC,
+        "from": ai_raw, "to": new_str,
+        "reason": "ai_glper_to_pct",
+        "detail": (
+            f"CIBRC lists a.i.={ai_raw!r} for formulation "
+            f"{form_raw!r}; liquid formulations use g/L convention "
+            f"in trade names (e.g. '300 SC' = 300 g/L SC). "
+            f"Converted to %w/v={new_str} (÷10 at specific gravity ≈ 1)."
+        ),
+    })
+    corrected[COL_AI_CONC] = new_str
+
+
 def normalise_cibrc_insecticide_xlsx(
     raw_bytes: bytes,
     *,
@@ -1295,6 +1346,10 @@ def normalise_cibrc_insecticide_xlsx(
                 corrected[k] = None
             else:
                 corrected[k] = str(v).strip() if isinstance(v, str) else v
+
+        # a.i. g/L → %w/v auto-correct (2026-12-10). Divide by 10 when
+        # a.i. > 100 AND formulation is liquid (see _LIQUID_FORMULATION_CODES).
+        _maybe_convert_ai_gperlitre(corrected, row_idx, auto_corrections)
 
         # Common Name junk skip — CIBRC occasionally has data-entry
         # garbage in the Common Name column (e.g. literal ",", 2 rows
