@@ -477,9 +477,25 @@ async def upload_label_claim_insecticide(
     # Dry-run on current library found 134/232 CNs orphan — mostly
     # combination molecules. Normaliser flags + Cosh data-ops team
     # populates the `commonnames_l2` Connect.
-    from app.services.cosh_options_view import list_common_names_linked_to_l2
+    from app.services.cosh_options_view import (
+        list_common_names_linked_to_l2,
+        list_formulations_reachable_for_l2,
+    )
     _l2_rows = await list_common_names_linked_to_l2(db, "CHEMICAL_PESTICIDES")
     cosh_common_l2 = {r["name"] for r in _l2_rows if r.get("name")}
+    # 2026-12-10 — formulation reachability under CHEMICAL_PESTICIDES.
+    # Also expand the paren-code aliases ("Suspension Concentrate (SC)"
+    # → "SC") so SE's short-code forms match.
+    _form_rows = await list_formulations_reachable_for_l2(db, "CHEMICAL_PESTICIDES")
+    cosh_form_l2: set[str] = set()
+    for r in _form_rows:
+        name = r.get("name")
+        if not name:
+            continue
+        cosh_form_l2.add(name)
+        m = _PAREN_CODE_RE.search(name)
+        if m:
+            cosh_form_l2.add(m.group(1).strip())
 
     try:
         normalised_bytes, report = normalise_cibrc_insecticide_xlsx(
@@ -491,6 +507,7 @@ async def upload_label_claim_insecticide(
             cosh_dosage_units=cosh_unit,
             cosh_formulations=cosh_form,
             cosh_common_names_l2_linked=cosh_common_l2,
+            cosh_formulations_reachable_for_l2=cosh_form_l2,
         )
     except Exception as e:
         raise HTTPException(

@@ -360,6 +360,59 @@ _L2_WITH_FERT_CONCENTRATIONS = frozenset({
 })
 
 
+async def list_formulations_reachable_for_l2(
+    db: AsyncSession, l2_type: str,
+) -> list[dict]:
+    """Formulations that any Trade Name under this L2 actually uses —
+    i.e. the formulations the practice-edit modal's Formulation Type
+    dropdown can display. Walks the three-hop cascade:
+
+        L2 → `commonnames_l2` → CN(s)
+           → `tradename_commonname` → TN(s)
+           → `tradename_formulation` → Formulation(s)
+
+    A formulation can exist in the Cosh `formulations` Core (i.e. pass
+    `cosh_common_names`-style flat check) but have NO Trade Name
+    reachable under this L2 — in which case the modal renders a blank
+    dropdown for CIBRC-sourced practices using that formulation. User
+    call 2026-12-10 after the a.i. g/L fix surfaced the anomaly (2
+    CIBRC values orphan: `AF`, `Other`; 64 affected rows).
+
+    Returns the usual `[{cosh_id, name}, ...]` shape sorted by name.
+    """
+    cn_rows = await list_common_names_linked_to_l2(db, l2_type)
+    cn_ids = {r["cosh_id"] for r in cn_rows}
+    if not cn_ids:
+        return []
+    # CN → TN
+    tn_cn_rows = await _walk_connect(
+        db, connect_type=COSH_TRADENAME_COMMONNAME_CONNECT,
+    )
+    tn_ids: set[str] = set()
+    for r in tn_cn_rows:
+        ep = {e.get("role"): e.get("cosh_id") for e in (r.endpoints or [])}
+        if ep.get(COSH_COMMON_NAMES_CORE) in cn_ids:
+            tn = ep.get(COSH_TRADE_NAMES_CORE)
+            if tn:
+                tn_ids.add(tn)
+    if not tn_ids:
+        return []
+    # TN → Formulation
+    tn_f_rows = await _walk_connect(
+        db, connect_type=COSH_TRADENAME_FORMULATION_CONNECT,
+    )
+    form_ids: set[str] = set()
+    for r in tn_f_rows:
+        ep = {e.get("role"): e.get("cosh_id") for e in (r.endpoints or [])}
+        if ep.get(COSH_TRADE_NAMES_CORE) in tn_ids:
+            fid = ep.get(COSH_FORMULATIONS_CORE)
+            if fid:
+                form_ids.add(fid)
+    return await _resolve_names(
+        db, core_type=COSH_FORMULATIONS_CORE, cosh_ids=form_ids,
+    )
+
+
 async def list_common_names_linked_to_l2(
     db: AsyncSession, l2_type: str,
 ) -> list[dict]:

@@ -1288,6 +1288,13 @@ def normalise_cibrc_insecticide_xlsx(
     # 12-09 found 134/232 CIBRC-Insecticides CNs orphan (mostly
     # combination molecules). Pass None/empty to skip the check.
     cosh_common_names_l2_linked: Optional[set[str]] = None,
+    # 2026-12-10 — formulations REACHABLE under CHEMICAL_PESTICIDES
+    # via the TN cascade (a formulation can exist in the Cosh catalog
+    # but not be used by any TN under this L2, in which case the
+    # modal's Formulation Type dropdown shows blank). Dry-run surfaced
+    # `AF` + `Other` as orphans (64 CIBRC rows). Pass None/empty to
+    # skip the check.
+    cosh_formulations_reachable_for_l2: Optional[set[str]] = None,
 ) -> tuple[bytes, dict]:
     """Returns (normalised_xlsx_bytes, report_dict).
 
@@ -1645,6 +1652,38 @@ def normalise_cibrc_insecticide_xlsx(
                     f"Connect row in Cosh — otherwise the Common Name "
                     f"dropdown will render blank in the practice edit "
                     f"modal for this molecule."
+                ),
+            })
+
+    # 2026-12-10 — Formulation orphan check. A formulation code that
+    # exists in Cosh's `formulations` Core but isn't reached by any
+    # Trade Name under CHEMICAL_PESTICIDES won't appear in the modal's
+    # Formulation Type dropdown → blank. Dedupe per formulation value.
+    if cosh_formulations_reachable_for_l2:
+        form_lower = {
+            f.strip().lower() for f in cosh_formulations_reachable_for_l2
+        }
+        emitted_forms: set[str] = set()
+        for p in processed:
+            ft = _trim(p["data"].get(COL_FORMULATION))
+            if not ft:
+                continue
+            ft_lower = ft.lower()
+            if ft_lower in form_lower:
+                continue
+            if ft_lower in emitted_forms:
+                continue
+            emitted_forms.add(ft_lower)
+            warnings.append({
+                "row": p["row"], "field": COL_FORMULATION,
+                "rule": "formulation_not_reachable_for_l2",
+                "message": (
+                    f"Formulation {ft!r} isn't reached by any Trade "
+                    f"Name under L2 'Chemical Pesticides' in Cosh. "
+                    f"Modal Formulation Type dropdown will render blank "
+                    f"for practices with this value. Either register a "
+                    f"TN with this formulation under the L2 in Cosh, "
+                    f"or update the CIBRC source to a reachable code."
                 ),
             })
 
