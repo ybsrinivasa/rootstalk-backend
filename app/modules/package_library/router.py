@@ -25,13 +25,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import get_db
 from app.dependencies import get_current_user
-from app.modules.platform.models import User
+from app.modules.platform.models import RoleType, StatusEnum, User
 
 from app.modules.package_library.models import (
     PackageCategory, PackageCropPractice,
 )
 from app.modules.package_library.schemas import (
     CategoryCreateIn, CategoryNodeOut, CategoryPatchIn, CategoryTreeOut,
+    PracticeCreateIn, PracticeOut, PracticePatchIn,
 )
 
 
@@ -47,6 +48,91 @@ def _require_sa(current_user: User) -> None:
         raise HTTPException(
             status_code=403, detail="Super Admin access required",
         )
+
+
+def _require_sa_or_cm(current_user: User) -> None:
+    """SA or any CM. Mirror of `soil_nutrient.router._require_sa_or_cm`.
+    Package Library practices are platform-wide (not Client-scoped),
+    so CM does NOT need a specific CMClientAssignment."""
+    if current_user.email == settings.sa_email:
+        return
+    active_roles = {
+        r.role_type for r in current_user.roles
+        if r.status == StatusEnum.ACTIVE
+    }
+    if RoleType.CONTENT_MANAGER not in active_roles:
+        raise HTTPException(
+            status_code=403,
+            detail="Super Admin or Content Manager access required",
+        )
+
+
+# ── L0 / L1 / L2 whitelist (mirror of crop_health_normaliser) ────────
+
+_ALLOWED_L0 = {"Input", "Non-Input", "General Information"}
+_ALLOWED_L1_L2 = {
+    "Pesticides": {
+        "Chemical Pesticides", "Botanical Pesticides",
+        "Microbial Pesticides", "Insect Traps", "Other Pesticides",
+    },
+    "Fertilizer": {
+        "Chemical Fertilizers", "Manures", "PGR Tonics", "Biofertilizers",
+    },
+    "Information": {"Information"},
+    "ITKs": {"ITKs"},
+}
+
+
+def _validate_taxonomy_fields(l0: str, l1: str, l2: str) -> None:
+    if l0 not in _ALLOWED_L0:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_l0",
+                "message": (
+                    f"L0 must be one of {sorted(_ALLOWED_L0)}. "
+                    f"Got {l0!r}."
+                ),
+            },
+        )
+    allowed_l2 = _ALLOWED_L1_L2.get(l1)
+    if allowed_l2 is None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_l1",
+                "message": (
+                    f"L1 must be one of {sorted(_ALLOWED_L1_L2.keys())}. "
+                    f"Got {l1!r}."
+                ),
+            },
+        )
+    if l2 not in allowed_l2:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_l2",
+                "message": (
+                    f"L2 {l2!r} isn't valid under L1 {l1!r}. "
+                    f"Allowed: {sorted(allowed_l2)}."
+                ),
+            },
+        )
+
+
+async def _assert_category_exists(
+    db: AsyncSession, category_id: str,
+) -> PackageCategory:
+    cat = await db.get(PackageCategory, category_id)
+    if cat is None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "category_not_found",
+                "message": f"Category {category_id!r} not found.",
+            },
+        )
+    return cat
 
 
 # ── Depth-cap helper ─────────────────────────────────────────────────
@@ -328,4 +414,121 @@ async def delete_category(
             },
         )
     await db.delete(node)
+    await db.commit()
+
+
+# ── Practice CRUD (SA or CM) ─────────────────────────────────────────
+
+@router.get(
+    "/sa/package-practices", response_model=list[PracticeOut],
+)
+async def list_practices(
+    crop_cosh_id: str,
+    category_id: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """List practices for a crop. Optional category filter narrows to
+    one category node (no descendant-recursion — the UI can request
+    each node separately if needed). Flat list; caller groups by
+    category_id if it wants an accordion view.
+
+    Ordered by display_order then created_at.
+    """
+    _require_sa_or_cm(current_user)
+    q = select(PackageCropPractice).where(
+        PackageCropPractice.crop_cosh_id == crop_cosh_id,
+    )
+    if category_id is not None:
+        q = q.where(PackageCropPractice.category_id == category_id)
+    q = q.order_by(
+        PackageCropPractice.display_order,
+        PackageCropPractice.created_at,
+    )
+    rows = (await db.execute(q)).scalars().all()
+    return rows
+
+
+@router.post(
+    "/sa/package-practices", response_model=PracticeOut, status_code=201,
+)
+async def create_practice(
+    body: PracticeCreateIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sa_or_cm(current_user)
+    await _assert_category_exists(db, body.category_id)
+    _validate_taxonomy_fields(body.l0, body.l1, body.l2)
+    row = PackageCropPractice(
+        crop_cosh_id=body.crop_cosh_id,
+        category_id=body.category_id,
+        display_order=body.display_order,
+        l0=body.l0,
+        l1=body.l1,
+        l2=body.l2,
+        common_name_of_input=body.common_name_of_input,
+        ai_concentration=body.ai_concentration,
+        formulation_type=body.formulation_type,
+        dosage_qty=body.dosage_qty,
+        dosage_unit=body.dosage_unit,
+        application_method=body.application_method,
+        general_information=body.general_information,
+        instructions=body.instructions,
+        created_by=current_user.id,
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return row
+
+
+@router.patch(
+    "/sa/package-practices/{practice_id}", response_model=PracticeOut,
+)
+async def update_practice(
+    practice_id: str,
+    body: PracticePatchIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sa_or_cm(current_user)
+    row = await db.get(PackageCropPractice, practice_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Practice not found")
+    patch = body.model_dump(exclude_unset=True)
+    if "category_id" in patch:
+        await _assert_category_exists(db, patch["category_id"])
+    # Validate L0/L1/L2 if ANY of them is being changed — must evaluate
+    # as a tuple using the effective (post-patch) values.
+    if any(k in patch for k in ("l0", "l1", "l2")):
+        _validate_taxonomy_fields(
+            patch.get("l0", row.l0) or "",
+            patch.get("l1", row.l1) or "",
+            patch.get("l2", row.l2) or "",
+        )
+    for k, v in patch.items():
+        setattr(row, k, v)
+    await db.commit()
+    await db.refresh(row)
+    return row
+
+
+@router.delete(
+    "/sa/package-practices/{practice_id}", status_code=204,
+)
+async def delete_practice(
+    practice_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Hard delete. Practice rows have no downstream FK — destination
+    Timeline Practices composed from this library are independent
+    copies (same pattern as sp_composer for CHA Advisory Library).
+    So deletion doesn't cascade into any Client data."""
+    _require_sa_or_cm(current_user)
+    row = await db.get(PackageCropPractice, practice_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Practice not found")
+    await db.delete(row)
     await db.commit()
