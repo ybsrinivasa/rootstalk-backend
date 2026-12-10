@@ -255,43 +255,29 @@ async def _timeline_dedup_keys(
 
 def _elements_for_library_row(
     lib: PackageCropPractice,
-) -> list[tuple[str, Optional[str], Optional[str]]]:
-    """Return (element_type, value, cosh_ref) tuples for the library
-    row. Mirrors the CHA composer's `_make_elements_for_practice`
-    shape but simplified — library rows don't carry cosh_refs, so
-    we store raw string values only. SE can re-pick via the modal
-    (dropdowns will resolve to cosh_refs on save).
+) -> list[tuple[str, Optional[str], Optional[str], Optional[str]]]:
+    """Return (element_type, value, cosh_ref, unit_cosh_id) tuples for
+    the destination Elements. Reads directly from the library row's
+    `elements` JSONB (authored via the Cosh-cascade modal), so cosh_refs
+    are preserved end-to-end.
 
-    Scope cut vs CHA's version: no L2-spec validation here. The
-    library row was already classified by L0/L1/L2 at authoring
-    time; we just translate its columns into elements.
+    Post-Option-A (2026-12-10 PM): no field-by-field projection here —
+    the JSONB already holds whatever the modal emitted, including
+    L2-specific fields like VOLUME_PER_PLANT, ITK_NAME, TITLE etc.
     """
-    els: list[tuple[str, Optional[str], Optional[str]]] = []
-    if lib.l0 == "General Information":
-        # GI: TITLE + INSTRUCTIONS (same as CHA composer).
-        gi = (lib.general_information or "").strip()
-        if gi:
-            title = gi if len(gi) <= 60 else gi[:57].rstrip() + "…"
-            els.append(("TITLE", title, None))
-            els.append(("INSTRUCTIONS", gi, None))
-    else:
-        if lib.common_name_of_input:
-            els.append(("COMMON_NAME", lib.common_name_of_input, None))
-        if lib.ai_concentration:
-            els.append(("AI_CONCENTRATION", lib.ai_concentration, None))
-        if lib.formulation_type:
-            els.append(("FORMULATION", lib.formulation_type, None))
-        if lib.dosage_qty:
-            els.append(("DOSAGE", lib.dosage_qty, None))
-        if lib.dosage_unit:
-            els.append(("DOSAGE_UNIT", lib.dosage_unit, None))
-        if lib.application_method:
-            els.append(
-                ("APPLICATION_METHOD", lib.application_method, None),
-            )
-        if lib.instructions:
-            els.append(("INSTRUCTIONS", lib.instructions, None))
-    return els
+    out: list[tuple[str, Optional[str], Optional[str], Optional[str]]] = []
+    for el_type, node in (lib.elements or {}).items():
+        if not isinstance(node, dict):
+            continue
+        value = node.get("value")
+        cosh_ref = node.get("cosh_ref")
+        unit_cosh_id = node.get("unit_cosh_id")
+        # Skip genuinely empty entries so we don't bloat the
+        # destination Practice with ghost elements.
+        if value is None and cosh_ref is None and unit_cosh_id is None:
+            continue
+        out.append((el_type, value, cosh_ref, unit_cosh_id))
+    return out
 
 
 @router.post(
@@ -374,16 +360,20 @@ async def cp_compose_from_package_library(
             l2_type=lib.l2,
             display_order=next_order,
             source="PACKAGE_LIBRARY",
+            is_special_input=lib.is_special_input,
+            is_brand_locked=lib.is_brand_locked,
+            frequency_days=lib.frequency_days,
         )
         db.add(practice)
         await db.flush()
         order = 0
-        for el_type, value, cosh_ref in _elements_for_library_row(lib):
+        for el_type, value, cosh_ref, unit_cosh_id in _elements_for_library_row(lib):
             db.add(Element(
                 practice_id=practice.id,
                 element_type=el_type,
                 value=value,
                 cosh_ref=cosh_ref,
+                unit_cosh_id=unit_cosh_id,
                 display_order=order,
             ))
             order += 1

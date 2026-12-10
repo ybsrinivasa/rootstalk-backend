@@ -32,7 +32,7 @@ from app.modules.package_library.models import (
 )
 from app.modules.package_library.schemas import (
     CategoryCreateIn, CategoryNodeOut, CategoryPatchIn, CategoryTreeOut,
-    PracticeCreateIn, PracticeOut, PracticePatchIn,
+    ElementIn, ElementOut, PracticeCreateIn, PracticeOut, PracticePatchIn,
 )
 
 
@@ -419,6 +419,104 @@ async def delete_category(
 
 # ── Practice CRUD (SA or CM) ─────────────────────────────────────────
 
+# Element-key → flat-column mapping for the derived convenience fields.
+# Keeps CP picker + list reads fast without parsing the JSON every time.
+# The JSON stays canonical; these columns are write-time projections.
+_DERIVED_COLUMN_BY_ELEMENT = {
+    "COMMON_NAME":        "common_name_of_input",
+    "AI_CONCENTRATION":   "ai_concentration",
+    "FORMULATION":        "formulation_type",
+    "DOSAGE":             "dosage_qty",
+    "DOSAGE_UNIT":        "dosage_unit",
+    "APPLICATION_METHOD": "application_method",
+    "INSTRUCTIONS":       "instructions",
+}
+
+
+def _elements_to_json(elements: list[ElementIn]) -> dict:
+    """Convert the modal's element list to the canonical dict shape
+    stored in the `elements` JSONB column. Last-write-wins if the
+    caller sends two entries with the same element_type (shouldn't
+    happen; defensive)."""
+    out: dict = {}
+    for el in elements:
+        out[el.element_type] = {
+            "value": el.value,
+            "cosh_ref": el.cosh_ref,
+            "unit_cosh_id": el.unit_cosh_id,
+        }
+    return out
+
+
+def _apply_derived_columns(
+    row: PackageCropPractice, elements_json: dict, l0: Optional[str],
+) -> None:
+    """Project well-known elements onto the flat columns. Used by
+    both create + update so the two code paths stay symmetric.
+
+    INSTRUCTIONS has a special-case: for L0=General Information the
+    modal stores the prose in INSTRUCTIONS (TITLE is a derived
+    60-char snippet), so we also populate the `general_information`
+    column from it. For other L0s, the same INSTRUCTIONS value lives
+    in `instructions` (non-GI practices have short per-step text).
+    Mirror of the CHA sp_composer._make_elements_for_practice logic.
+    """
+    # Reset all derived columns so re-saves with fewer elements clear
+    # the stale values.
+    for col in _DERIVED_COLUMN_BY_ELEMENT.values():
+        setattr(row, col, None)
+    row.general_information = None
+
+    for el_type, col in _DERIVED_COLUMN_BY_ELEMENT.items():
+        node = elements_json.get(el_type)
+        if not node:
+            continue
+        setattr(row, col, node.get("value"))
+
+    # GI special-case: INSTRUCTIONS text also lands in general_information.
+    if (l0 or "").strip() == "General Information":
+        node = elements_json.get("INSTRUCTIONS")
+        if node and node.get("value"):
+            row.general_information = node["value"]
+            row.instructions = None  # avoid duplicating the prose
+
+
+def _practice_to_out(row: PackageCropPractice) -> PracticeOut:
+    elements_list = [
+        ElementOut(
+            element_type=k,
+            value=(v or {}).get("value"),
+            cosh_ref=(v or {}).get("cosh_ref"),
+            unit_cosh_id=(v or {}).get("unit_cosh_id"),
+        )
+        for k, v in (row.elements or {}).items()
+    ]
+    return PracticeOut(
+        id=row.id,
+        crop_cosh_id=row.crop_cosh_id,
+        category_id=row.category_id,
+        display_order=row.display_order,
+        l0_type=row.l0,
+        l1_type=row.l1,
+        l2_type=row.l2,
+        is_special_input=row.is_special_input,
+        is_brand_locked=row.is_brand_locked,
+        frequency_days=row.frequency_days,
+        common_name_of_input=row.common_name_of_input,
+        ai_concentration=row.ai_concentration,
+        formulation_type=row.formulation_type,
+        dosage_qty=row.dosage_qty,
+        dosage_unit=row.dosage_unit,
+        application_method=row.application_method,
+        general_information=row.general_information,
+        instructions=row.instructions,
+        elements=elements_list,
+        created_by=row.created_by,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
 @router.get(
     "/sa/package-practices", response_model=list[PracticeOut],
 )
@@ -429,11 +527,8 @@ async def list_practices(
     current_user: User = Depends(get_current_user),
 ):
     """List practices for a crop. Optional category filter narrows to
-    one category node (no descendant-recursion — the UI can request
-    each node separately if needed). Flat list; caller groups by
-    category_id if it wants an accordion view.
-
-    Ordered by display_order then created_at.
+    one category node. Flat list; caller groups by category_id if it
+    wants an accordion view. Ordered by display_order, then created_at.
     """
     _require_sa_or_cm(current_user)
     q = select(PackageCropPractice).where(
@@ -446,7 +541,24 @@ async def list_practices(
         PackageCropPractice.created_at,
     )
     rows = (await db.execute(q)).scalars().all()
-    return rows
+    return [_practice_to_out(r) for r in rows]
+
+
+@router.get(
+    "/sa/package-practices/{practice_id}", response_model=PracticeOut,
+)
+async def get_practice(
+    practice_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Single-practice read — used by the modal when loading an
+    existingPractice for edit."""
+    _require_sa_or_cm(current_user)
+    row = await db.get(PackageCropPractice, practice_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Practice not found")
+    return _practice_to_out(row)
 
 
 @router.post(
@@ -460,27 +572,23 @@ async def create_practice(
     _require_sa_or_cm(current_user)
     await _assert_category_exists(db, body.category_id)
     _validate_taxonomy_fields(body.l0, body.l1, body.l2)
+    elements_json = _elements_to_json(body.elements)
     row = PackageCropPractice(
         crop_cosh_id=body.crop_cosh_id,
         category_id=body.category_id,
         display_order=body.display_order,
-        l0=body.l0,
-        l1=body.l1,
-        l2=body.l2,
-        common_name_of_input=body.common_name_of_input,
-        ai_concentration=body.ai_concentration,
-        formulation_type=body.formulation_type,
-        dosage_qty=body.dosage_qty,
-        dosage_unit=body.dosage_unit,
-        application_method=body.application_method,
-        general_information=body.general_information,
-        instructions=body.instructions,
+        l0=body.l0, l1=body.l1, l2=body.l2,
+        is_special_input=body.is_special_input,
+        is_brand_locked=body.is_brand_locked,
+        frequency_days=body.frequency_days,
+        elements=elements_json,
         created_by=current_user.id,
     )
+    _apply_derived_columns(row, elements_json, body.l0)
     db.add(row)
     await db.commit()
     await db.refresh(row)
-    return row
+    return _practice_to_out(row)
 
 
 @router.patch(
@@ -496,22 +604,33 @@ async def update_practice(
     row = await db.get(PackageCropPractice, practice_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Practice not found")
-    patch = body.model_dump(exclude_unset=True)
+    patch = body.model_dump(exclude_unset=True, by_alias=False)
     if "category_id" in patch:
         await _assert_category_exists(db, patch["category_id"])
-    # Validate L0/L1/L2 if ANY of them is being changed — must evaluate
-    # as a tuple using the effective (post-patch) values.
     if any(k in patch for k in ("l0", "l1", "l2")):
         _validate_taxonomy_fields(
             patch.get("l0", row.l0) or "",
             patch.get("l1", row.l1) or "",
             patch.get("l2", row.l2) or "",
         )
+    # Elements replace wholesale when provided — matches the modal's
+    # save-overwrites-element-list semantics.
+    elements_patch_present = "elements" in patch
+    if elements_patch_present:
+        new_elements = body.elements or []
+        row.elements = _elements_to_json(new_elements)
+    # Scalar patches.
     for k, v in patch.items():
+        if k == "elements":
+            continue
         setattr(row, k, v)
+    # Re-derive the flat columns if elements OR L0 moved. Cheap +
+    # keeps convenience fields honest after any edit touching them.
+    if elements_patch_present or "l0" in patch:
+        _apply_derived_columns(row, row.elements or {}, row.l0)
     await db.commit()
     await db.refresh(row)
-    return row
+    return _practice_to_out(row)
 
 
 @router.delete(
@@ -522,10 +641,8 @@ async def delete_practice(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Hard delete. Practice rows have no downstream FK — destination
-    Timeline Practices composed from this library are independent
-    copies (same pattern as sp_composer for CHA Advisory Library).
-    So deletion doesn't cascade into any Client data."""
+    """Hard delete. No downstream FK — destination Timeline Practices
+    composed from a library row are independent copies."""
     _require_sa_or_cm(current_user)
     row = await db.get(PackageCropPractice, practice_id)
     if row is None:

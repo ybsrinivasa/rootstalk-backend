@@ -34,9 +34,10 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import (
-    DateTime, ForeignKey, Index, Integer, String, Text,
+    Boolean, DateTime, ForeignKey, Index, Integer, String, Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -173,6 +174,29 @@ class PackageCropPractice(Base):
     )
     instructions: Mapped[Optional[str]] = mapped_column(
         Text, nullable=True,
+    )
+
+    # 2026-12-10 PM redo (Option A): preserve the full Element-list
+    # shape authored via the Cosh-cascade modal. The flat columns
+    # above stay populated as derived convenience fields (COMMON_NAME
+    # value → common_name_of_input etc.) so legacy readers keep
+    # working, but the canonical state is `elements` JSONB.
+    # Shape: `{element_type: {value: str|None, cosh_ref: str|None,
+    # unit_cosh_id: str|None}, ...}` — matches exactly what the
+    # existing `PracticeFormModal` emits.
+    elements: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default="{}",
+    )
+    # Practice-level flags that mirror the modal's output. Preserved
+    # at compose time onto the destination Timeline Practice row.
+    is_special_input: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false",
+    )
+    is_brand_locked: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false",
+    )
+    frequency_days: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True,
     )
 
     created_by: Mapped[Optional[str]] = mapped_column(
