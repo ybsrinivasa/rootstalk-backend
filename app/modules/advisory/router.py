@@ -9360,6 +9360,69 @@ async def update_sp_timeline(
     return tl
 
 
+async def _maybe_auto_attach_brand_on_manual(
+    db: AsyncSession, *,
+    client_id: str,
+    practice,
+    submitted_elements,
+    l2_type: Optional[str],
+) -> None:
+    """Auto-attach a Brand onto a manually-created / manually-edited
+    CHA practice when the SE didn't pick one and the practice's
+    (CN, AI, Formulation) cosh_refs resolve to exactly ONE Own or
+    Recommended brand for this client.
+
+    User call 2026-12-10: wire the library-compose brand helpers into
+    the manual Add/Edit Practice flow so SEs get the same auto-attach
+    behaviour without going through the picker. Scope CHA-only.
+
+    Rule: never overwrite a Brand the SE submitted (even if it's
+    "wrong" after a CN/AI/Formulation edit — the STALE_BRAND chip
+    already surfaces that case visually). The modal's cascade clears
+    Form+AI when Brand changes, and narrows Form+AI options to what
+    the picked Brand offers — so the only way a submitted BRAND_NAME
+    reaches here is if the SE actively chose it in this save.
+    """
+    # Rule: SE submitted a BRAND_NAME with content → never touch.
+    for el in submitted_elements:
+        if el.element_type == "BRAND_NAME" and (
+            ((el.cosh_ref or "").strip()) or ((el.value or "").strip())
+        ):
+            return
+    # Need an anchor CN cosh_ref. AI / Formulation are L2-dependent
+    # (match_brands_for_practice applies the per-L2 required check).
+    cn = ai = form = None
+    for el in submitted_elements:
+        if el.element_type == "COMMON_NAME":
+            cn = (el.cosh_ref or "").strip() or None
+        elif el.element_type == "AI_CONCENTRATION":
+            ai = (el.cosh_ref or "").strip() or None
+        elif el.element_type == "FORMULATION":
+            form = (el.cosh_ref or "").strip() or None
+    if not cn:
+        return
+    from app.services.own_brand_matcher import (
+        match_brands_for_practice, attach_brand_to_practice,
+    )
+    matches = await match_brands_for_practice(
+        db, client_id=client_id, l2_type=l2_type,
+        common_name_cosh_id=cn, ai_cosh_id=ai,
+        formulation_cosh_id=form,
+    )
+    # 0 or >1 — leave for the existing PICK_BRAND chip to surface.
+    if len(matches) != 1:
+        return
+    from app.modules.clients.models import Client as _Client
+    lock = (await db.execute(
+        select(_Client.lock_recommended_brands).where(_Client.id == client_id)
+    )).scalar_one_or_none()
+    await attach_brand_to_practice(
+        db, practice=practice, brand=matches[0],
+        lock_recommended=bool(lock),
+    )
+    await db.commit()
+
+
 @router.post("/client/{client_id}/sp-recommendations/{sp_id}/timelines/{tl_id}/practices", status_code=201)
 async def add_sp_practice(
     client_id: str,
@@ -9410,6 +9473,12 @@ async def add_sp_practice(
         ))
     await db.commit()
     await db.refresh(practice)
+    # 2026-12-10 — auto-attach a matching Own/Recommended brand when
+    # the SE didn't pick one. SE's pick always wins.
+    await _maybe_auto_attach_brand_on_manual(
+        db, client_id=client_id, practice=practice,
+        submitted_elements=request.elements, l2_type=request.l2_type,
+    )
     from app.services.volume_formula_validator import (
         attach_volume_formula_warning_header,
     )
@@ -9489,6 +9558,12 @@ async def update_sp_practice(
         ))
     await db.commit()
     await db.refresh(practice)
+    # 2026-12-10 — see add_sp_practice. Same empty-slot rule: never
+    # overwrite the SE's submitted Brand; auto-attach only when absent.
+    await _maybe_auto_attach_brand_on_manual(
+        db, client_id=client_id, practice=practice,
+        submitted_elements=request.elements, l2_type=request.l2_type,
+    )
     from app.services.volume_formula_validator import (
         attach_volume_formula_warning_header,
     )
