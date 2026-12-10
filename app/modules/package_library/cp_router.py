@@ -1,0 +1,404 @@
+"""CP-visible Package Library endpoints.
+
+Three browse endpoints + one composer. All client-user-auth gated
+via _assert_can_view_client_advisory / _assert_can_edit_client_advisory
+from the advisory module.
+
+Design per settled 2026-12-10 (see memory
+project_package_library_design_parked_2026_12_10.md):
+  * Browse by crop → categories (nested) → practices.
+  * Batch-select practices.
+  * On insert, caller supplies destination (package_id + timeline_id)
+    — picker UI shows a modal to collect those once per batch.
+  * Composer dedups per the same signature library-compose has used
+    on the CHA side (common_name + dosage + L0 + general_information).
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.dependencies import get_current_user
+from app.modules.advisory.models import (
+    Element, Package, Practice, Timeline,
+)
+from app.modules.platform.models import User
+
+from app.modules.package_library.models import (
+    PackageCategory, PackageCropPractice,
+)
+
+
+router = APIRouter(tags=["Package Library (CP)"])
+
+
+# ── Helpers (reuse advisory module's auth gates lazily) ──────────────
+
+async def _assert_view(db: AsyncSession, user_id: str, client_id: str) -> None:
+    from app.modules.advisory.router import _assert_can_view_client_advisory
+    await _assert_can_view_client_advisory(db, user_id, client_id)
+
+
+async def _assert_edit(db: AsyncSession, user_id: str, client_id: str) -> None:
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    await _assert_can_edit_client_advisory(db, user_id, client_id)
+
+
+# ── Browse endpoints ─────────────────────────────────────────────────
+
+@router.get(
+    "/client/{client_id}/package-library/crops",
+)
+async def cp_list_package_library_crops(
+    client_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Crops that have at least one Package Library practice. Driven
+    by distinct `crop_cosh_id`s on `sa_package_crop_practice`. Resolve
+    each id to its Cosh English name for display.
+    """
+    await _assert_view(db, current_user.id, client_id)
+    rows = (await db.execute(
+        select(PackageCropPractice.crop_cosh_id).distinct()
+    )).scalars().all()
+    if not rows:
+        return []
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    name_map = await resolve_names_by_cosh_id(db, rows, "en")
+    out = [
+        {"cosh_id": cid, "name_en": (name_map.get(cid) or cid)}
+        for cid in rows
+    ]
+    out.sort(key=lambda r: r["name_en"].casefold())
+    return out
+
+
+@router.get(
+    "/client/{client_id}/package-library/{crop_cosh_id}",
+)
+async def cp_get_package_library_for_crop(
+    client_id: str, crop_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Full tree for this crop: categories nested + practices embedded
+    under their parent category. Empty categories (no practices for
+    THIS crop) are omitted from the response to keep the picker tight.
+
+    Response shape::
+      {
+        crop: {cosh_id, name_en},
+        categories: [
+          {id, name, display_order, practices: [...],
+           children: [...]}
+        ]
+      }
+    """
+    await _assert_view(db, current_user.id, client_id)
+
+    cat_rows = (await db.execute(
+        select(PackageCategory).order_by(
+            PackageCategory.display_order, PackageCategory.name,
+        )
+    )).scalars().all()
+    prac_rows = (await db.execute(
+        select(PackageCropPractice).where(
+            PackageCropPractice.crop_cosh_id == crop_cosh_id,
+        ).order_by(
+            PackageCropPractice.display_order,
+            PackageCropPractice.created_at,
+        )
+    )).scalars().all()
+
+    pracs_by_cat: dict[str, list[PackageCropPractice]] = defaultdict(list)
+    for p in prac_rows:
+        pracs_by_cat[p.category_id].append(p)
+    cats_by_parent: dict[Optional[str], list[PackageCategory]] = defaultdict(list)
+    for c in cat_rows:
+        cats_by_parent[c.parent_id].append(c)
+
+    def pdict(p: PackageCropPractice) -> dict:
+        return {
+            "id": p.id,
+            "display_order": p.display_order,
+            "l0": p.l0, "l1": p.l1, "l2": p.l2,
+            "common_name_of_input": p.common_name_of_input,
+            "ai_concentration": p.ai_concentration,
+            "formulation_type": p.formulation_type,
+            "dosage_qty": p.dosage_qty, "dosage_unit": p.dosage_unit,
+            "application_method": p.application_method,
+            "general_information": p.general_information,
+            "instructions": p.instructions,
+        }
+
+    def build(cat: PackageCategory) -> Optional[dict]:
+        direct = [pdict(p) for p in pracs_by_cat.get(cat.id, [])]
+        children = [
+            x for x in (build(c) for c in cats_by_parent.get(cat.id, []))
+            if x is not None
+        ]
+        if not direct and not children:
+            return None
+        return {
+            "id": cat.id, "name": cat.name,
+            "display_order": cat.display_order,
+            "practices": direct,
+            "children": children,
+        }
+
+    # Resolve crop name for the response header.
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    name_map = await resolve_names_by_cosh_id(db, [crop_cosh_id], "en")
+    crop_name = name_map.get(crop_cosh_id) or crop_cosh_id
+
+    roots = [
+        x for x in (build(c) for c in cats_by_parent.get(None, []))
+        if x is not None
+    ]
+    return {
+        "crop": {"cosh_id": crop_cosh_id, "name_en": crop_name},
+        "categories": roots,
+    }
+
+
+# ── Composer ─────────────────────────────────────────────────────────
+
+class ComposeIn(BaseModel):
+    library_practice_ids: list[str] = Field(..., min_length=1)
+
+
+class ComposeResultItem(BaseModel):
+    library_id: str
+    practice_id: str
+    common_name: Optional[str]
+
+
+class ComposeDuplicateItem(BaseModel):
+    library_id: str
+    common_name: Optional[str]
+    existing_practice_id: str
+
+
+class ComposeResult(BaseModel):
+    composed: list[ComposeResultItem]
+    duplicates: list[ComposeDuplicateItem]
+    timeline_id: str
+
+
+def _library_dedup_key(
+    lib: PackageCropPractice,
+) -> tuple:
+    """Match the Package Library library-row to any existing Practice
+    on the destination Timeline by the same signature the CHA composer
+    uses — (L0, common_name_lower, dosage_qty, dosage_unit_lower,
+    general_information_lower). Prevents accidental duplicate inserts
+    when the SE composes the same practice twice.
+    """
+    return (
+        (lib.l0 or "").strip().lower(),
+        (lib.common_name_of_input or "").strip().lower(),
+        (lib.dosage_qty or "").strip(),
+        (lib.dosage_unit or "").strip().lower(),
+        (lib.general_information or "").strip().lower(),
+    )
+
+
+async def _timeline_dedup_keys(
+    db: AsyncSession, timeline_id: str,
+) -> dict[tuple, str]:
+    """Build the dedup-key map for every existing Practice on this
+    Timeline. Values are practice_ids so we can report back to the
+    caller which practice a duplicate collides with.
+    """
+    practices = (await db.execute(
+        select(Practice).where(Practice.timeline_id == timeline_id)
+    )).scalars().all()
+    if not practices:
+        return {}
+    practice_ids = [p.id for p in practices]
+    els = (await db.execute(
+        select(Element).where(Element.practice_id.in_(practice_ids))
+    )).scalars().all()
+    by_prac: dict[str, dict[str, str]] = defaultdict(dict)
+    for e in els:
+        bucket = by_prac[e.practice_id]
+        if e.element_type not in bucket:
+            bucket[e.element_type] = e.value or ""
+    out: dict[tuple, str] = {}
+    for p in practices:
+        pe = by_prac.get(p.id, {})
+        key = (
+            (p.l0_type or "").strip().lower(),
+            (pe.get("COMMON_NAME") or "").strip().lower(),
+            # Dosage qty/unit live in elements too — read from the
+            # practice's DOSAGE / DOSAGE_UNIT if present.
+            (pe.get("DOSAGE") or "").strip(),
+            (pe.get("DOSAGE_UNIT") or "").strip().lower(),
+            # For General Information practices, library's
+            # general_information is stored as the INSTRUCTIONS Element
+            # (per _make_elements_for_practice logic). Dedup on that.
+            (pe.get("INSTRUCTIONS") or "").strip().lower()
+                if (p.l0_type or "").strip().lower() == "general information"
+                else "",
+        )
+        if key not in out:
+            out[key] = p.id
+    return out
+
+
+def _elements_for_library_row(
+    lib: PackageCropPractice,
+) -> list[tuple[str, Optional[str], Optional[str]]]:
+    """Return (element_type, value, cosh_ref) tuples for the library
+    row. Mirrors the CHA composer's `_make_elements_for_practice`
+    shape but simplified — library rows don't carry cosh_refs, so
+    we store raw string values only. SE can re-pick via the modal
+    (dropdowns will resolve to cosh_refs on save).
+
+    Scope cut vs CHA's version: no L2-spec validation here. The
+    library row was already classified by L0/L1/L2 at authoring
+    time; we just translate its columns into elements.
+    """
+    els: list[tuple[str, Optional[str], Optional[str]]] = []
+    if lib.l0 == "General Information":
+        # GI: TITLE + INSTRUCTIONS (same as CHA composer).
+        gi = (lib.general_information or "").strip()
+        if gi:
+            title = gi if len(gi) <= 60 else gi[:57].rstrip() + "…"
+            els.append(("TITLE", title, None))
+            els.append(("INSTRUCTIONS", gi, None))
+    else:
+        if lib.common_name_of_input:
+            els.append(("COMMON_NAME", lib.common_name_of_input, None))
+        if lib.ai_concentration:
+            els.append(("AI_CONCENTRATION", lib.ai_concentration, None))
+        if lib.formulation_type:
+            els.append(("FORMULATION", lib.formulation_type, None))
+        if lib.dosage_qty:
+            els.append(("DOSAGE", lib.dosage_qty, None))
+        if lib.dosage_unit:
+            els.append(("DOSAGE_UNIT", lib.dosage_unit, None))
+        if lib.application_method:
+            els.append(
+                ("APPLICATION_METHOD", lib.application_method, None),
+            )
+        if lib.instructions:
+            els.append(("INSTRUCTIONS", lib.instructions, None))
+    return els
+
+
+@router.post(
+    "/client/{client_id}/packages/{package_id}/timelines/{timeline_id}/package-library/compose",
+    response_model=ComposeResult,
+    status_code=201,
+)
+async def cp_compose_from_package_library(
+    client_id: str, package_id: str, timeline_id: str,
+    body: ComposeIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Insert a batch of Package Library practices into the chosen
+    Package Timeline. SE picks the destination in the UI modal; this
+    endpoint writes the Practice+Element rows.
+
+    Dedup: any library row whose signature collides with an existing
+    Practice on the Timeline is skipped (reported in `duplicates`
+    with the existing practice id). This handles the SE accidentally
+    re-composing the same library pick without wiping their Timeline.
+    """
+    await _assert_edit(db, current_user.id, client_id)
+    # Sanity: timeline belongs to the package belongs to the client.
+    tl = (await db.execute(
+        select(Timeline).join(Package, Package.id == Timeline.package_id).where(
+            Timeline.id == timeline_id,
+            Timeline.package_id == package_id,
+            Package.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if tl is None:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "Timeline not found or doesn't belong to this "
+                "client's package."
+            ),
+        )
+
+    lib_rows = (await db.execute(
+        select(PackageCropPractice).where(
+            PackageCropPractice.id.in_(body.library_practice_ids),
+        )
+    )).scalars().all()
+    lib_by_id = {r.id: r for r in lib_rows}
+
+    existing_keys = await _timeline_dedup_keys(db, timeline_id)
+
+    # Figure out next display_order on the Timeline.
+    next_order = (await db.execute(
+        select(func.coalesce(func.max(Practice.display_order), 0))
+        .where(Practice.timeline_id == timeline_id)
+    )).scalar() or 0
+
+    composed: list[ComposeResultItem] = []
+    duplicates: list[ComposeDuplicateItem] = []
+
+    # Preserve the caller's submitted order so OR/AND semantics (if
+    # the UI ever adds group hints) reflect their pick sequence.
+    for lib_id in body.library_practice_ids:
+        lib = lib_by_id.get(lib_id)
+        if lib is None:
+            # Missing library row — skip silently. UI validates
+            # against a known tree so this is edge-case defensive.
+            continue
+        key = _library_dedup_key(lib)
+        if key in existing_keys:
+            duplicates.append(ComposeDuplicateItem(
+                library_id=lib_id,
+                common_name=lib.common_name_of_input,
+                existing_practice_id=existing_keys[key],
+            ))
+            continue
+        next_order += 1
+        practice = Practice(
+            timeline_id=timeline_id,
+            l0_type=lib.l0,
+            l1_type=lib.l1,
+            l2_type=lib.l2,
+            display_order=next_order,
+            source="PACKAGE_LIBRARY",
+        )
+        db.add(practice)
+        await db.flush()
+        order = 0
+        for el_type, value, cosh_ref in _elements_for_library_row(lib):
+            db.add(Element(
+                practice_id=practice.id,
+                element_type=el_type,
+                value=value,
+                cosh_ref=cosh_ref,
+                display_order=order,
+            ))
+            order += 1
+        composed.append(ComposeResultItem(
+            library_id=lib_id,
+            practice_id=practice.id,
+            common_name=lib.common_name_of_input,
+        ))
+        # Prevent intra-batch duplicates too (same library row twice
+        # in the same compose call shouldn't create two Practices).
+        existing_keys[key] = practice.id
+
+    await db.commit()
+    return ComposeResult(
+        composed=composed,
+        duplicates=duplicates,
+        timeline_id=timeline_id,
+    )
