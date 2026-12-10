@@ -1,7 +1,7 @@
 """sa_package_library — Category taxonomy + crop-scoped Practice rows.
 
-Revision ID: a9x6s2u85z1q
-Revises: z8w5r1t74y0p
+Revision ID: b0y7t3v96a2r
+Revises: f5s1z7x28c5d
 Create Date: 2026-12-10
 
 Creates two tables for the new SA Portal Package Advisory Library:
@@ -32,8 +32,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = "a9x6s2u85z1q"
-down_revision: Union[str, Sequence[str], None] = "z8w5r1t74y0p"
+revision: str = "b0y7t3v96a2r"
+down_revision: Union[str, Sequence[str], None] = "f5s1z7x28c5d"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
