@@ -566,16 +566,21 @@ async def get_practice(
 )
 async def create_practice(
     body: PracticeCreateIn,
+    crop_cosh_id: str,
+    category_id: str,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    """crop_cosh_id + category_id come from the URL query so the
+    existing PracticeFormModal (which doesn't know about them) can be
+    reused as-is for Package Library authoring."""
     _require_sa_or_cm(current_user)
-    await _assert_category_exists(db, body.category_id)
+    await _assert_category_exists(db, category_id)
     _validate_taxonomy_fields(body.l0, body.l1, body.l2)
     elements_json = _elements_to_json(body.elements)
     row = PackageCropPractice(
-        crop_cosh_id=body.crop_cosh_id,
-        category_id=body.category_id,
+        crop_cosh_id=crop_cosh_id,
+        category_id=category_id,
         display_order=body.display_order,
         l0=body.l0, l1=body.l1, l2=body.l2,
         is_special_input=body.is_special_input,
@@ -605,8 +610,6 @@ async def update_practice(
     if row is None:
         raise HTTPException(status_code=404, detail="Practice not found")
     patch = body.model_dump(exclude_unset=True, by_alias=False)
-    if "category_id" in patch:
-        await _assert_category_exists(db, patch["category_id"])
     if any(k in patch for k in ("l0", "l1", "l2")):
         _validate_taxonomy_fields(
             patch.get("l0", row.l0) or "",

@@ -70,18 +70,20 @@ class ElementIn(BaseModel):
 
 
 class PracticeCreateIn(BaseModel):
-    """Create-practice body. Payload mirrors what the existing CCA
-    `PracticeFormModal` sends — l0_type/l1_type/l2_type + elements
-    list + flags — so the modal is reusable here with only URL
-    overrides on the frontend side.
+    """Create-practice body. Payload mirrors EXACTLY what the existing
+    CCA `PracticeFormModal` sends — l0_type/l1_type/l2_type +
+    elements list + flags — so the modal is reusable here as-is.
+
+    `crop_cosh_id` and `category_id` are NOT in the body — the modal
+    doesn't know about them. They're passed as query params on the
+    create URL (see router.create_practice). This lets the modal stay
+    untouched vs. the CCA/PG use case.
 
     Pydantic aliases accept `l0_type` externally but store as `l0`
     internally so our existing DB columns stay as-is.
     """
     model_config = {"populate_by_name": True}
 
-    crop_cosh_id: str = Field(..., min_length=1, max_length=36)
-    category_id: str = Field(..., min_length=1, max_length=36)
     display_order: int = Field(0, ge=0)
     l0: str = Field(
         ..., min_length=1, max_length=50, alias="l0_type",
@@ -103,11 +105,15 @@ class PracticePatchIn(BaseModel):
     """Patch body — all fields optional. Same alias convention as
     PracticeCreateIn. When `elements` is provided, it REPLACES the
     stored elements wholesale (mirror of how the modal's save
-    overwrites the full element list on update)."""
+    overwrites the full element list on update).
+
+    crop_cosh_id + category_id are intentionally omitted here — the
+    modal's edit flow can't re-file a practice under a new crop or
+    category (it has no UI for either). If the SA/CM wants to move,
+    they re-create under the new location and delete the original.
+    """
     model_config = {"populate_by_name": True}
 
-    crop_cosh_id: Optional[str] = Field(None, min_length=1, max_length=36)
-    category_id: Optional[str] = Field(None, min_length=1, max_length=36)
     display_order: Optional[int] = Field(None, ge=0)
     l0: Optional[str] = Field(
         None, min_length=1, max_length=50, alias="l0_type",
