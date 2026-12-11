@@ -1127,6 +1127,16 @@ _TRAIL_PUNCT_RE = re.compile(r"[\s\-,:;.–—]+$")
 # Trailing conjunctions ("...and" / "...or" / "...&") — CIBRC frequently
 # leaves hanging words after a compound-pest cell got truncated.
 _TRAIL_CONJ_RE = re.compile(r"\s+(and|or|&)\s*$", re.IGNORECASE)
+# 2026-12-11 — inner dash followed by whitespace-separated binomial-
+# looking annotation: "Whitefly- Bemisia tabaci" / "Thrips – Thrips
+# palmi" / "Leaf hopper – Amrasca biguttula biguttula". The dash +
+# trailing-whitespace is REQUIRED so intra-word hyphens like "red-
+# hairy caterpillar" don't false-split. Covers ASCII hyphen, en-dash
+# (U+2013), em-dash (U+2014).
+_INNER_DASH_ANNOTATION_RE = re.compile(r"\s*[-–—]\s+(\S+(?:\s+\S+)+)$")
+# 2026-12-11 — trailing parenthetical annotation: "Fruit borer
+# (H.armigera )" / "Jassid (leaf hopper)" / "Pod Borer (H. armigera)".
+_TRAIL_PAREN_RE = re.compile(r"\s*\([^)]*\)\s*$")
 
 
 def _strip_trail(s: str) -> str:
@@ -1150,12 +1160,51 @@ def _clean_alt(alt: str) -> str:
     return _strip_trail(alt)
 
 
+def _annotation_strip_variants(alt: str) -> list[str]:
+    """2026-12-11 — emit additional alt variants with trailing
+    annotations stripped. Covers two CIBRC-common patterns:
+
+      (a) "whitefly- bemisia tabaci" → "whitefly"
+          Inner dash (ASCII hyphen, en-dash, or em-dash) + required
+          trailing whitespace + a two-or-more-word suffix. The
+          trailing-whitespace requirement prevents intra-word hyphens
+          like "red-hairy caterpillar" from false-splitting.
+
+      (b) "fruit borer (h.armigera )" → "fruit borer"
+          Trailing parenthetical annotation.
+
+    Returns the stripped variants (0 to 2), excluding the input alt
+    itself (caller already adds that). Empty list if neither pattern
+    hits.
+    """
+    out: list[str] = []
+    m = _INNER_DASH_ANNOTATION_RE.search(alt)
+    if m:
+        prefix = alt[:m.start()].strip()
+        if prefix:
+            out.append(prefix)
+    m = _TRAIL_PAREN_RE.search(alt)
+    if m:
+        prefix = alt[:m.start()].strip()
+        if prefix:
+            out.append(prefix)
+    return out
+
+
 def _match_tokens(name: str) -> set[str]:
     """Canonical lookup tokens for a crop/pest/common-name value.
     Handles slash-separated alternatives, trailing-punctuation drift,
     and plural/singular tolerance. For 'Crop - Pest' names, slash-split
     applies only to the pest portion (crop stays stable so Chilli/Mite
     doesn't bleed into a non-Chilli entry).
+
+    2026-12-11 — also emits annotation-stripped variants for each
+    alt (see `_annotation_strip_variants`) so inputs like
+    "Brinjal - Whitefly- Bemisia tabaci" or "Chilli - Fruit borer
+    (H.armigera)" also match the bare "Brinjal - Whitefly" /
+    "Chilli - Fruit borer" canonical token Cosh already has.
+    Variants are additive — the original token is still emitted, so
+    nothing that matched before stops matching.
     """
     name = _WS_RE.sub(" ", name.strip()).lower()
     if not name:
@@ -1175,6 +1224,15 @@ def _match_tokens(name: str) -> set[str]:
             dep = _depluralize_last_word(alt)
             if dep and dep != alt:
                 out.add(f"{crop} - {dep}")
+            # 2026-12-11 — annotation-stripped variants.
+            for stripped in _annotation_strip_variants(alt):
+                stripped = _clean_alt(stripped)
+                if not stripped:
+                    continue
+                out.add(f"{crop} - {stripped}")
+                dep = _depluralize_last_word(stripped)
+                if dep and dep != stripped:
+                    out.add(f"{crop} - {dep}")
         return out
     # Non-"Crop - Pest" (e.g. a Common Name of Input with a slash)
     alts = [p.strip() for p in _SLASH_SPLIT_RE.split(name) if p.strip()]
@@ -1187,6 +1245,14 @@ def _match_tokens(name: str) -> set[str]:
         dep = _depluralize_last_word(alt)
         if dep and dep != alt:
             out.add(dep)
+        for stripped in _annotation_strip_variants(alt):
+            stripped = _clean_alt(stripped)
+            if not stripped:
+                continue
+            out.add(stripped)
+            dep = _depluralize_last_word(stripped)
+            if dep and dep != stripped:
+                out.add(dep)
     return out
 
 

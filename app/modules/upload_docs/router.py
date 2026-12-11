@@ -616,6 +616,57 @@ async def upload_label_claim_insecticide(
 # in-progress edit from accidentally going live).
 # ═══════════════════════════════════════════════════════════════════════
 
+@router.post("/admin/cibrc-label-claim/re-resolve-unmatched-pests")
+async def re_resolve_unmatched_pests(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """2026-12-11 — Re-run the pest-name resolver on CIBRC Insecticide
+    Label Claim rows that currently have pest_cosh_id=NULL. Lets the
+    SE iterate on the pest alias / token / normaliser rules without
+    re-uploading the CIBRC xlsx each time.
+
+    Fetches the current Cosh biological-name token lookup, re-tries
+    `_resolve_by_tokens(pest_name_raw, ...)` for each NULL row, writes
+    newly-resolved cosh_ids back. Idempotent — rows that still don't
+    match stay NULL.
+
+    Response: `{before, after, newly_resolved, remaining, sample}`.
+    `sample` lists up to 20 (raw, cosh_id) pairs we just fixed so the
+    SE can eyeball before/after without trawling the full list.
+    """
+    _require_sa(current_user)
+
+    from app.services.upload_docs.label_claim_importer import (
+        _build_biological_name_lookup, _resolve_by_tokens,
+    )
+    bio_name_lookup = await _build_biological_name_lookup(db)
+
+    rows = (await db.execute(
+        select(CibrcLabelClaimPractice).where(
+            CibrcLabelClaimPractice.chemistry_class == "INSECTICIDE",
+            CibrcLabelClaimPractice.pest_cosh_id.is_(None),
+        )
+    )).scalars().all()
+    before = len(rows)
+
+    newly_resolved: list[tuple[str, str]] = []
+    for row in rows:
+        new_id = _resolve_by_tokens(row.pest_name_raw, bio_name_lookup)
+        if new_id:
+            row.pest_cosh_id = new_id
+            newly_resolved.append((row.pest_name_raw or "", new_id))
+
+    await db.commit()
+    remaining = before - len(newly_resolved)
+    return {
+        "before_unmatched": before,
+        "after_unmatched": remaining,
+        "newly_resolved": len(newly_resolved),
+        "sample": newly_resolved[:20],
+    }
+
+
 @router.post("/admin/upload-docs/{doc_id}/publish-to-cp")
 async def publish_to_cp(
     doc_id: str,
