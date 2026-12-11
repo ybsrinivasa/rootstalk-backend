@@ -696,6 +696,13 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     # canonical for soap-based neem is "Neem based Insecticidal Soap";
     # agri team writes "Neem soap solution".
     "neem soap solution": "Neem based Insecticidal Soap",
+    # User call 2026-12-11. Agri team writes bare "Bacillus
+    # thuringiensis"; Cosh canonical for the kurstaki variety (Btk) is
+    # "Bacillus thuringiensis var. kurstaki". If a future upload needs
+    # a different Bt variety (Bti = israelensis, Bta = aizawai, etc.),
+    # revisit this — likely refactor to an L2 + Bt-variant hint rather
+    # than a flat alias.
+    "bacillus thuringiensis": "Bacillus thuringiensis var. kurstaki",
 }
 
 
