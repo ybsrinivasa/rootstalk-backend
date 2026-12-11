@@ -1841,29 +1841,35 @@ async def cp_upload_own_brand_image(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Phase 5 Chunk C — upload / replace the image for an Own Brand in
-    this Client's library. One image per (client, brand_cosh_id):
-    re-upload overwrites, S3 object of the previous image is NOT
-    removed (snapshot references may still need it).
+    """Phase 5 Chunk C — upload / replace the image for a brand in
+    this Client's library (Own Brand OR Recommended Brand, 2026-12-11).
+    One image per (client, brand_cosh_id): re-upload overwrites, S3
+    object of the previous image is NOT removed (snapshot references
+    may still need it).
+
+    URL path says `own-brands` for historical reasons — widened
+    2026-12-11 to also accept Recommended Brands so SE can upload an
+    image for brands the client advocates but doesn't manufacture.
+    Images live in a single `client_brand_images` table keyed only on
+    `(client, brand_cosh_id)`; brand-type is enforced at write time.
 
     Caps + MIME match the Nov-26 Practice-level pattern: 5 MB, JPEG /
     PNG / WebP / GIF. Gated by `_assert_can_edit_client_advisory`.
 
-    Validation: the brand's manufacturer must be in the Client's
-    `client_cosh_manufacturers` set — stops a stray cosh_id (e.g. from
-    a copy-paste in another tab) uploading an image for a brand the
-    client doesn't own.
+    Validation: the brand must be on this Client's list — EITHER
+    its manufacturer is linked (Own Brand) OR it has an explicit
+    `client_recommended_brands` row. Blocks stray cosh_ids.
     """
     from app.modules.advisory.router import _assert_can_edit_client_advisory
     from app.modules.clients.models import (
-        ClientBrandImage, ClientCoshManufacturer,
+        ClientBrandImage, ClientCoshManufacturer, ClientRecommendedBrand,
     )
     from app.modules.media.router import IMAGE_CONTENT_TYPES, upload_to_s3
     from app.modules.orders.models import BrandLookupCache
 
     await _assert_can_edit_client_advisory(db, current_user.id, client_id)
 
-    # Validate brand is in this Client's Own Brands set.
+    # Validate brand is on this Client's list — Own OR Recommended.
     mfr_id = (await db.execute(
         select(BrandLookupCache.manufacturer_cosh_id).where(
             BrandLookupCache.trade_name_cosh_id == brand_cosh_id,
@@ -1881,14 +1887,25 @@ async def cp_upload_own_brand_image(
             )
         )).all()
     }
-    if mfr_id not in linked_mfr_ids:
+    is_own = mfr_id in linked_mfr_ids
+    is_recommended = False
+    if not is_own:
+        is_recommended = (await db.execute(
+            select(ClientRecommendedBrand.id).where(
+                ClientRecommendedBrand.client_id == client_id,
+                ClientRecommendedBrand.brand_cosh_id == brand_cosh_id,
+            ).limit(1)
+        )).scalar_one_or_none() is not None
+    if not (is_own or is_recommended):
         raise HTTPException(
             status_code=422,
             detail={
-                "code": "brand_not_in_own_brands",
+                "code": "brand_not_on_client_list",
                 "message": (
-                    "This brand's manufacturer is not linked to the "
-                    "Client. Ask the SA to link the manufacturer first."
+                    "This brand is neither on the Client's Own Brands "
+                    "(manufacturer not linked) nor on the Recommended "
+                    "Brands list. Link the manufacturer or add the "
+                    "brand to Recommended Brands first."
                 ),
             },
         )
