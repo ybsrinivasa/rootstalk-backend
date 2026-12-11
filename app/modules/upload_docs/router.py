@@ -43,12 +43,7 @@ from app.services.upload_docs.label_claim_importer import (
     _rebuild_library_for_label_claim,
 )
 from app.services.upload_docs.label_claim_composer import (
-    compose_from_label_claim,
-    GROUP_INDEPENDENT, GROUP_OR, GROUP_AND,
     _format_decimal,
-)
-from app.services.upload_docs.sp_composer import (
-    compose_recommendations_from_library,
 )
 
 router = APIRouter(tags=["Upload Documents"])
@@ -892,149 +887,6 @@ def _dedup_form_ai(els: dict[str, str]) -> tuple[str, str]:
 # catch-all accepts any string as `crop_cosh_id`, swallowing the
 # `composed-state` URL otherwise. Bug caught 2026-12-07 after the
 # response came back as a stub crop payload instead of composed data.
-@router.get("/client/{client_id}/advisory-library/composed-state")
-async def cp_composed_state(
-    client_id: str,
-    crop_cosh_id: str,
-    pest_cosh_id: str,
-    timeline_band: str,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Picker continuity endpoint — returns the current composed state
-    of the DRAFT SpRecommendation for (client, crop, pest) at the
-    chosen timeline_band. Both pickers (Advisory Library + Label Claim)
-    call this on mount + after every compose so already-composed rows
-    render with an "Added" badge + relation context.
-
-    Response shape:
-        {
-            sp_rec_id,         # NULL if no SpRec exists yet
-            sp_status,         # "DRAFT" | "ACTIVE" | null
-            timeline_id,       # NULL if that timeline_band doesn't exist
-            composed: [
-                {
-                    practice_id,
-                    source,     # "ADVISORY_LIBRARY" | "LABEL_CLAIM" | null
-                    dedup_key: {
-                        common_name, ai_concentration,
-                        formulation_type, application_method,
-                    },
-                    relation_id,    # null if standalone
-                    relation_type,  # "OR" | "AND" | null
-                }
-            ]
-        }
-
-    Status widening (2026-12-08): returns both DRAFT and ACTIVE if
-    either exists. Preference order DRAFT > ACTIVE (SE is actively
-    editing a DRAFT if one exists; only fall back to the live advisory
-    when there isn't one). The frontend uses sp_status to lock Add
-    buttons on an ACTIVE-backed row — editing requires clone-to-draft.
-    """
-    from app.modules.advisory.models import (
-        Element, Practice, Relation, SPRecommendation, Timeline,
-    )
-    await _assert_can_view_client_advisory(db, current_user.id, client_id)
-
-    # 1. Prefer latest DRAFT; fall back to ACTIVE.
-    sp = (await db.execute(
-        select(SPRecommendation).where(
-            SPRecommendation.client_id == client_id,
-            SPRecommendation.crop_cosh_id == crop_cosh_id,
-            SPRecommendation.specific_problem_cosh_id == pest_cosh_id,
-            SPRecommendation.status.in_(["DRAFT", "ACTIVE"]),
-        ).order_by(
-            # DRAFT sorts before ACTIVE; most recent of each wins.
-            (SPRecommendation.status == "DRAFT").desc(),
-            SPRecommendation.created_at.desc(),
-        ).limit(1)
-    )).scalars().first()
-    if sp is None:
-        return {
-            "sp_rec_id": None, "sp_status": None,
-            "timeline_id": None, "composed": [],
-        }
-
-    # 2. Find the Timeline for the chosen band.
-    tl = (await db.execute(
-        select(Timeline).where(
-            Timeline.sp_recommendation_id == sp.id,
-            Timeline.name == timeline_band,
-        ).limit(1)
-    )).scalars().first()
-    if tl is None:
-        return {
-            "sp_rec_id": sp.id, "sp_status": sp.status,
-            "timeline_id": None, "composed": [],
-        }
-
-    # 3. All Practices in that Timeline + their Elements + Relations.
-    practices = (await db.execute(
-        select(Practice).where(Practice.timeline_id == tl.id)
-    )).scalars().all()
-    if not practices:
-        return {
-            "sp_rec_id": sp.id, "sp_status": sp.status,
-            "timeline_id": tl.id, "composed": [],
-        }
-    practice_ids = [p.id for p in practices]
-    elements = (await db.execute(
-        select(Element).where(Element.practice_id.in_(practice_ids))
-    )).scalars().all()
-    els_by_practice: dict[str, dict[str, str]] = {}
-    for el in elements:
-        bucket = els_by_practice.setdefault(el.practice_id, {})
-        if el.element_type not in bucket:
-            bucket[el.element_type] = el.value or ""
-
-    # Relation lookup for type resolution.
-    relation_ids = {p.relation_id for p in practices if p.relation_id}
-    rel_by_id: dict[str, Relation] = {}
-    if relation_ids:
-        rel_by_id = {
-            r.id: r for r in (await db.execute(
-                select(Relation).where(Relation.id.in_(relation_ids))
-            )).scalars().all()
-        }
-
-    composed = []
-    for p in practices:
-        els = els_by_practice.get(p.id, {})
-        rel_type = None
-        if p.relation_id:
-            rel = rel_by_id.get(p.relation_id)
-            if rel is not None:
-                rel_type = (
-                    rel.relation_type.value
-                    if hasattr(rel.relation_type, "value")
-                    else str(rel.relation_type)
-                )
-        form, ai = _dedup_form_ai(els)
-        # See composed-state-by-crop below for the rationale on
-        # `common_name` falling back to ITK_NAME/TITLE and `description`
-        # carrying INSTRUCTIONS text (2026-12-09 fix).
-        composed.append({
-            "practice_id": p.id,
-            "source": p.source,
-            "dedup_key": {
-                "common_name": (
-                    els.get("COMMON_NAME") or els.get("ITK_NAME") or ""
-                ),
-                "ai_concentration": ai,
-                "formulation_type": form,
-                "application_method": els.get("APPLICATION_METHOD") or "",
-                "description": els.get("INSTRUCTIONS") or "",
-            },
-            "relation_id": p.relation_id,
-            "relation_type": rel_type,
-        })
-    return {
-        "sp_rec_id": sp.id, "sp_status": sp.status,
-        "timeline_id": tl.id, "composed": composed,
-    }
-
-
 @router.get("/client/{client_id}/advisory-library/composed-state-by-crop")
 async def cp_composed_state_by_crop(
     client_id: str,
@@ -1255,26 +1107,26 @@ async def cp_get_library_for_crop(
         { crop: {cosh_id, name_en},
           problems: [{
             name,
-            timings: [{
-              timing,  # "0 to 5 days", etc.
-              practices: [{...the row...}]
-            }]
+            practices: [{...the row...}]
           }]
         }
 
+    2026-12-11 — Timing axis dropped. Library is now a read-only
+    reference (compose path removed, moved into the advisory
+    surfaces' in-Timeline "+ Add Practice" menu). With no compose
+    action, the (problem, timing) grouping was noise; practices are
+    now deduped across BOTH stage AND timing within each problem.
+
     2026-12-04: stage axis dropped per user call ("the moment the SE
-    sees multiple stages, he might panic"). Practices are deduped
-    across stages within each (problem, timing) bucket using the
-    same signature the composer uses. First-seen wins — SQL sorts
-    by stage life-cycle order (SEEDLING → VEGETATIVE → REPRODUCTIVE
-    via the _stage_rank CASE), so the earliest-stage row is kept as
-    the representative. Returns empty `problems` list if the crop
-    isn't published.
+    sees multiple stages, he might panic"). First-seen wins on
+    dedup — SQL sorts rows by stage life-cycle order (SEEDLING →
+    VEGETATIVE → REPRODUCTIVE), then by timing (ascending by first
+    numeric), so the earliest-stage + earliest-timing representative
+    is kept. Returns empty `problems` list if the crop isn't
+    published.
     """
     await _assert_can_view_client_advisory(db, current_user.id, client_id)
 
-    # Order rows by stage LIFE-CYCLE (not alphabetic) so first-seen
-    # dedup keeps the earliest-stage representative.
     _stage_rank = case(
         (SpecificProblemPractice.stage == "SEEDLING", 0),
         (SpecificProblemPractice.stage == "VEGETATIVE", 1),
@@ -1292,13 +1144,12 @@ async def cp_get_library_for_crop(
         )
     )).scalars().all()
 
-    # Resolve crop name.
     from app.services.i18n_cosh import resolve_names_by_cosh_id
     name_by_id = await resolve_names_by_cosh_id(db, [crop_cosh_id], "en")
 
-    # Dedup signature — must mirror sp_composer._dedup_sig so the
-    # browse view matches the composed SpRecommendation 1:1.
     def _sig(r: SpecificProblemPractice) -> tuple:
+        # Dedup signature — no timing component, so the same molecule
+        # recommended across multiple timings collapses to one row.
         return (
             (r.l2 or "").strip().lower(),
             (r.common_name_of_input or "").strip().lower(),
@@ -1308,81 +1159,31 @@ async def cp_get_library_for_crop(
             (r.general_information or "").strip().lower(),
         )
 
-    # Problem → Timing → list of deduped practice dicts.
     problems: dict = {}
     for r in rows:
         p = problems.setdefault(r.problem_name, {
-            "name": r.problem_name, "timings": {}, "_seen_sigs": {},
+            "name": r.problem_name, "practices": [], "_seen_sigs": set(),
         })
-        timing_key = r.timing or "(no timing)"
-        t = p["timings"].setdefault(timing_key, {"timing": timing_key, "practices": []})
-        # First-seen wins on dedup — identical practice from a later
-        # stage is skipped.
-        sig_key = (timing_key, _sig(r))
-        if sig_key in p["_seen_sigs"]:
+        sig = _sig(r)
+        if sig in p["_seen_sigs"]:
             continue
-        p["_seen_sigs"][sig_key] = True
-        t["practices"].append(_practice_out(r))
-
-    def _timing_sort_key(timing_name: str) -> tuple:
-        import re as _re
-        m = _re.match(r"\s*(\d+)", timing_name)
-        return (int(m.group(1)) if m else 10**6, timing_name)
-
-    def _flatten():
-        out = []
-        for p in problems.values():
-            timings_sorted = sorted(
-                p["timings"].values(),
-                key=lambda t: _timing_sort_key(t["timing"]),
-            )
-            out.append({"name": p["name"], "timings": timings_sorted})
-        return out
+        p["_seen_sigs"].add(sig)
+        p["practices"].append(_practice_out(r))
 
     return {
         "crop": {
             "cosh_id": crop_cosh_id,
             "name_en": name_by_id.get(crop_cosh_id) or crop_cosh_id,
         },
-        "problems": _flatten(),
+        "problems": [
+            {"name": p["name"], "practices": p["practices"]}
+            for p in problems.values()
+        ],
     }
 
 
 from pydantic import BaseModel
 
-
-class _ComposeTiming(BaseModel):
-    timing: str
-    practice_ids: list[str]
-
-
-class _ComposeStage(BaseModel):
-    stage: str
-    timings: list[_ComposeTiming]
-
-
-class _ComposeProblem(BaseModel):
-    problem_name: str
-    stages: list[_ComposeStage]
-
-
-class _ComposePayload(BaseModel):
-    crop_cosh_id: str
-    problems: list[_ComposeProblem]
-
-
-class _LabelClaimComposePayload(BaseModel):
-    crop_cosh_id: str
-    pest_cosh_id: str
-    timeline_band: str
-    # group_type is ignored by the frontend as of 2026-12-11 (OR/AND
-    # quick-compose buttons retired; SE builds Relations post-compose
-    # via the SpRec's own Relations modal, same pattern CCA uses).
-    # Kept here for backward compatibility with any stale client.
-    # Defaults to INDEPENDENT and treats OR/AND as INDEPENDENT
-    # internally; the Relations-modal path is strictly more capable.
-    group_type: str = "INDEPENDENT"
-    library_ids: list[str]
 
 
 class _LabelClaimToTimelineComposePayload(BaseModel):
@@ -1395,99 +1196,6 @@ class _LabelClaimToTimelineComposePayload(BaseModel):
     library_ids: list[str]
 
 
-@router.post("/client/{client_id}/advisory-library/compose", status_code=201)
-async def cp_compose_from_library(
-    client_id: str,
-    payload: _ComposePayload,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Write selected library practices into DRAFT SpRecommendations.
-
-    One SpRecommendation per problem that resolves against Cosh
-    `biological_names`. Problems that don't resolve are returned in
-    `unresolved_problems` so the UI can surface them — the write for
-    other problems still succeeds (partial success, not all-or-nothing,
-    because unresolved problems may be fixed by a Cosh update later
-    without the user needing to redo the whole selection).
-    """
-    # Edit-scope gate — same roles that can author SP today.
-    from app.modules.advisory.router import _assert_can_edit_client_advisory
-    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
-
-    # Resolve the crop name once for the problem-name lookup.
-    from app.services.i18n_cosh import resolve_names_by_cosh_id
-    name_by_id = await resolve_names_by_cosh_id(db, [payload.crop_cosh_id], "en")
-    crop_name_en = name_by_id.get(payload.crop_cosh_id)
-    if not crop_name_en:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "code": "crop_not_found",
-                "message": "Could not resolve the crop's English name from Cosh.",
-            },
-        )
-
-    result = await compose_recommendations_from_library(
-        db,
-        client_id=client_id,
-        crop_cosh_id=payload.crop_cosh_id,
-        crop_name_en=crop_name_en,
-        problems=[p.model_dump() for p in payload.problems],
-    )
-    await db.commit()
-    return result
-
-
-@router.post(
-    "/client/{client_id}/advisory-library/label-claim/compose",
-    status_code=201,
-)
-async def cp_compose_label_claim(
-    client_id: str,
-    payload: _LabelClaimComposePayload,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Compose picked CIBRC Label Claim rows into a DRAFT
-    SpRecommendation keyed on (client, crop, pest). Idempotent
-    find-or-create on the SpRec + Timeline; dedup check on picks
-    (same molecule+ai+formulation+method at the same timing is a
-    duplicate, soft-warn via response's `duplicates` array).
-
-    Payload:
-        {
-            crop_cosh_id, pest_cosh_id, timeline_band, group_type,
-            library_ids: [...]
-        }
-    Response: {sp_rec_id, timeline_id, composed: [], duplicates: [],
-               relation_type}
-    """
-    from app.modules.advisory.router import _assert_can_edit_client_advisory
-    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
-    # OR/AND quick-compose semantics retired 2026-12-11 (user call —
-    # SpRec Relations modal is strictly more capable + unifies the
-    # grouping mental model across CCA/CHA/QA). Legacy OR/AND payloads
-    # are silently promoted to INDEPENDENT; SE wires grouping after
-    # via the SpRec's `+ Add Relation` modal.
-    group_type = payload.group_type if payload.group_type == GROUP_INDEPENDENT else GROUP_INDEPENDENT
-    if not payload.library_ids:
-        raise HTTPException(
-            status_code=422,
-            detail={"code": "no_picks", "message": "At least one library_id is required."},
-        )
-
-    result = await compose_from_label_claim(
-        db,
-        client_id=client_id,
-        crop_cosh_id=payload.crop_cosh_id,
-        pest_cosh_id=payload.pest_cosh_id,
-        timeline_band=payload.timeline_band,
-        group_type=group_type,
-        library_ids=payload.library_ids,
-    )
-    await db.commit()
-    return result
 
 
 # ── LC → Timeline composer (2026-12-11) ──────────────────────────────
@@ -1512,14 +1220,33 @@ _CHEMISTRY_TO_L2 = {
 
 
 async def _compose_label_claim_to_timeline_core(
-    db: AsyncSession, *, timeline_id: str, library_ids: list[str],
+    db: AsyncSession, *,
+    client_id: str, timeline_id: str, library_ids: list[str],
 ) -> dict:
     """Parent-agnostic LC → Timeline composer. Caller validates
     parent ownership + Timeline-belongs-to-parent before calling.
+
+    2026-12-11 — Brand auto-attach ported from the old browse-flow
+    composer (`label_claim_composer.compose_from_label_claim`) so the
+    in-Timeline flow preserves the same brand resolution UX:
+      - exactly one brand matches → auto-attached (is_brand_locked
+        respects client.lock_recommended_brands for RECOMMENDED source)
+      - multiple brands → row surfaces in `needs_brand_choice` so the
+        frontend can prompt the SE to pick one
+      - zero matches → left unbranded, SE resolves later via the
+        practice's brand-chip UI
     """
     from app.modules.advisory.models import (
         Element as _Element,
         Practice as _Practice,
+    )
+    from app.modules.clients.models import Client as _Client
+    from app.services.own_brand_matcher import (
+        attach_brand_to_practice, match_brands_for_practice,
+    )
+    from app.services.upload_docs.sp_composer import (
+        _build_ai_lookup_for_common_names, _build_cosh_lookups,
+        _normalize_ai_text,
     )
     from collections import defaultdict
     from sqlalchemy import func as _func
@@ -1571,8 +1298,31 @@ async def _compose_label_claim_to_timeline_core(
         .where(_Practice.timeline_id == timeline_id)
     )).scalar() or 0
 
+    # Brand resolution prelude (ported from the old browse-flow
+    # composer). Built once per batch — ai_lookup is keyed on the
+    # distinct common_name_cosh_ids present in the picked LC rows,
+    # cosh_lookups carries formulation name → cosh_id. lock_recommended
+    # mirrors the client's toggle that decides whether RECOMMENDED-
+    # source brand attaches lock the practice.
+    cn_cosh_ids_for_ai: set[str] = set()
+    for lib in lib_rows:
+        if lib.common_name_cosh_id:
+            cn_cosh_ids_for_ai.add(lib.common_name_cosh_id)
+    chemistry_class = lib_rows[0].chemistry_class if lib_rows else "INSECTICIDE"
+    l2_type_for_batch = _CHEMISTRY_TO_L2.get(
+        chemistry_class, "CHEMICAL_PESTICIDES",
+    )
+    ai_lookup = await _build_ai_lookup_for_common_names(
+        db, cn_cosh_ids_for_ai, l2_type=l2_type_for_batch,
+    )
+    cosh_lookups = await _build_cosh_lookups(db)
+    lock_recommended = bool((await db.execute(
+        select(_Client.lock_recommended_brands).where(_Client.id == client_id)
+    )).scalar_one_or_none())
+
     composed: list[dict] = []
     duplicates: list[dict] = []
+    needs_brand_choice: list[dict] = []
 
     for lib_id in library_ids:
         lib = lib_by_id.get(lib_id)
@@ -1637,6 +1387,49 @@ async def _compose_label_claim_to_timeline_core(
         if lib.volume_per_plant_unit:
             _add_el("VOLUME_UNIT", lib.volume_per_plant_unit)
 
+        # Brand auto-attach — mirror of the old browse-flow composer.
+        cn_cosh_id = lib.common_name_cosh_id
+        ai_text = _normalize_ai_text(lib.ai_concentration)
+        form_text = (lib.formulation_type or "").strip().lower()
+        ai_cosh_id = (
+            ai_lookup.get((cn_cosh_id or "", ai_text))
+            if (cn_cosh_id and ai_text) else None
+        )
+        form_cosh_id = (
+            cosh_lookups.get("formulation", {}).get(form_text)
+            if form_text else None
+        )
+        brand_matches = await match_brands_for_practice(
+            db,
+            client_id=client_id,
+            l2_type=l2_type,
+            common_name_cosh_id=cn_cosh_id,
+            ai_cosh_id=ai_cosh_id,
+            formulation_cosh_id=form_cosh_id,
+        )
+        if len(brand_matches) == 1:
+            await attach_brand_to_practice(
+                db, practice=practice, brand=brand_matches[0],
+                lock_recommended=lock_recommended,
+            )
+        elif len(brand_matches) > 1:
+            needs_brand_choice.append({
+                "practice_id": practice.id,
+                "common_name": lib.common_name_of_input,
+                "ai_concentration": lib.ai_concentration,
+                "formulation_type": lib.formulation_type,
+                "options": [
+                    {
+                        "brand_cosh_id": m["brand_cosh_id"],
+                        "brand_name": m["brand_name"],
+                        "manufacturer_cosh_id": m["manufacturer_cosh_id"],
+                        "manufacturer_name": m["manufacturer_name"],
+                        "source": m.get("source", "OWN"),
+                    }
+                    for m in brand_matches
+                ],
+            })
+
         composed.append({
             "library_id": lib_id,
             "practice_id": practice.id,
@@ -1649,6 +1442,7 @@ async def _compose_label_claim_to_timeline_core(
         "timeline_id": timeline_id,
         "composed": composed,
         "duplicates": duplicates,
+        "needs_brand_choice": needs_brand_choice,
     }
 
 
@@ -1688,7 +1482,8 @@ async def cp_compose_label_claim_to_timeline(
             detail="Timeline not found or doesn't belong to this client's package.",
         )
     return await _compose_label_claim_to_timeline_core(
-        db, timeline_id=timeline_id, library_ids=payload.library_ids,
+        db, client_id=client_id, timeline_id=timeline_id,
+        library_ids=payload.library_ids,
     )
 
 
@@ -1730,7 +1525,8 @@ async def cp_compose_label_claim_to_sp_timeline(
             detail="Timeline not found or doesn't belong to this client's SpRec.",
         )
     return await _compose_label_claim_to_timeline_core(
-        db, timeline_id=timeline_id, library_ids=payload.library_ids,
+        db, client_id=client_id, timeline_id=timeline_id,
+        library_ids=payload.library_ids,
     )
 
 
@@ -1769,7 +1565,8 @@ async def cp_compose_label_claim_to_sr_timeline(
             detail="Timeline not found or doesn't belong to this client's Standard Response.",
         )
     return await _compose_label_claim_to_timeline_core(
-        db, timeline_id=timeline_id, library_ids=payload.library_ids,
+        db, client_id=client_id, timeline_id=timeline_id,
+        library_ids=payload.library_ids,
     )
 
 
