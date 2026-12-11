@@ -663,6 +663,41 @@ def _auto_correct_row(row: dict) -> tuple[dict, list[dict]]:
                 "reason": "Excel time-format workaround suffix.",
             })
 
+    # Fertilizer-formula wrap (user call 2026-12-11). Agri team writes
+    # bare "19:19:19" in the Common Name column; Cosh canonical is
+    # "N:P:K(19:19:19)". Also handles the 6-part variant Ca/Mg/S form:
+    # bare "00:00:00:00:04:00" → "N:P:K:Ca:Mg:S(00:00:00:00:04:00)".
+    # Scoped to L2='Chemical Fertilizers' so plain colon-separated
+    # strings in other L2s don't accidentally get wrapped. Integer
+    # parts zero-pad to 2 digits to match Cosh's rendering (decimals
+    # preserved as-is). Runs AFTER the suffix-strip so e.g. "19:19:19
+    # Fertilizer" first collapses to "19:19:19" then wraps. Multi-
+    # option "17:17:17 or 19:19:19" cells don't match the single-
+    # formula regex — they fall through to the Cosh match warning so
+    # the SE can resolve (row-expansion for 'or' cells is a separate
+    # future ask).
+    l2 = _trim(out.get(COL_L2))
+    cn = _trim(out.get(COL_COMMON_NAME))
+    if l2 == "Chemical Fertilizers" and cn:
+        m3 = _FERT_3PART_RE.match(cn)
+        m6 = _FERT_6PART_RE.match(cn)
+        if m6:
+            padded = ":".join(_pad_fert_num(p) for p in m6.groups())
+            canonical = f"N:P:K:Ca:Mg:S({padded})"
+        elif m3:
+            padded = ":".join(_pad_fert_num(p) for p in m3.groups())
+            canonical = f"N:P:K({padded})"
+        else:
+            canonical = None
+        if canonical and canonical != cn:
+            out[COL_COMMON_NAME] = canonical
+            fixes.append({
+                "field": COL_COMMON_NAME,
+                "rule": "wrap_fertilizer_formula",
+                "from": cn, "to": canonical,
+                "reason": "Bare N:P:K ratio wrapped to Cosh canonical.",
+            })
+
     # Common Name alias rename — agri-team conventions that differ
     # from the Cosh canonical. Grows as SE reports mismatches during
     # xlsx uploads. Lookup is lowercase + whitespace-collapsed.
@@ -679,6 +714,24 @@ def _auto_correct_row(row: dict) -> tuple[dict, list[dict]]:
             })
 
     return out, fixes
+
+
+# Fertilizer-formula patterns (module-level so we compile once).
+_FERT_3PART_RE = re.compile(r'^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$')
+_FERT_6PART_RE = re.compile(
+    r'^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?):(\d+(?:\.\d+)?):'
+    r'(\d+(?:\.\d+)?):(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$'
+)
+
+
+def _pad_fert_num(s: str) -> str:
+    """Zero-pad PURE INTEGERS to 2 digits; preserve decimals verbatim.
+    Cosh convention (verified from catalog): "19" → "19", "0" → "00",
+    "9" → "09", BUT "9.5" → "9.5" (no pad), "0.25" → "0.25" (no pad),
+    "17.5" → "17.5". Pads only when there's no decimal."""
+    if "." in s:
+        return s
+    return f"{int(s):02d}"
 
 
 # 2026-12-11 — agri-team → Cosh canonical for Common Name of Input.
