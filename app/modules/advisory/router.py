@@ -3003,7 +3003,12 @@ async def list_practices(
     practices = (await db.execute(
         select(Practice).where(Practice.timeline_id == timeline_id).order_by(Practice.display_order)
     )).scalars().all()
-    return await _attach_elements_with_labels(db, practices)
+    # 2026-12-11 — pass client_id so brand_image_url falls back to
+    # ClientBrandImage when the practice has is_brand_locked=True but
+    # no per-practice override. Mirror of the PWA's live-link.
+    return await _attach_elements_with_labels(
+        db, practices, client_id=client_id,
+    )
 
 
 @router.post("/client/{client_id}/timelines/{timeline_id}/practices", response_model=PracticeOut, status_code=201)
@@ -6389,6 +6394,7 @@ async def delete_global_timeline(
 
 async def _attach_elements_with_labels(
     db: AsyncSession, practices: list[Practice],
+    client_id: Optional[str] = None,
 ) -> list[dict]:
     """Bundle each Practice's element rows with rule-book labels +
     server-resolved English display values (Batch 32). One pass over
@@ -6397,6 +6403,17 @@ async def _attach_elements_with_labels(
     `display_value` priority:
       - cosh_ref: English name from CoshCoreItem.translations
       - value: passes through verbatim (free-text, numeric, etc.)
+
+    `brand_image_url` priority (2026-12-11 — ported from the PWA's
+    `_cluster_payload_for_sub` so the CA Portal previews the farmer-
+    side rendering 1:1):
+      1. Practice.brand_image_url (per-practice override)
+      2. ClientBrandImage.image_url (library default, when `client_id`
+         passed + the practice carries a BRAND_NAME element with a
+         resolved cosh_ref)
+      3. NULL
+    SA Portal callers pass `client_id=None` → fallback skipped (global
+    packages have no client scope).
     """
     from app.modules.advisory.models import Element
     from app.modules.sync.models import CoshCoreItem
@@ -6427,7 +6444,10 @@ async def _attach_elements_with_labels(
                 en_by_id[c.cosh_id] = en
 
     by_practice: dict[str, list[dict]] = {p.id: [] for p in practices}
+    brand_cosh_ref_by_practice: dict[str, str] = {}
     for e in elements:
+        if e.element_type == "BRAND_NAME" and e.cosh_ref and e.practice_id not in brand_cosh_ref_by_practice:
+            brand_cosh_ref_by_practice[e.practice_id] = e.cosh_ref
         if e.cosh_ref:
             display = en_by_id.get(e.cosh_ref) or e.cosh_ref
         else:
@@ -6446,22 +6466,47 @@ async def _attach_elements_with_labels(
             "display_order": e.display_order,
         })
 
+    # Live-link fallback: batch-lookup ClientBrandImage once for the
+    # set of brand_cosh_ids on locked-brand practices. Skipped when
+    # no client scope (SA Portal) or no locked practices.
+    client_brand_image_by_id: dict[str, str] = {}
+    if client_id:
+        locked_brand_ids = {
+            brand_cosh_ref_by_practice[p.id]
+            for p in practices
+            if p.is_brand_locked and p.id in brand_cosh_ref_by_practice
+        }
+        if locked_brand_ids:
+            from app.modules.clients.models import ClientBrandImage
+            cbi_rows = (await db.execute(
+                select(
+                    ClientBrandImage.brand_cosh_id,
+                    ClientBrandImage.image_url,
+                ).where(
+                    ClientBrandImage.client_id == client_id,
+                    ClientBrandImage.brand_cosh_id.in_(locked_brand_ids),
+                )
+            )).all()
+            for brand_id, url in cbi_rows:
+                client_brand_image_by_id[brand_id] = url
+
     out: list[dict] = []
     for p in practices:
+        # 2026-11-27 + 2026-12-11 — brand_image_url priority stack.
+        # #1 per-practice override (SA uploaded through the SpRec/
+        # Package editor), then #2 client_brand_images library default,
+        # then NULL. Mirror of the PWA's _cluster_payload_for_sub.
+        library_fallback = (
+            client_brand_image_by_id.get(brand_cosh_ref_by_practice.get(p.id, ""))
+            if p.is_brand_locked else None
+        )
         out.append({
             "id": p.id, "timeline_id": p.timeline_id,
             "l0_type": p.l0_type, "l1_type": p.l1_type, "l2_type": p.l2_type,
             "display_order": p.display_order,
             "is_special_input": p.is_special_input,
             "is_brand_locked": p.is_brand_locked,
-            # 2026-11-27 — Manually include brand_image_url in the
-            # dict. The response_model (PracticeWithElementsOut) was
-            # updated earlier the same day to carry this field, but
-            # this manual constructor is the source of truth —
-            # response_model only FILTERS keys, it doesn't add them.
-            # Without this line the CP package-editor loses the
-            # thumbnail on every page refresh.
-            "brand_image_url": p.brand_image_url,
+            "brand_image_url": p.brand_image_url or library_fallback,
             "relation_id": p.relation_id,
             "created_at": p.created_at,
             "elements": by_practice.get(p.id, []),
