@@ -1061,6 +1061,28 @@ _COSH_SPEC = [
 ]
 
 
+def _slash_alternates(entry: str) -> list[str]:
+    """2026-12-11 — expand a Cosh common_name entry that packs
+    alternatives on either side of ' / ' into its components. Cosh
+    convention: curators store aliases inline, e.g. "Vertilicillium
+    lecani / Lecanicillium lecanii" is ONE catalog row carrying two
+    valid names. The pest-token layer honours this via _SLASH_SPLIT_RE
+    already; the CN-L2 link check needs the same treatment or it
+    false-warns when the xlsx carries just one side of the slash.
+    Returns the alternatives in lowercase, trimmed, deduped.
+    """
+    parts = [p.strip().lower() for p in entry.split("/") if p.strip()]
+    # The original full form is also kept — some Cosh entries contain
+    # a literal "/" that isn't an alias separator (rare, defensive).
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in parts + [entry.strip().lower()]:
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
 def _cn_covered_by_variant(
     cn: str,
     ai: Optional[str],
@@ -1085,6 +1107,9 @@ def _cn_covered_by_variant(
     (cn='Azadirachtin', ai='99', formulation='SL') row (the latter
     stays an orphan + fires the warning so SE fixes it upstream).
 
+    Also honours Cosh slash-alternates (see `_slash_alternates`) —
+    each side of ' / ' in the allowed entry is a valid alias.
+
     Mirror of the compose-time resolver's variant-match strategy so
     the normaliser warning and the modal's dropdown agree 1:1.
     """
@@ -1092,18 +1117,18 @@ def _cn_covered_by_variant(
     ai_l = (ai or "").strip().lower()
     form_l = (formulation or "").strip().lower()
     for entry in allowed:
-        el = entry.lower()
-        if not el.startswith(cn_l + " "):
-            continue
-        tail = el[len(cn_l):]
-        # Row has no ai/formulation context → any variant starting
-        # with the bare cn counts as covered (the modal will populate
-        # the dropdown; SE picks).
-        if ai_l and not (ai_l in tail or f"{ai_l}%" in tail):
-            continue
-        if form_l and form_l not in tail:
-            continue
-        return True
+        for alt in _slash_alternates(entry):
+            if not alt.startswith(cn_l + " "):
+                continue
+            tail = alt[len(cn_l):]
+            # Row has no ai/formulation context → any variant starting
+            # with the bare cn counts as covered (the modal will populate
+            # the dropdown; SE picks).
+            if ai_l and not (ai_l in tail or f"{ai_l}%" in tail):
+                continue
+            if form_l and form_l not in tail:
+                continue
+            return True
     return False
 
 
@@ -1152,7 +1177,13 @@ def _check_cn_l2_linkage(
             # L2 isn't one we probe for CN linkage (Information/ITKs
             # fall through here — their CN validation is separate).
             continue
-        if cn.lower() in {a.lower() for a in allowed}:
+        # Flatten the allowed set with Cosh slash-alternates so entries
+        # like 'Vertilicillium lecani / Lecanicillium lecanii' match
+        # either side.
+        allowed_flat: set[str] = set()
+        for a in allowed:
+            allowed_flat.update(_slash_alternates(a))
+        if cn.lower() in allowed_flat:
             continue
         # Variant-match fallback for L2s like BOTANICAL_PESTICIDES.
         ai_val = _trim(row.get(COL_AI_CONC))
