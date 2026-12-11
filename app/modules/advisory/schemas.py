@@ -201,6 +201,24 @@ class TimelineUpdate(BaseModel):
     # Batch 28: SE toggles ACTIVE / INACTIVE. from_type stays immutable
     # — type-vs-package consistency is fixed at create time.
     status: Optional[str] = None
+    # 2026-12-11 — individual order edits via PATCH kept as a fallback
+    # path; the primary reorder UX is drag-and-drop via
+    # `/timelines/reorder` (which persists all siblings atomically).
+    display_order: Optional[int] = None
+
+
+class TimelineReorderIn(BaseModel):
+    """Batch reorder — accepts the full ordered list of timeline ids
+    for a parent. Server persists display_order = (index + 1) per
+    row. 1-based so the SE sees "1, 2, 3" if they ever look at the
+    DB directly, matches the historical Create-modal convention.
+
+    Not partial — the client sends every timeline id on the parent
+    (including INACTIVE ones, which share the ordering with ACTIVE).
+    Silently ignores unknown ids + ids that don't belong to this
+    parent, to make stale-client payloads safe.
+    """
+    timeline_ids: list[str]
 
 
 class TimelineOut(BaseModel):

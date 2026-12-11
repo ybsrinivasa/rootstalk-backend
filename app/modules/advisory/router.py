@@ -23,7 +23,7 @@ from app.modules.advisory.schemas import (
     PackagePushRequest, PVAssignmentIn,
     ParameterCreate, ParameterUpdate, VariableCreate, VariableUpdate, VariableOut,
     PackageVariableSet,
-    TimelineCreate, TimelineUpdate, TimelineOut,
+    TimelineCreate, TimelineUpdate, TimelineOut, TimelineReorderIn,
     PracticeCreate, PracticeOut, PracticeWithElementsOut,
     RelationCreate, ConditionalQuestionCreate, PracticeConditionalCreate, CQReplace,
     PGRecommendationCreate, PGRecommendationOut, PGRecommendationUpdate,
@@ -2824,6 +2824,50 @@ async def update_timeline(
     await db.commit()
     await db.refresh(tl)
     return tl
+
+
+@router.put(
+    "/client/{client_id}/packages/{package_id}/timelines/reorder",
+    response_model=list[TimelineOut],
+)
+async def reorder_timelines(
+    client_id: str, package_id: str,
+    body: TimelineReorderIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Drag-and-drop reorder (2026-12-11, user call). Client sends
+    the full ordered list of timeline ids for this package; server
+    persists display_order = index + 1 per row in one transaction.
+
+    Includes INACTIVE timelines — they share the ordering with
+    ACTIVE ones so the SE can position them wherever in the list
+    regardless of farmer-visibility. Unknown ids or ids that don't
+    belong to this package are silently ignored so a stale client
+    payload doesn't 422 (rare race: SE deletes timeline mid-drag).
+
+    Returns the updated list sorted by new display_order so the
+    client can refresh without a separate fetch.
+    """
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    await _get_package(db, package_id, client_id)
+    # Snapshot all timelines on this package so we can filter the
+    # incoming list without a per-id DB roundtrip.
+    rows = (await db.execute(
+        select(Timeline).where(Timeline.package_id == package_id)
+    )).scalars().all()
+    by_id = {t.id: t for t in rows}
+    for idx, tl_id in enumerate(body.timeline_ids):
+        tl = by_id.get(tl_id)
+        if tl is None:
+            # Stale client — skip silently per docstring.
+            continue
+        tl.display_order = idx + 1
+    await db.commit()
+    for t in rows:
+        await db.refresh(t)
+    rows.sort(key=lambda t: t.display_order)
+    return rows
 
 
 @router.delete("/client/{client_id}/packages/{package_id}/timelines/{timeline_id}", status_code=204)
