@@ -1767,13 +1767,16 @@ async def cp_compose_advisory_library_to_sp_timeline(
             l0_enum.value, l1_id, l2_id,
         )
 
-    # Pre-build l2_common_name_options + ai_lookup per distinct L2.
-    l2_common_name_options_by_l2: dict[str, list[dict]] = {}
-    for (_, _, l2_label), (_, _, l2_id) in resolved_triple.items():
-        if l2_id and l2_id not in l2_common_name_options_by_l2:
-            l2_common_name_options_by_l2[l2_id] = (
-                await _build_l2_common_name_lookup(db, l2_id)
-            )
+    # Pre-build the L2 → common-name options map. The builder takes a
+    # SET of l2_ids (NOT a single id — iterating a str yields chars
+    # and the output map ends up keyed on individual characters,
+    # which blows up in _resolve_common_name_for_l2 later).
+    distinct_l2_ids: set[str] = {
+        l2_id for _, _, l2_id in resolved_triple.values() if l2_id
+    }
+    l2_common_name_options_by_l2 = await _build_l2_common_name_lookup(
+        db, distinct_l2_ids,
+    )
 
     # Resolve common_name text → cosh_id for every row's common_name
     # (via cosh_lookups). Collect for ai_lookup build too.
