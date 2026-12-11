@@ -1735,46 +1735,6 @@ async def cp_compose_label_claim_to_sp_timeline(
 
 
 @router.post(
-    "/client/{client_id}/pg-recommendations/{pg_id}/timelines/{timeline_id}/label-claim/compose",
-    status_code=201,
-)
-async def cp_compose_label_claim_to_pg_timeline(
-    client_id: str, pg_id: str, timeline_id: str,
-    payload: _LabelClaimToTimelineComposePayload,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """CHA Problem-Group PGRec Timeline variant."""
-    from app.modules.advisory.router import _assert_can_edit_client_advisory
-    from app.modules.advisory.models import (
-        PGRecommendation as _PGRec, Timeline as _Timeline,
-    )
-    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
-    if not payload.library_ids:
-        raise HTTPException(
-            status_code=422,
-            detail={"code": "no_picks", "message": "At least one library_id is required."},
-        )
-    tl = (await db.execute(
-        select(_Timeline).join(
-            _PGRec, _PGRec.id == _Timeline.pg_recommendation_id,
-        ).where(
-            _Timeline.id == timeline_id,
-            _Timeline.pg_recommendation_id == pg_id,
-            _PGRec.client_id == client_id,
-        )
-    )).scalar_one_or_none()
-    if tl is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Timeline not found or doesn't belong to this client's PGRec.",
-        )
-    return await _compose_label_claim_to_timeline_core(
-        db, timeline_id=timeline_id, library_ids=payload.library_ids,
-    )
-
-
-@router.post(
     "/client/{client_id}/standard-responses/{sr_id}/timelines/{timeline_id}/label-claim/compose",
     status_code=201,
 )

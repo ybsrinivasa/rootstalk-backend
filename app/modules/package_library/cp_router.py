@@ -397,73 +397,9 @@ async def cp_compose_from_package_library(
     )
 
 
-# ── 2026-12-11 — CHA SP / CHA PG / QA SR parent-surface variants ─────
-
-@router.post(
-    "/client/{client_id}/sp-recommendations/{sp_id}/timelines/{timeline_id}/package-library/compose",
-    response_model=ComposeResult, status_code=201,
-)
-async def cp_compose_from_package_library_sp(
-    client_id: str, sp_id: str, timeline_id: str,
-    body: ComposeIn,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """CHA Specific-Problem SpRec Timeline variant."""
-    await _assert_edit(db, current_user.id, client_id)
-    from app.modules.advisory.models import SPRecommendation
-    tl = (await db.execute(
-        select(Timeline).join(
-            SPRecommendation, SPRecommendation.id == Timeline.sp_recommendation_id,
-        ).where(
-            Timeline.id == timeline_id,
-            Timeline.sp_recommendation_id == sp_id,
-            SPRecommendation.client_id == client_id,
-        )
-    )).scalar_one_or_none()
-    if tl is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Timeline not found or doesn't belong to this client's SpRec.",
-        )
-    return await _compose_package_library_core(
-        db, timeline_id=timeline_id,
-        library_practice_ids=body.library_practice_ids,
-    )
-
-
-@router.post(
-    "/client/{client_id}/pg-recommendations/{pg_id}/timelines/{timeline_id}/package-library/compose",
-    response_model=ComposeResult, status_code=201,
-)
-async def cp_compose_from_package_library_pg(
-    client_id: str, pg_id: str, timeline_id: str,
-    body: ComposeIn,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """CHA Problem-Group PGRec Timeline variant."""
-    await _assert_edit(db, current_user.id, client_id)
-    from app.modules.advisory.models import PGRecommendation
-    tl = (await db.execute(
-        select(Timeline).join(
-            PGRecommendation, PGRecommendation.id == Timeline.pg_recommendation_id,
-        ).where(
-            Timeline.id == timeline_id,
-            Timeline.pg_recommendation_id == pg_id,
-            PGRecommendation.client_id == client_id,
-        )
-    )).scalar_one_or_none()
-    if tl is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Timeline not found or doesn't belong to this client's PGRec.",
-        )
-    return await _compose_package_library_core(
-        db, timeline_id=timeline_id,
-        library_practice_ids=body.library_practice_ids,
-    )
-
+# ── 2026-12-11 — QA SR parent-surface variant ────────────────────────
+# CHA SpRec + PGRec intentionally NOT wired: CHA is problem-scoped,
+# Package Library is crop-scoped CCA content. User call 2026-12-11.
 
 @router.post(
     "/client/{client_id}/standard-responses/{sr_id}/timelines/{timeline_id}/package-library/compose",
