@@ -1570,6 +1570,353 @@ async def cp_compose_label_claim_to_sr_timeline(
     )
 
 
+# ── CHA Advisory Library → SpRec Timeline composer (2026-12-11 PM) ───
+#
+# Restoring an in-Timeline route to the SA Advisory Library (CHA
+# content) now that the Timeline-band brittleness is gone. The old
+# browse-flow compose at `/advisory-library/compose` resolved
+# destinations via (crop, pest, timeline_band) — unreliable once SEs
+# renamed Timelines. The new route operates on real Timeline IDs:
+# the SE stands in a SpRec Timeline, picks library practices via the
+# "+ Add Practice → Add from Library" menu item, and the modal
+# already knows which (crop, pest, Timeline) to compose into.
+#
+# Payload: {library_practice_ids: [...]} — the SpecificProblemPractice
+# ids the SE picked. Caller validates these are for the SpRec's crop
+# before offering them; server re-validates belt-and-suspenders.
+# Response mirrors the Package Library composer shape:
+#   {composed, duplicates, needs_brand_choice, timeline_id}
+
+
+class _AdvisoryLibraryToTimelineComposePayload(BaseModel):
+    """CHA Advisory Library → SpRec Timeline (2026-12-11). Destination
+    Timeline is given via the URL path; payload carries the picked
+    SpecificProblemPractice ids. No group_type — SpRec Timeline
+    practices are composed as standalone; SE wires Relations after via
+    the Timeline's own `+ Add Relation` modal (unified grouping model
+    with CCA/QA, per 2026-12-11 retirement of OR/AND quick-compose).
+    """
+    library_practice_ids: list[str]
+
+
+@router.post(
+    "/client/{client_id}/sp-recommendations/{sp_id}/timelines/{timeline_id}/advisory-library/compose",
+    status_code=201,
+)
+async def cp_compose_advisory_library_to_sp_timeline(
+    client_id: str, sp_id: str, timeline_id: str,
+    payload: _AdvisoryLibraryToTimelineComposePayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Compose picked SA Advisory Library practices as standalone
+    Practices on the chosen SpRec Timeline.
+
+    Caller (CA Portal in-Timeline picker) already filtered by crop +
+    problem; server re-validates each library row belongs to the
+    SpRec's crop. Rows for a different crop are silently dropped
+    (reported as a count in the response later if we need it; for
+    now the row just doesn't compose — mirror of how LC-row-not-
+    found is handled).
+
+    Brand auto-attach + needs_brand_choice applied to Input practices
+    whose common_name_cosh_id resolves — same shape the LC composer
+    uses. Non-Input / GI practices just compose without brand step.
+
+    Dedup against the destination Timeline's existing Practices via
+    the same (l0_lower, common_name_lower, dosage, dosage_unit_lower)
+    signature the Package Library + LC composers use.
+    """
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.advisory.models import (
+        Element as _Element, Practice as _Practice, PracticeL0,
+        SPRecommendation as _SPRec, Timeline as _Timeline,
+    )
+    from app.modules.clients.models import Client as _Client
+    from app.services.own_brand_matcher import (
+        attach_brand_to_practice, match_brands_for_practice,
+    )
+    from app.services.upload_docs.sp_composer import (
+        _build_ai_lookup_for_common_names, _build_cosh_lookups,
+        _build_l2_common_name_lookup, _make_elements_for_practice,
+        _normalize_ai_text, _resolve_l1_l2,
+    )
+    from collections import defaultdict
+    from sqlalchemy import func as _func
+
+    # library-row L0 text ("Input", "Non-Input", "General Information")
+    # → PracticeL0 enum so _resolve_l1_l2 can scope L1/L2 candidates.
+    _L0_TEXT_MAP = {
+        "input": PracticeL0.INPUT,
+        "non-input": PracticeL0.NON_INPUT,
+        "general information": PracticeL0.INSTRUCTION,
+        "media": PracticeL0.MEDIA,
+    }
+
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    if not payload.library_practice_ids:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "no_picks", "message": "At least one library_practice_id is required."},
+        )
+
+    # Validate SpRec ownership + fetch crop for row-level filtering.
+    sp = (await db.execute(
+        select(_SPRec).where(
+            _SPRec.id == sp_id,
+            _SPRec.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if sp is None:
+        raise HTTPException(
+            status_code=404,
+            detail="SpRec not found or doesn't belong to this client.",
+        )
+    # Validate Timeline belongs to the SpRec.
+    tl = (await db.execute(
+        select(_Timeline).where(
+            _Timeline.id == timeline_id,
+            _Timeline.sp_recommendation_id == sp_id,
+        )
+    )).scalar_one_or_none()
+    if tl is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Timeline not found on this SpRec.",
+        )
+
+    # Pull library rows — scope to the SpRec's crop so a stray id from
+    # another tab/crop can't sneak in.
+    lib_rows = (await db.execute(
+        select(SpecificProblemPractice).where(
+            SpecificProblemPractice.id.in_(payload.library_practice_ids),
+            SpecificProblemPractice.crop_cosh_id == sp.crop_cosh_id,
+        )
+    )).scalars().all()
+    lib_by_id = {r.id: r for r in lib_rows}
+
+    # Build the dedup map for the destination Timeline.
+    existing_prs = (await db.execute(
+        select(_Practice).where(_Practice.timeline_id == timeline_id)
+    )).scalars().all()
+    existing_pr_ids = [p.id for p in existing_prs]
+    existing_els = (await db.execute(
+        select(_Element).where(_Element.practice_id.in_(existing_pr_ids))
+    )).scalars().all() if existing_pr_ids else []
+    by_prac: dict[str, dict[str, str]] = defaultdict(dict)
+    for e in existing_els:
+        bucket = by_prac[e.practice_id]
+        if e.element_type not in bucket:
+            bucket[e.element_type] = e.value or ""
+
+    def _dedup_key_from_existing(p) -> tuple:
+        pe = by_prac.get(p.id, {})
+        return (
+            (p.l0_type or "").strip().lower(),
+            (pe.get("COMMON_NAME") or pe.get("ITK_NAME") or "").strip().lower(),
+            (pe.get("DOSAGE") or "").strip(),
+            (pe.get("DOSAGE_UNIT") or "").strip().lower(),
+            (pe.get("INSTRUCTIONS") or "").strip().lower(),
+        )
+
+    existing_keys: dict[tuple, str] = {}
+    for p in existing_prs:
+        k = _dedup_key_from_existing(p)
+        if k not in existing_keys:
+            existing_keys[k] = p.id
+
+    def _dedup_key_from_lib(lib: SpecificProblemPractice) -> tuple:
+        return (
+            (lib.l0 or "").strip().lower(),
+            (lib.common_name_of_input or "").strip().lower(),
+            (lib.dosage_qty or "").strip(),
+            (lib.dosage_unit or "").strip().lower(),
+            (lib.general_information or lib.instructions or "").strip().lower(),
+        )
+
+    # Build name→cosh lookups once per compose for element resolution.
+    cn_cosh_ids_for_ai: set[str] = set()
+    # SpecificProblemPractice doesn't carry common_name_cosh_id as a
+    # column — it stores the TEXT name, and Element resolution happens
+    # in _make_elements_for_practice via cosh_lookups. For brand attach
+    # we need the cosh_id upfront: look it up per-row below.
+    cosh_lookups = await _build_cosh_lookups(db)
+
+    # Resolve L0/L1/L2 ids per distinct triple via sp_composer's
+    # TAXONOMY-backed resolver (sync). Cache so we don't repeat work
+    # for library rows sharing the same taxonomy triple.
+    triples: set[tuple[str, str, str]] = set()
+    for lib in lib_rows:
+        triples.add((
+            (lib.l0 or "").strip(),
+            (lib.l1 or "").strip(),
+            (lib.l2 or "").strip(),
+        ))
+
+    resolved_triple: dict[tuple[str, str, str], tuple[Optional[str], Optional[str], Optional[str]]] = {}
+    for l0_text, l1_label, l2_label in triples:
+        l0_enum = _L0_TEXT_MAP.get(l0_text.lower())
+        if l0_enum is None:
+            resolved_triple[(l0_text, l1_label, l2_label)] = (None, None, None)
+            continue
+        try:
+            l1_id, l2_id = _resolve_l1_l2(l0_enum, l1_label, l2_label)
+        except Exception:
+            l1_id, l2_id = None, None
+        resolved_triple[(l0_text, l1_label, l2_label)] = (
+            l0_enum.value, l1_id, l2_id,
+        )
+
+    # Pre-build l2_common_name_options + ai_lookup per distinct L2.
+    l2_common_name_options_by_l2: dict[str, list[dict]] = {}
+    for (_, _, l2_label), (_, _, l2_id) in resolved_triple.items():
+        if l2_id and l2_id not in l2_common_name_options_by_l2:
+            l2_common_name_options_by_l2[l2_id] = (
+                await _build_l2_common_name_lookup(db, l2_id)
+            )
+
+    # Resolve common_name text → cosh_id for every row's common_name
+    # (via cosh_lookups). Collect for ai_lookup build too.
+    cn_text_to_cosh: dict[str, str] = {}
+    for lib in lib_rows:
+        text = (lib.common_name_of_input or "").strip().lower()
+        if not text:
+            continue
+        cn_id = cosh_lookups.get("common_name", {}).get(text)
+        if cn_id:
+            cn_text_to_cosh[text] = cn_id
+            cn_cosh_ids_for_ai.add(cn_id)
+
+    # Per-L2 ai_lookup — union across all l2s in the batch.
+    ai_lookup: dict[tuple[str, str], str] = {}
+    for _, _, l2_id in resolved_triple.values():
+        if not l2_id:
+            continue
+        ai_lookup.update(await _build_ai_lookup_for_common_names(
+            db, cn_cosh_ids_for_ai, l2_type=l2_id,
+        ))
+
+    lock_recommended = bool((await db.execute(
+        select(_Client.lock_recommended_brands).where(_Client.id == client_id)
+    )).scalar_one_or_none())
+
+    # Materialise destination Practices.
+    next_order = (await db.execute(
+        select(_func.coalesce(_func.max(_Practice.display_order), 0))
+        .where(_Practice.timeline_id == timeline_id)
+    )).scalar() or 0
+
+    composed: list[dict] = []
+    duplicates: list[dict] = []
+    needs_brand_choice: list[dict] = []
+
+    for lib_id in payload.library_practice_ids:
+        lib = lib_by_id.get(lib_id)
+        if lib is None:
+            continue
+        key = _dedup_key_from_lib(lib)
+        if key in existing_keys:
+            duplicates.append({
+                "library_id": lib_id,
+                "common_name": lib.common_name_of_input
+                    or lib.general_information
+                    or "(blank)",
+                "existing_practice_id": existing_keys[key],
+            })
+            continue
+        next_order += 1
+        triple_key = (
+            (lib.l0 or "").strip(),
+            (lib.l1 or "").strip(),
+            (lib.l2 or "").strip(),
+        )
+        l0_id, l1_id, l2_id = resolved_triple.get(
+            triple_key, (None, None, None),
+        )
+
+        practice = _Practice(
+            timeline_id=timeline_id,
+            l0_type=l0_id or lib.l0,
+            l1_type=l1_id or lib.l1,
+            l2_type=l2_id or lib.l2,
+            display_order=next_order,
+            source="ADVISORY_LIBRARY",
+        )
+        db.add(practice)
+        await db.flush()
+
+        # Elements via the existing library-row → Element builder.
+        l2_cn_opts = l2_common_name_options_by_l2.get(l2_id or "", [])
+        new_els = _make_elements_for_practice(
+            lib, l2_id, cosh_lookups, ai_lookup, l2_cn_opts,
+        )
+        for el in new_els:
+            el.practice_id = practice.id
+            db.add(el)
+
+        # Brand auto-attach for Input rows with a resolvable common_name.
+        cn_text = (lib.common_name_of_input or "").strip().lower()
+        cn_cosh_id = cn_text_to_cosh.get(cn_text) if cn_text else None
+        if cn_cosh_id and l2_id:
+            ai_text = _normalize_ai_text(lib.ai_concentration)
+            form_text = (lib.formulation_type or "").strip().lower()
+            ai_cosh_id = (
+                ai_lookup.get((cn_cosh_id, ai_text))
+                if ai_text else None
+            )
+            form_cosh_id = (
+                cosh_lookups.get("formulation", {}).get(form_text)
+                if form_text else None
+            )
+            brand_matches = await match_brands_for_practice(
+                db,
+                client_id=client_id,
+                l2_type=l2_id,
+                common_name_cosh_id=cn_cosh_id,
+                ai_cosh_id=ai_cosh_id,
+                formulation_cosh_id=form_cosh_id,
+            )
+            if len(brand_matches) == 1:
+                await attach_brand_to_practice(
+                    db, practice=practice, brand=brand_matches[0],
+                    lock_recommended=lock_recommended,
+                )
+            elif len(brand_matches) > 1:
+                needs_brand_choice.append({
+                    "practice_id": practice.id,
+                    "common_name": lib.common_name_of_input,
+                    "ai_concentration": lib.ai_concentration,
+                    "formulation_type": lib.formulation_type,
+                    "options": [
+                        {
+                            "brand_cosh_id": m["brand_cosh_id"],
+                            "brand_name": m["brand_name"],
+                            "manufacturer_cosh_id": m["manufacturer_cosh_id"],
+                            "manufacturer_name": m["manufacturer_name"],
+                            "source": m.get("source", "OWN"),
+                        }
+                        for m in brand_matches
+                    ],
+                })
+
+        composed.append({
+            "library_id": lib_id,
+            "practice_id": practice.id,
+            "common_name": lib.common_name_of_input
+                or lib.general_information
+                or "(blank)",
+        })
+        existing_keys[key] = practice.id
+
+    await db.commit()
+    return {
+        "timeline_id": timeline_id,
+        "composed": composed,
+        "duplicates": duplicates,
+        "needs_brand_choice": needs_brand_choice,
+    }
+
+
 def _practice_out(r: SpecificProblemPractice) -> dict:
     return {
         "id": r.id,
