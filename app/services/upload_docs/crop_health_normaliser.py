@@ -766,6 +766,13 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     "spodolure pheromone traps": "Spodoptera litura pheromone trap",
     "spodolure pheromore trap": "Spodoptera litura pheromone trap",
     "spodolure pheromore traps": "Spodoptera litura pheromone trap",
+    # User call 2026-12-11. "IIHR Arka" is a brand-name prefix
+    # (IIHR = Indian Institute of Horticultural Research; Arka is
+    # IIHR's product line). Cosh canonical is the bare "Vegetable
+    # Special". Cover both the with-Arka form the user mentioned and
+    # the without-Arka form v15 actually carries.
+    "iihr arka vegetable special": "Vegetable Special",
+    "iihr vegetable special": "Vegetable Special",
 }
 
 
