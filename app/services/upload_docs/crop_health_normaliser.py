@@ -663,7 +663,40 @@ def _auto_correct_row(row: dict) -> tuple[dict, list[dict]]:
                 "reason": "Excel time-format workaround suffix.",
             })
 
+    # Common Name alias rename — agri-team conventions that differ
+    # from the Cosh canonical. Grows as SE reports mismatches during
+    # xlsx uploads. Lookup is lowercase + whitespace-collapsed.
+    cn = _trim(out.get(COL_COMMON_NAME))
+    if cn:
+        canonical = _COMMON_NAME_ALIASES.get(_cn_alias_key(cn))
+        if canonical and canonical != cn:
+            out[COL_COMMON_NAME] = canonical
+            fixes.append({
+                "field": COL_COMMON_NAME,
+                "rule": "cn_alias",
+                "from": cn, "to": canonical,
+                "reason": "Agri-team name mapped to Cosh canonical.",
+            })
+
     return out, fixes
+
+
+# 2026-12-11 — agri-team → Cosh canonical for Common Name of Input.
+# Keys are lowercase, whitespace-collapsed. Values are the exact
+# Cosh canonical (case + spacing preserved for the normalised xlsx +
+# downstream Cosh match). Extend as SE reports more mismatches.
+def _cn_alias_key(s: str) -> str:
+    """Lookup key — lowercase + collapse any run of whitespace to
+    a single space. Keeps the alias dict tolerant to typing drift."""
+    return re.sub(r"\s+", " ", s.strip().lower())
+
+
+_COMMON_NAME_ALIASES: dict[str, str] = {
+    # User call 2026-12-11 (staging, Tomato v15 upload). Cosh's
+    # canonical for soap-based neem is "Neem based Insecticidal Soap";
+    # agri team writes "Neem soap solution".
+    "neem soap solution": "Neem based Insecticidal Soap",
+}
 
 
 def _truncate(s: str, n: int = 60) -> str:
