@@ -218,6 +218,17 @@ class PackageCropPractice(Base):
     frequency_days: Mapped[Optional[int]] = mapped_column(
         Integer, nullable=True,
     )
+    # 2026-12-11 — curator-to-SE guidance note. SA/CM writes it on the
+    # library row so the CA SE browsing the Package Library (CA Portal
+    # `/advisory-library` + in-Timeline `Add from Package Library`
+    # modal) sees contextual hints like "goes well for Shiraz" or
+    # "for wine-making varieties". Library-only — NOT copied to the
+    # composed Practice at compose time; stays on the library row so
+    # edits propagate to future compose ops.
+    curator_note: Mapped[Optional[str]] = mapped_column(
+        Text, nullable=True,
+    )
+
     # 2026-12-10 PM — Draft/Active lifecycle. New rows default DRAFT.
     # CP picker filters to ACTIVE only via the cp_router.
     status: Mapped[PackagePracticeStatus] = mapped_column(

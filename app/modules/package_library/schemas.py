@@ -130,6 +130,12 @@ class PracticePatchIn(BaseModel):
 
     elements: Optional[list[ElementIn]] = None
 
+    # 2026-12-11 — SA/CM-authored curator note for the CA SE. Set
+    # OUTSIDE the practice modal via an inline textarea on the SA
+    # Portal list — the modal never sends this field, keeps its
+    # shape clean across pipes. Nullable; ~500-char soft cap in UI.
+    curator_note: Optional[str] = Field(None, max_length=2000)
+
 
 class ElementOut(BaseModel):
     """One element in a practice read response. Same shape as the
@@ -168,6 +174,10 @@ class PracticeOut(BaseModel):
     application_method: Optional[str] = None
     general_information: Optional[str] = None
     instructions: Optional[str] = None
+
+    # 2026-12-11 — SA/CM → CA SE guidance; library-only. See model
+    # docstring for rationale.
+    curator_note: Optional[str] = None
 
     elements: list[ElementOut] = Field(default_factory=list)
 

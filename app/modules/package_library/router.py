@@ -564,6 +564,7 @@ def _practice_to_out(row: PackageCropPractice) -> PracticeOut:
         application_method=row.application_method,
         general_information=row.general_information,
         instructions=row.instructions,
+        curator_note=row.curator_note,
         elements=elements_list,
         created_by=row.created_by,
         created_at=row.created_at,

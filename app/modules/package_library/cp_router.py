@@ -146,6 +146,9 @@ async def cp_get_package_library_for_crop(
             "application_method": p.application_method,
             "general_information": p.general_information,
             "instructions": p.instructions,
+            # 2026-12-11 — CM-authored SE-facing note; library-only,
+            # doesn't travel to the composed Practice.
+            "curator_note": p.curator_note,
         }
 
     def build(cat: PackageCategory) -> Optional[dict]:
