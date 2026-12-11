@@ -1061,6 +1061,52 @@ _COSH_SPEC = [
 ]
 
 
+def _cn_covered_by_variant(
+    cn: str,
+    ai: Optional[str],
+    formulation: Optional[str],
+    allowed: set[str],
+) -> bool:
+    """2026-12-11 — companion to the bare-name check. Some L2s
+    (BOTANICAL_PESTICIDES, MICROBIAL_PESTICIDES) carry only DECORATED
+    variants in Cosh ('Azadirachtin 1% EC', 'Azadirachtin 0.03% EC')
+    rather than the bare common_name. The bare name 'Azadirachtin' is
+    what the agri team writes in the xlsx; the ai + formulation live
+    in their own columns. Without this companion, every Azadirachtin
+    row fires a false-positive 'not linked' warning even though both
+    variants ARE linked to Botanical Pesticides and the compose-time
+    resolver (sp_composer._resolve_common_name_for_l2) picks the
+    right one.
+
+    Returns True when an allowed entry case-insensitively starts with
+    `cn + ' '`. When the row carries ai or formulation values, also
+    require those appear in the tail — so 'Azadirachtin 1% EC' matches
+    an (cn='Azadirachtin', ai='1', formulation='EC') row but not an
+    (cn='Azadirachtin', ai='99', formulation='SL') row (the latter
+    stays an orphan + fires the warning so SE fixes it upstream).
+
+    Mirror of the compose-time resolver's variant-match strategy so
+    the normaliser warning and the modal's dropdown agree 1:1.
+    """
+    cn_l = cn.strip().lower()
+    ai_l = (ai or "").strip().lower()
+    form_l = (formulation or "").strip().lower()
+    for entry in allowed:
+        el = entry.lower()
+        if not el.startswith(cn_l + " "):
+            continue
+        tail = el[len(cn_l):]
+        # Row has no ai/formulation context → any variant starting
+        # with the bare cn counts as covered (the modal will populate
+        # the dropdown; SE picks).
+        if ai_l and not (ai_l in tail or f"{ai_l}%" in tail):
+            continue
+        if form_l and form_l not in tail:
+            continue
+        return True
+    return False
+
+
 def _check_cn_l2_linkage(
     processed: list[dict], warnings: list[dict],
     cn_by_l2: dict[str, set[str]],
@@ -1073,6 +1119,12 @@ def _check_cn_l2_linkage(
     is the specific failure mode that leaves the practice-edit modal's
     Common Name dropdown blank — unusable library row. User call
     2026-12-09.
+
+    2026-12-11 — bare-name check widened to also accept the
+    'decorated variant' pattern (see `_cn_covered_by_variant`). Fixes
+    false-positives on Azadirachtin / other variant-only molecules
+    where the bare name isn't a Cosh entry but variant entries like
+    'Azadirachtin 1% EC' are linked to the L2.
 
     Only runs on L0=Input rows. Non-Input/ITKs rows pull from the
     `itk_data` catalog, not an L2-scoped CN list; General Information
@@ -1101,6 +1153,11 @@ def _check_cn_l2_linkage(
             # fall through here — their CN validation is separate).
             continue
         if cn.lower() in {a.lower() for a in allowed}:
+            continue
+        # Variant-match fallback for L2s like BOTANICAL_PESTICIDES.
+        ai_val = _trim(row.get(COL_AI_CONC))
+        form_val = _trim(row.get(COL_FORMULATION))
+        if _cn_covered_by_variant(cn, ai_val, form_val, allowed):
             continue
         key = (l2, cn)
         if key in emitted:
