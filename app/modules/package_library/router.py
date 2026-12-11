@@ -1,7 +1,14 @@
 """SA Portal — Package Advisory Library taxonomy CRUD (chunk 2).
 
-Role gating (per settled design 2026-12-10):
-  * All endpoints in this file are SA-only. CM cannot touch taxonomy.
+Role gating (per settled design 2026-12-10, revised 2026-12-11):
+  * Taxonomy WRITE endpoints (POST/PATCH/DELETE) are SA-only. CM
+    cannot touch the taxonomy itself.
+  * Taxonomy READ (`GET /sa/package-categories/tree`) is SA-or-CM
+    because CM needs the tree to pick a destination category when
+    authoring a Practice. 2026-12-11 fix after CM report that the
+    crops dropdown went empty on the Practices page — the page
+    fetches crops + tree in Promise.all, so the tree 403 was
+    cascading to empty crops.
   * Practice CRUD (chunk 3, separate endpoint set) is SA-or-CM.
 
 Depth cap: 3 levels (top / sub / sub-sub). Enforced on create.
@@ -224,8 +231,13 @@ async def get_category_tree(
     Used by the SA Portal taxonomy management UI AND the eventual CP
     picker (same endpoint — the CP consumer can ignore the counts +
     just render the tree).
+
+    2026-12-11 — read is SA-or-CM. CM needs the tree to pick a
+    destination category on the Practices page; without it, the
+    Practices page's Promise.all failed and the crops dropdown
+    rendered empty.
     """
-    _require_sa(current_user)
+    _require_sa_or_cm(current_user)
     rows = (await db.execute(
         select(PackageCategory).order_by(
             PackageCategory.display_order, PackageCategory.name,
