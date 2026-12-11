@@ -1490,78 +1490,47 @@ async def cp_compose_label_claim(
     return result
 
 
-# ── LC → CCA Timeline composer (2026-12-11) ──────────────────────────
+# ── LC → Timeline composer (2026-12-11) ──────────────────────────────
+#
+# Parent-agnostic core composer + one thin endpoint per Timeline parent
+# surface (CCA Package / CHA SpRec / CHA PGRec / QA Standard Response).
+# The composer itself reads only `timeline_id` because Timeline is a
+# single table keyed to its parent via one of 4 nullable FK columns
+# (package_id / sp_recommendation_id / pg_recommendation_id /
+# standard_response_id — exactly one set per row per advisory/models.py
+# docstring). Each endpoint validates its parent's ownership then
+# delegates. Extracted from the original CCA endpoint 2026-12-11.
 
-@router.post(
-    "/client/{client_id}/packages/{package_id}/timelines/{timeline_id}/label-claim/compose",
-    status_code=201,
-)
-async def cp_compose_label_claim_to_timeline(
-    client_id: str, package_id: str, timeline_id: str,
-    payload: _LabelClaimToTimelineComposePayload,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Compose picked CIBRC Label Claim rows as standalone Practices
-    on the chosen CCA Package Timeline. Mirror of
-    `package_library.cp_router.cp_compose_from_package_library` but
-    reads from `cibrc_label_claim_practice` instead of
-    `sa_package_crop_practice`.
+# Chemistry class → L2 enum mapping (module-level per the 2026-12-11
+# LC → CCA memo rule).
+_CHEMISTRY_TO_L2 = {
+    "INSECTICIDE": "CHEMICAL_PESTICIDES",
+    "FUNGICIDE": "CHEMICAL_PESTICIDES",
+    "HERBICIDE": "CHEMICAL_HERBICIDES",
+    "ACARICIDE": "CHEMICAL_PESTICIDES",
+}
 
-    Shape: each LC row becomes one Practice with L0=INPUT, L1=PESTICIDE,
-    L2=CHEMICAL_PESTICIDES (chemistry_class=INSECTICIDE today; future
-    chemistry classes extend the L2 mapping). Elements materialised:
-    COMMON_NAME (cosh_ref preserved from CIBRC's resolver),
-    AI_CONCENTRATION, FORMULATION, DOSAGE (formulation_dosage —
-    farmer's product dose, not a.i. dosage per the 2026-12-10 Dazomet
-    column-semantics clarification), DOSAGE_UNIT, APPLICATION_METHOD,
-    WAITING_PERIOD, and VOLUME_PER_PLANT + VOLUME_UNIT when the CIBRC
-    row carries plant-wise dosing.
 
-    Dedup by (L0, COMMON_NAME lower, DOSAGE, DOSAGE_UNIT lower) signature
-    against existing Timeline practices — same pattern Package Library
-    composer uses. Duplicates returned in `duplicates` with the existing
-    practice id so the UI can tell the SE which collided.
-
-    Practice.source='LABEL_CLAIM' on the destination so the existing
-    STALE_BRAND / PICK_BRAND / Pest/Crop Label Claim chip logic on the
-    Timeline view keeps working.
+async def _compose_label_claim_to_timeline_core(
+    db: AsyncSession, *, timeline_id: str, library_ids: list[str],
+) -> dict:
+    """Parent-agnostic LC → Timeline composer. Caller validates
+    parent ownership + Timeline-belongs-to-parent before calling.
     """
-    from app.modules.advisory.router import _assert_can_edit_client_advisory
     from app.modules.advisory.models import (
-        Element as _Element, Package as _Package,
-        Practice as _Practice, Timeline as _Timeline,
+        Element as _Element,
+        Practice as _Practice,
     )
-    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
-    if not payload.library_ids:
-        raise HTTPException(
-            status_code=422,
-            detail={"code": "no_picks", "message": "At least one library_id is required."},
-        )
-
-    tl = (await db.execute(
-        select(_Timeline).join(_Package, _Package.id == _Timeline.package_id).where(
-            _Timeline.id == timeline_id,
-            _Timeline.package_id == package_id,
-            _Package.client_id == client_id,
-        )
-    )).scalar_one_or_none()
-    if tl is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Timeline not found or doesn't belong to this client's package.",
-        )
+    from collections import defaultdict
+    from sqlalchemy import func as _func
 
     lib_rows = (await db.execute(
         select(CibrcLabelClaimPractice).where(
-            CibrcLabelClaimPractice.id.in_(payload.library_ids),
+            CibrcLabelClaimPractice.id.in_(library_ids),
         )
     )).scalars().all()
     lib_by_id = {r.id: r for r in lib_rows}
 
-    # Build dedup-key map for the destination Timeline — mirror of
-    # package_library.cp_router._timeline_dedup_keys shape.
-    from collections import defaultdict
     existing_prs = (await db.execute(
         select(_Practice).where(_Practice.timeline_id == timeline_id)
     )).scalars().all()
@@ -1590,7 +1559,6 @@ async def cp_compose_label_claim_to_timeline(
             existing_keys[k] = p.id
 
     def _dedup_key_from_lib(lib: CibrcLabelClaimPractice) -> tuple:
-        # L0 is always INPUT for LC rows.
         return (
             "input",
             (lib.common_name_of_input or "").strip().lower(),
@@ -1598,26 +1566,15 @@ async def cp_compose_label_claim_to_timeline(
             (lib.formulation_dosage_unit or "").strip().lower(),
         )
 
-    # Next display_order on the Timeline.
-    from sqlalchemy import func as _func
     next_order = (await db.execute(
         select(_func.coalesce(_func.max(_Practice.display_order), 0))
         .where(_Practice.timeline_id == timeline_id)
     )).scalar() or 0
 
-    # Chemistry class → L2 enum mapping. Today only INSECTICIDE ships;
-    # extend as other chemistry classes arrive.
-    _CHEMISTRY_TO_L2 = {
-        "INSECTICIDE": "CHEMICAL_PESTICIDES",
-        "FUNGICIDE": "CHEMICAL_PESTICIDES",
-        "HERBICIDE": "CHEMICAL_HERBICIDES",
-        "ACARICIDE": "CHEMICAL_PESTICIDES",
-    }
-
     composed: list[dict] = []
     duplicates: list[dict] = []
 
-    for lib_id in payload.library_ids:
+    for lib_id in library_ids:
         lib = lib_by_id.get(lib_id)
         if lib is None:
             continue
@@ -1667,8 +1624,6 @@ async def cp_compose_label_claim_to_timeline(
             _add_el("AI_CONCENTRATION", lib.ai_concentration)
         if lib.formulation_type:
             _add_el("FORMULATION", lib.formulation_type)
-        # Dosage: formulation_dosage is the farmer-facing product
-        # dose (clarified 2026-12-10 Dazomet memo).
         if lib.formulation_dosage is not None:
             _add_el("DOSAGE", _format_decimal(lib.formulation_dosage))
         if lib.formulation_dosage_unit:
@@ -1687,8 +1642,6 @@ async def cp_compose_label_claim_to_timeline(
             "practice_id": practice.id,
             "common_name": lib.common_name_of_input,
         })
-        # Intra-batch dedup: same LC row twice in one payload still
-        # results in one Practice.
         existing_keys[key] = practice.id
 
     await db.commit()
@@ -1697,6 +1650,167 @@ async def cp_compose_label_claim_to_timeline(
         "composed": composed,
         "duplicates": duplicates,
     }
+
+
+@router.post(
+    "/client/{client_id}/packages/{package_id}/timelines/{timeline_id}/label-claim/compose",
+    status_code=201,
+)
+async def cp_compose_label_claim_to_timeline(
+    client_id: str, package_id: str, timeline_id: str,
+    payload: _LabelClaimToTimelineComposePayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """CCA Package Timeline variant. See
+    _compose_label_claim_to_timeline_core for the shared composer logic."""
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.advisory.models import (
+        Package as _Package, Timeline as _Timeline,
+    )
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    if not payload.library_ids:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "no_picks", "message": "At least one library_id is required."},
+        )
+
+    tl = (await db.execute(
+        select(_Timeline).join(_Package, _Package.id == _Timeline.package_id).where(
+            _Timeline.id == timeline_id,
+            _Timeline.package_id == package_id,
+            _Package.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if tl is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Timeline not found or doesn't belong to this client's package.",
+        )
+    return await _compose_label_claim_to_timeline_core(
+        db, timeline_id=timeline_id, library_ids=payload.library_ids,
+    )
+
+
+# ── 2026-12-11 — CHA SP / CHA PG / QA SR parent-surface variants ─────
+
+@router.post(
+    "/client/{client_id}/sp-recommendations/{sp_id}/timelines/{timeline_id}/label-claim/compose",
+    status_code=201,
+)
+async def cp_compose_label_claim_to_sp_timeline(
+    client_id: str, sp_id: str, timeline_id: str,
+    payload: _LabelClaimToTimelineComposePayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """CHA Specific-Problem SpRec Timeline variant."""
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.advisory.models import (
+        SPRecommendation as _SPRec, Timeline as _Timeline,
+    )
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    if not payload.library_ids:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "no_picks", "message": "At least one library_id is required."},
+        )
+    tl = (await db.execute(
+        select(_Timeline).join(
+            _SPRec, _SPRec.id == _Timeline.sp_recommendation_id,
+        ).where(
+            _Timeline.id == timeline_id,
+            _Timeline.sp_recommendation_id == sp_id,
+            _SPRec.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if tl is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Timeline not found or doesn't belong to this client's SpRec.",
+        )
+    return await _compose_label_claim_to_timeline_core(
+        db, timeline_id=timeline_id, library_ids=payload.library_ids,
+    )
+
+
+@router.post(
+    "/client/{client_id}/pg-recommendations/{pg_id}/timelines/{timeline_id}/label-claim/compose",
+    status_code=201,
+)
+async def cp_compose_label_claim_to_pg_timeline(
+    client_id: str, pg_id: str, timeline_id: str,
+    payload: _LabelClaimToTimelineComposePayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """CHA Problem-Group PGRec Timeline variant."""
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.advisory.models import (
+        PGRecommendation as _PGRec, Timeline as _Timeline,
+    )
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    if not payload.library_ids:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "no_picks", "message": "At least one library_id is required."},
+        )
+    tl = (await db.execute(
+        select(_Timeline).join(
+            _PGRec, _PGRec.id == _Timeline.pg_recommendation_id,
+        ).where(
+            _Timeline.id == timeline_id,
+            _Timeline.pg_recommendation_id == pg_id,
+            _PGRec.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if tl is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Timeline not found or doesn't belong to this client's PGRec.",
+        )
+    return await _compose_label_claim_to_timeline_core(
+        db, timeline_id=timeline_id, library_ids=payload.library_ids,
+    )
+
+
+@router.post(
+    "/client/{client_id}/standard-responses/{sr_id}/timelines/{timeline_id}/label-claim/compose",
+    status_code=201,
+)
+async def cp_compose_label_claim_to_sr_timeline(
+    client_id: str, sr_id: str, timeline_id: str,
+    payload: _LabelClaimToTimelineComposePayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """QA Standard Response Timeline variant."""
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.advisory.models import Timeline as _Timeline
+    from app.modules.farmpundit.models import StandardResponse as _SR
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    if not payload.library_ids:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "no_picks", "message": "At least one library_id is required."},
+        )
+    tl = (await db.execute(
+        select(_Timeline).join(
+            _SR, _SR.id == _Timeline.standard_response_id,
+        ).where(
+            _Timeline.id == timeline_id,
+            _Timeline.standard_response_id == sr_id,
+            _SR.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if tl is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Timeline not found or doesn't belong to this client's Standard Response.",
+        )
+    return await _compose_label_claim_to_timeline_core(
+        db, timeline_id=timeline_id, library_ids=payload.library_ids,
+    )
 
 
 def _practice_out(r: SpecificProblemPractice) -> dict:

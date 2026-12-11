@@ -290,49 +290,17 @@ def _elements_for_library_row(
     return out
 
 
-@router.post(
-    "/client/{client_id}/packages/{package_id}/timelines/{timeline_id}/package-library/compose",
-    response_model=ComposeResult,
-    status_code=201,
-)
-async def cp_compose_from_package_library(
-    client_id: str, package_id: str, timeline_id: str,
-    body: ComposeIn,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Insert a batch of Package Library practices into the chosen
-    Package Timeline. SE picks the destination in the UI modal; this
-    endpoint writes the Practice+Element rows.
-
-    Dedup: any library row whose signature collides with an existing
-    Practice on the Timeline is skipped (reported in `duplicates`
-    with the existing practice id). This handles the SE accidentally
-    re-composing the same library pick without wiping their Timeline.
+async def _compose_package_library_core(
+    db: AsyncSession, *, timeline_id: str, library_practice_ids: list[str],
+) -> ComposeResult:
+    """Parent-agnostic Package Library composer. Caller validates
+    timeline ownership (CCA Package / CHA SpRec / CHA PGRec / QA SR)
+    before calling. 2026-12-11 extraction — originally inline in
+    cp_compose_from_package_library.
     """
-    await _assert_edit(db, current_user.id, client_id)
-    # Sanity: timeline belongs to the package belongs to the client.
-    tl = (await db.execute(
-        select(Timeline).join(Package, Package.id == Timeline.package_id).where(
-            Timeline.id == timeline_id,
-            Timeline.package_id == package_id,
-            Package.client_id == client_id,
-        )
-    )).scalar_one_or_none()
-    if tl is None:
-        raise HTTPException(
-            status_code=404,
-            detail=(
-                "Timeline not found or doesn't belong to this "
-                "client's package."
-            ),
-        )
-
-    # ACTIVE-only — defence against a stale client sending a DRAFT id
-    # (UI wouldn't surface DRAFTs but guard server-side anyway).
     lib_rows = (await db.execute(
         select(PackageCropPractice).where(
-            PackageCropPractice.id.in_(body.library_practice_ids),
+            PackageCropPractice.id.in_(library_practice_ids),
             PackageCropPractice.status == PackagePracticeStatus.ACTIVE,
         )
     )).scalars().all()
@@ -340,7 +308,6 @@ async def cp_compose_from_package_library(
 
     existing_keys = await _timeline_dedup_keys(db, timeline_id)
 
-    # Figure out next display_order on the Timeline.
     next_order = (await db.execute(
         select(func.coalesce(func.max(Practice.display_order), 0))
         .where(Practice.timeline_id == timeline_id)
@@ -349,13 +316,9 @@ async def cp_compose_from_package_library(
     composed: list[ComposeResultItem] = []
     duplicates: list[ComposeDuplicateItem] = []
 
-    # Preserve the caller's submitted order so OR/AND semantics (if
-    # the UI ever adds group hints) reflect their pick sequence.
-    for lib_id in body.library_practice_ids:
+    for lib_id in library_practice_ids:
         lib = lib_by_id.get(lib_id)
         if lib is None:
-            # Missing library row — skip silently. UI validates
-            # against a known tree so this is edge-case defensive.
             continue
         key = _library_dedup_key(lib)
         if key in existing_keys:
@@ -368,9 +331,7 @@ async def cp_compose_from_package_library(
         next_order += 1
         practice = Practice(
             timeline_id=timeline_id,
-            l0_type=lib.l0,
-            l1_type=lib.l1,
-            l2_type=lib.l2,
+            l0_type=lib.l0, l1_type=lib.l1, l2_type=lib.l2,
             display_order=next_order,
             source="PACKAGE_LIBRARY",
             is_special_input=lib.is_special_input,
@@ -395,13 +356,143 @@ async def cp_compose_from_package_library(
             practice_id=practice.id,
             common_name=lib.common_name_of_input,
         ))
-        # Prevent intra-batch duplicates too (same library row twice
-        # in the same compose call shouldn't create two Practices).
         existing_keys[key] = practice.id
 
     await db.commit()
     return ComposeResult(
-        composed=composed,
-        duplicates=duplicates,
+        composed=composed, duplicates=duplicates,
         timeline_id=timeline_id,
+    )
+
+
+@router.post(
+    "/client/{client_id}/packages/{package_id}/timelines/{timeline_id}/package-library/compose",
+    response_model=ComposeResult,
+    status_code=201,
+)
+async def cp_compose_from_package_library(
+    client_id: str, package_id: str, timeline_id: str,
+    body: ComposeIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """CCA Package Timeline variant. See _compose_package_library_core
+    for the shared composer logic."""
+    await _assert_edit(db, current_user.id, client_id)
+    tl = (await db.execute(
+        select(Timeline).join(Package, Package.id == Timeline.package_id).where(
+            Timeline.id == timeline_id,
+            Timeline.package_id == package_id,
+            Package.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if tl is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Timeline not found or doesn't belong to this client's package.",
+        )
+    return await _compose_package_library_core(
+        db, timeline_id=timeline_id,
+        library_practice_ids=body.library_practice_ids,
+    )
+
+
+# ── 2026-12-11 — CHA SP / CHA PG / QA SR parent-surface variants ─────
+
+@router.post(
+    "/client/{client_id}/sp-recommendations/{sp_id}/timelines/{timeline_id}/package-library/compose",
+    response_model=ComposeResult, status_code=201,
+)
+async def cp_compose_from_package_library_sp(
+    client_id: str, sp_id: str, timeline_id: str,
+    body: ComposeIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """CHA Specific-Problem SpRec Timeline variant."""
+    await _assert_edit(db, current_user.id, client_id)
+    from app.modules.advisory.models import SPRecommendation
+    tl = (await db.execute(
+        select(Timeline).join(
+            SPRecommendation, SPRecommendation.id == Timeline.sp_recommendation_id,
+        ).where(
+            Timeline.id == timeline_id,
+            Timeline.sp_recommendation_id == sp_id,
+            SPRecommendation.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if tl is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Timeline not found or doesn't belong to this client's SpRec.",
+        )
+    return await _compose_package_library_core(
+        db, timeline_id=timeline_id,
+        library_practice_ids=body.library_practice_ids,
+    )
+
+
+@router.post(
+    "/client/{client_id}/pg-recommendations/{pg_id}/timelines/{timeline_id}/package-library/compose",
+    response_model=ComposeResult, status_code=201,
+)
+async def cp_compose_from_package_library_pg(
+    client_id: str, pg_id: str, timeline_id: str,
+    body: ComposeIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """CHA Problem-Group PGRec Timeline variant."""
+    await _assert_edit(db, current_user.id, client_id)
+    from app.modules.advisory.models import PGRecommendation
+    tl = (await db.execute(
+        select(Timeline).join(
+            PGRecommendation, PGRecommendation.id == Timeline.pg_recommendation_id,
+        ).where(
+            Timeline.id == timeline_id,
+            Timeline.pg_recommendation_id == pg_id,
+            PGRecommendation.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if tl is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Timeline not found or doesn't belong to this client's PGRec.",
+        )
+    return await _compose_package_library_core(
+        db, timeline_id=timeline_id,
+        library_practice_ids=body.library_practice_ids,
+    )
+
+
+@router.post(
+    "/client/{client_id}/standard-responses/{sr_id}/timelines/{timeline_id}/package-library/compose",
+    response_model=ComposeResult, status_code=201,
+)
+async def cp_compose_from_package_library_sr(
+    client_id: str, sr_id: str, timeline_id: str,
+    body: ComposeIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """QA Standard Response Timeline variant."""
+    await _assert_edit(db, current_user.id, client_id)
+    from app.modules.farmpundit.models import StandardResponse
+    tl = (await db.execute(
+        select(Timeline).join(
+            StandardResponse, StandardResponse.id == Timeline.standard_response_id,
+        ).where(
+            Timeline.id == timeline_id,
+            Timeline.standard_response_id == sr_id,
+            StandardResponse.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if tl is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Timeline not found or doesn't belong to this client's Standard Response.",
+        )
+    return await _compose_package_library_core(
+        db, timeline_id=timeline_id,
+        library_practice_ids=body.library_practice_ids,
     )
