@@ -103,6 +103,25 @@ LIVE_COLS = [
     COL_APPLICATION_METHOD, COL_INSTRUCTIONS,
 ]
 
+# 2026-12-11 — the v15 template (user call) dropped columns that the
+# CP side had retired over the course of 2026-12: Stage (dropped from
+# library view 2026-12-04 — SE confusion with multiple stages), Timing
+# (dropped from library view 2026-12-11 — library→reference migration),
+# OR Group + AND Group (compose-flow retired 2026-12-11 — grouping
+# unified under the +Add Relation modal across CCA/CHA/QA). Keep the
+# constants defined so older v11 templates still parse; new templates
+# that omit them are accepted. Only the HARD set below is strictly
+# required at the header level.
+REQUIRED_HEADER_COLS = [
+    COL_CROP, COL_PROBLEM, COL_L0, COL_L1, COL_L2,
+]
+# Legacy cols that the normaliser STILL uses when present, but tolerates
+# when absent. Per-row required-field checks for these fire only if the
+# header carries the column.
+LEGACY_OPTIONAL_COLS = [
+    COL_STAGE, COL_TIMING, COL_OR_GROUP, COL_AND_GROUP,
+]
+
 # Output ordering = live + passthrough + the appended notes column.
 # Preserves "re-upload the normalised file directly" workflow.
 NOTES_COL = "_cosh_match_notes"
@@ -412,12 +431,15 @@ def normalise_crop_health_xlsx(
 
     # Build a header index — tolerate unknown columns (pass-through).
     hidx = {h: i for i, h in enumerate(header)}
-    missing_live = [c for c in LIVE_COLS if c not in hidx]
-    if missing_live:
+    missing_required = [c for c in REQUIRED_HEADER_COLS if c not in hidx]
+    if missing_required:
         # Can't proceed — the sheet is the wrong shape.
         return _empty_result(
-            f"Required columns missing: {', '.join(missing_live)}. "
-            f"Expected header matches the Tomato v11 template."
+            f"Required columns missing: {', '.join(missing_required)}. "
+            f"The template needs at minimum: "
+            f"{', '.join(REQUIRED_HEADER_COLS)}. "
+            f"Legacy columns ({', '.join(LEGACY_OPTIONAL_COLS)}) are "
+            f"optional — tolerated if present, ignored if absent."
         )
 
     # Report accumulators.
@@ -455,8 +477,12 @@ def normalise_crop_health_xlsx(
             p["data"][COL_PROBLEM] = canonical
 
     # Pass 3 — row-level validation.
+    # 2026-12-11 — pass the set of HEADER columns present so legacy
+    # per-row required checks (Stage, Timing) fire ONLY if the column
+    # is actually in the xlsx. v15 template omits them.
+    header_present = set(hidx.keys())
     for p in processed:
-        _validate_row(p["row"], p["data"], errors, warnings)
+        _validate_row(p["row"], p["data"], errors, warnings, header_present)
 
     # Pass 4 — cross-row validation (within Problem × Stage × Timing).
     _validate_cross_row(processed, warnings)
@@ -771,15 +797,20 @@ def _collapse_near_match_problems(
 
 # ── Validation ───────────────────────────────────────────────────────
 
-REQUIRED_COLS = [
-    COL_CROP, COL_STAGE, COL_PROBLEM, COL_TIMING,
-    COL_L0, COL_L1, COL_L2,
+# Per-row required-field checks. Split so legacy cols (Stage, Timing)
+# fire only when the header carries them — v15 template omits both.
+REQUIRED_PER_ROW_HARD = [
+    COL_CROP, COL_PROBLEM, COL_L0, COL_L1, COL_L2,
+]
+REQUIRED_PER_ROW_LEGACY = [
+    COL_STAGE, COL_TIMING,
 ]
 
 
 def _validate_row(
     row_num: int, row: dict,
     errors: list[dict], warnings: list[dict],
+    header_present: Optional[set[str]] = None,
 ) -> None:
     def err(field: str, rule: str, message: str) -> None:
         errors.append({"row": row_num, "field": field, "rule": rule, "message": message})
@@ -787,8 +818,19 @@ def _validate_row(
     def warn(field: str, rule: str, message: str) -> None:
         warnings.append({"row": row_num, "field": field, "rule": rule, "message": message})
 
-    # Required fields.
-    for col in REQUIRED_COLS:
+    # Required fields. Hard set always; legacy cols only when present
+    # in the header (otherwise the row genuinely cannot carry them).
+    cols_to_require = list(REQUIRED_PER_ROW_HARD)
+    if header_present is not None:
+        cols_to_require.extend(
+            c for c in REQUIRED_PER_ROW_LEGACY if c in header_present
+        )
+    else:
+        # Back-compat default (older callers / tests that didn't pass
+        # header_present): preserve the pre-2026-12-11 behaviour and
+        # require all legacy cols too.
+        cols_to_require.extend(REQUIRED_PER_ROW_LEGACY)
+    for col in cols_to_require:
         if not _trim(row.get(col)):
             err(col, "required_missing", f"'{col}' is required.")
 
