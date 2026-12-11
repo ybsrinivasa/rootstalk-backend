@@ -703,6 +703,16 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     # revisit this — likely refactor to an L2 + Bt-variant hint rather
     # than a flat alias.
     "bacillus thuringiensis": "Bacillus thuringiensis var. kurstaki",
+    # User call 2026-12-11. Agri-team writes some variant of
+    # "Spodolure pheromone trap"; v15 carries the plural
+    # "Spodolure pheromone traps", user also mentioned a typo'd form
+    # "Spodolure pheromore trap". Cosh canonical is the species-named
+    # singular "Spodoptera litura pheromone trap". All drift variants
+    # collapse to the Cosh canonical.
+    "spodolure pheromone trap": "Spodoptera litura pheromone trap",
+    "spodolure pheromone traps": "Spodoptera litura pheromone trap",
+    "spodolure pheromore trap": "Spodoptera litura pheromone trap",
+    "spodolure pheromore traps": "Spodoptera litura pheromone trap",
 }
 
 
