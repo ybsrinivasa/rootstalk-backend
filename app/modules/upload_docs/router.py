@@ -45,6 +45,7 @@ from app.services.upload_docs.label_claim_importer import (
 from app.services.upload_docs.label_claim_composer import (
     compose_from_label_claim,
     GROUP_INDEPENDENT, GROUP_OR, GROUP_AND,
+    _format_decimal,
 )
 from app.services.upload_docs.sp_composer import (
     compose_recommendations_from_library,
@@ -1374,7 +1375,23 @@ class _LabelClaimComposePayload(BaseModel):
     crop_cosh_id: str
     pest_cosh_id: str
     timeline_band: str
-    group_type: str   # INDEPENDENT | OR | AND
+    # group_type is ignored by the frontend as of 2026-12-11 (OR/AND
+    # quick-compose buttons retired; SE builds Relations post-compose
+    # via the SpRec's own Relations modal, same pattern CCA uses).
+    # Kept here for backward compatibility with any stale client.
+    # Defaults to INDEPENDENT and treats OR/AND as INDEPENDENT
+    # internally; the Relations-modal path is strictly more capable.
+    group_type: str = "INDEPENDENT"
+    library_ids: list[str]
+
+
+class _LabelClaimToTimelineComposePayload(BaseModel):
+    """LC → CCA Timeline (2026-12-11). Destination Timeline is given
+    via the URL path; payload just carries the picked LC library ids.
+    No group_type — CCA Timeline practices are always composed as
+    standalone; SE builds Relations after via the Timeline's own
+    `+ Add Relation` modal (which supports chained/complex expressions
+    beyond OR/AND)."""
     library_ids: list[str]
 
 
@@ -1448,17 +1465,12 @@ async def cp_compose_label_claim(
     """
     from app.modules.advisory.router import _assert_can_edit_client_advisory
     await _assert_can_edit_client_advisory(db, current_user.id, client_id)
-    if payload.group_type not in (GROUP_INDEPENDENT, GROUP_OR, GROUP_AND):
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "code": "invalid_group_type",
-                "message": (
-                    f"group_type must be one of INDEPENDENT / OR / AND; "
-                    f"got {payload.group_type!r}."
-                ),
-            },
-        )
+    # OR/AND quick-compose semantics retired 2026-12-11 (user call —
+    # SpRec Relations modal is strictly more capable + unifies the
+    # grouping mental model across CCA/CHA/QA). Legacy OR/AND payloads
+    # are silently promoted to INDEPENDENT; SE wires grouping after
+    # via the SpRec's `+ Add Relation` modal.
+    group_type = payload.group_type if payload.group_type == GROUP_INDEPENDENT else GROUP_INDEPENDENT
     if not payload.library_ids:
         raise HTTPException(
             status_code=422,
@@ -1471,11 +1483,220 @@ async def cp_compose_label_claim(
         crop_cosh_id=payload.crop_cosh_id,
         pest_cosh_id=payload.pest_cosh_id,
         timeline_band=payload.timeline_band,
-        group_type=payload.group_type,
+        group_type=group_type,
         library_ids=payload.library_ids,
     )
     await db.commit()
     return result
+
+
+# ── LC → CCA Timeline composer (2026-12-11) ──────────────────────────
+
+@router.post(
+    "/client/{client_id}/packages/{package_id}/timelines/{timeline_id}/label-claim/compose",
+    status_code=201,
+)
+async def cp_compose_label_claim_to_timeline(
+    client_id: str, package_id: str, timeline_id: str,
+    payload: _LabelClaimToTimelineComposePayload,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Compose picked CIBRC Label Claim rows as standalone Practices
+    on the chosen CCA Package Timeline. Mirror of
+    `package_library.cp_router.cp_compose_from_package_library` but
+    reads from `cibrc_label_claim_practice` instead of
+    `sa_package_crop_practice`.
+
+    Shape: each LC row becomes one Practice with L0=INPUT, L1=PESTICIDE,
+    L2=CHEMICAL_PESTICIDES (chemistry_class=INSECTICIDE today; future
+    chemistry classes extend the L2 mapping). Elements materialised:
+    COMMON_NAME (cosh_ref preserved from CIBRC's resolver),
+    AI_CONCENTRATION, FORMULATION, DOSAGE (formulation_dosage —
+    farmer's product dose, not a.i. dosage per the 2026-12-10 Dazomet
+    column-semantics clarification), DOSAGE_UNIT, APPLICATION_METHOD,
+    WAITING_PERIOD, and VOLUME_PER_PLANT + VOLUME_UNIT when the CIBRC
+    row carries plant-wise dosing.
+
+    Dedup by (L0, COMMON_NAME lower, DOSAGE, DOSAGE_UNIT lower) signature
+    against existing Timeline practices — same pattern Package Library
+    composer uses. Duplicates returned in `duplicates` with the existing
+    practice id so the UI can tell the SE which collided.
+
+    Practice.source='LABEL_CLAIM' on the destination so the existing
+    STALE_BRAND / PICK_BRAND / Pest/Crop Label Claim chip logic on the
+    Timeline view keeps working.
+    """
+    from app.modules.advisory.router import _assert_can_edit_client_advisory
+    from app.modules.advisory.models import (
+        Element as _Element, Package as _Package,
+        Practice as _Practice, Timeline as _Timeline,
+    )
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    if not payload.library_ids:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "no_picks", "message": "At least one library_id is required."},
+        )
+
+    tl = (await db.execute(
+        select(_Timeline).join(_Package, _Package.id == _Timeline.package_id).where(
+            _Timeline.id == timeline_id,
+            _Timeline.package_id == package_id,
+            _Package.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if tl is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Timeline not found or doesn't belong to this client's package.",
+        )
+
+    lib_rows = (await db.execute(
+        select(CibrcLabelClaimPractice).where(
+            CibrcLabelClaimPractice.id.in_(payload.library_ids),
+        )
+    )).scalars().all()
+    lib_by_id = {r.id: r for r in lib_rows}
+
+    # Build dedup-key map for the destination Timeline — mirror of
+    # package_library.cp_router._timeline_dedup_keys shape.
+    from collections import defaultdict
+    existing_prs = (await db.execute(
+        select(_Practice).where(_Practice.timeline_id == timeline_id)
+    )).scalars().all()
+    existing_pr_ids = [p.id for p in existing_prs]
+    existing_els = (await db.execute(
+        select(_Element).where(_Element.practice_id.in_(existing_pr_ids))
+    )).scalars().all() if existing_pr_ids else []
+    by_prac: dict[str, dict[str, str]] = defaultdict(dict)
+    for e in existing_els:
+        bucket = by_prac[e.practice_id]
+        if e.element_type not in bucket:
+            bucket[e.element_type] = e.value or ""
+
+    def _dedup_key_from_existing(p) -> tuple:
+        pe = by_prac.get(p.id, {})
+        return (
+            (p.l0_type or "").strip().lower(),
+            (pe.get("COMMON_NAME") or "").strip().lower(),
+            (pe.get("DOSAGE") or "").strip(),
+            (pe.get("DOSAGE_UNIT") or "").strip().lower(),
+        )
+    existing_keys: dict[tuple, str] = {}
+    for p in existing_prs:
+        k = _dedup_key_from_existing(p)
+        if k not in existing_keys:
+            existing_keys[k] = p.id
+
+    def _dedup_key_from_lib(lib: CibrcLabelClaimPractice) -> tuple:
+        # L0 is always INPUT for LC rows.
+        return (
+            "input",
+            (lib.common_name_of_input or "").strip().lower(),
+            _format_decimal(lib.formulation_dosage) or "",
+            (lib.formulation_dosage_unit or "").strip().lower(),
+        )
+
+    # Next display_order on the Timeline.
+    from sqlalchemy import func as _func
+    next_order = (await db.execute(
+        select(_func.coalesce(_func.max(_Practice.display_order), 0))
+        .where(_Practice.timeline_id == timeline_id)
+    )).scalar() or 0
+
+    # Chemistry class → L2 enum mapping. Today only INSECTICIDE ships;
+    # extend as other chemistry classes arrive.
+    _CHEMISTRY_TO_L2 = {
+        "INSECTICIDE": "CHEMICAL_PESTICIDES",
+        "FUNGICIDE": "CHEMICAL_PESTICIDES",
+        "HERBICIDE": "CHEMICAL_HERBICIDES",
+        "ACARICIDE": "CHEMICAL_PESTICIDES",
+    }
+
+    composed: list[dict] = []
+    duplicates: list[dict] = []
+
+    for lib_id in payload.library_ids:
+        lib = lib_by_id.get(lib_id)
+        if lib is None:
+            continue
+        key = _dedup_key_from_lib(lib)
+        if key in existing_keys:
+            duplicates.append({
+                "library_id": lib_id,
+                "common_name": lib.common_name_of_input,
+                "existing_practice_id": existing_keys[key],
+            })
+            continue
+        next_order += 1
+        l2_type = _CHEMISTRY_TO_L2.get(
+            lib.chemistry_class, "CHEMICAL_PESTICIDES",
+        )
+        practice = _Practice(
+            timeline_id=timeline_id,
+            l0_type="INPUT",
+            l1_type="PESTICIDE",
+            l2_type=l2_type,
+            display_order=next_order,
+            source="LABEL_CLAIM",
+        )
+        db.add(practice)
+        await db.flush()
+
+        order = 0
+
+        def _add_el(et: str, value, cosh_ref=None, unit_cosh_id=None):
+            nonlocal order
+            if value is None or (isinstance(value, str) and not value.strip()):
+                if not cosh_ref:
+                    return
+            db.add(_Element(
+                practice_id=practice.id,
+                element_type=et,
+                value=str(value) if value is not None else None,
+                cosh_ref=cosh_ref,
+                unit_cosh_id=unit_cosh_id,
+                display_order=order,
+            ))
+            order += 1
+
+        if lib.common_name_of_input or lib.common_name_cosh_id:
+            _add_el("COMMON_NAME", lib.common_name_of_input, cosh_ref=lib.common_name_cosh_id)
+        if lib.ai_concentration:
+            _add_el("AI_CONCENTRATION", lib.ai_concentration)
+        if lib.formulation_type:
+            _add_el("FORMULATION", lib.formulation_type)
+        # Dosage: formulation_dosage is the farmer-facing product
+        # dose (clarified 2026-12-10 Dazomet memo).
+        if lib.formulation_dosage is not None:
+            _add_el("DOSAGE", _format_decimal(lib.formulation_dosage))
+        if lib.formulation_dosage_unit:
+            _add_el("DOSAGE_UNIT", lib.formulation_dosage_unit)
+        if lib.application_method:
+            _add_el("APPLICATION_METHOD", lib.application_method)
+        if lib.waiting_period_days is not None:
+            _add_el("WAITING_PERIOD", str(lib.waiting_period_days))
+        if lib.volume_per_plant is not None:
+            _add_el("VOLUME_PER_PLANT", _format_decimal(lib.volume_per_plant))
+        if lib.volume_per_plant_unit:
+            _add_el("VOLUME_UNIT", lib.volume_per_plant_unit)
+
+        composed.append({
+            "library_id": lib_id,
+            "practice_id": practice.id,
+            "common_name": lib.common_name_of_input,
+        })
+        # Intra-batch dedup: same LC row twice in one payload still
+        # results in one Practice.
+        existing_keys[key] = practice.id
+
+    await db.commit()
+    return {
+        "timeline_id": timeline_id,
+        "composed": composed,
+        "duplicates": duplicates,
+    }
 
 
 def _practice_out(r: SpecificProblemPractice) -> dict:
