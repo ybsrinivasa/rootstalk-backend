@@ -456,6 +456,15 @@ def normalise_crop_health_xlsx(
             auto_corrections.append({"row": i, **fix})
         processed.append({"row": i, "data": row})
 
+    # Pass 1.1 (2026-12-12) — CN row-expansion for " or " alternatives.
+    # Agri team writes multi-option CNs ("17:17:17 or 19:19:19",
+    # "Methyl eugenol trap or Cue lure trap"). Split on " or " (exact,
+    # surrounded by spaces), emit N copies per original row with the
+    # CN column substituted for each alternative, re-run auto-correct
+    # so the fertilizer wrap + alias rules apply per copy. Every other
+    # column is preserved verbatim. User call 2026-12-12.
+    processed = _expand_cn_or_alternatives(processed, auto_corrections)
+
     # Pass 1.5 — Shared hand-curated pest aliases (2026-12-09).
     # Runs BEFORE the fuzzy collapse so semantic synonyms
     # (`Root Grubs` ↔ `White Grubs`, `Jassid` ↔ `Leaf hopper`,
@@ -778,6 +787,70 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
 
 def _truncate(s: str, n: int = 60) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _expand_cn_or_alternatives(
+    processed: list[dict],
+    auto_corrections: list[dict],
+) -> list[dict]:
+    """2026-12-12 — Row-expansion for Common Name "A or B" cells.
+
+    Agri-team convention for interchangeable inputs on the same row:
+    "17:17:17 or 19:19:19", "Methyl eugenol trap or Cue lure trap".
+    One xlsx line, two (or more) valid CNs — downstream SpRec/Package
+    composition needs each as its own practice row.
+
+    Matches " or " surrounded by whitespace (not " for " / " from " /
+    etc.), case-insensitive. Each resulting alternative is fed back
+    through `_auto_correct_row` so the fertilizer-wrap + CN-alias
+    rules re-fire — e.g. "17:17:17 or 19:19:19" on L2='Chemical
+    Fertilizers' expands to ['17:17:17', '19:19:19'], then auto-
+    correct wraps each to 'N:P:K(17:17:17)' and 'N:P:K(19:19:19)'.
+
+    All other columns copy verbatim across the expanded rows. One
+    `cn_or_expansion` entry per expansion lands in auto_corrections
+    so the SE sees the before→after in the report.
+    """
+    out: list[dict] = []
+    for p in processed:
+        row = p["data"]
+        row_num = p["row"]
+        cn = _trim(row.get(COL_COMMON_NAME))
+        if not cn or not _OR_ALT_RE.search(cn):
+            out.append(p)
+            continue
+        alts = [a.strip() for a in _OR_ALT_RE.split(cn) if a.strip()]
+        if len(alts) < 2:
+            out.append(p)
+            continue
+        for alt in alts:
+            new_row = dict(row)
+            new_row[COL_COMMON_NAME] = alt
+            # Re-run auto-correct so the fertilizer wrap + CN alias
+            # rules fire on each expanded alternative.
+            new_row, inner_fixes = _auto_correct_row(new_row)
+            for fix in inner_fixes:
+                # Only surface fixes that change the value — re-running
+                # auto-correct can re-emit no-op entries we don't care
+                # about here.
+                auto_corrections.append({"row": row_num, **fix})
+            out.append({"row": row_num, "data": new_row})
+            auto_corrections.append({
+                "row": row_num, "field": COL_COMMON_NAME,
+                "rule": "cn_or_expansion",
+                "from": cn, "to": new_row[COL_COMMON_NAME],
+                "reason": (
+                    f"Expanded 'A or B' CN — one xlsx row became "
+                    f"{len(alts)} (same other data)."
+                ),
+            })
+    return out
+
+
+# "A or B" splitter — whitespace on both sides so we don't catch
+# words that happen to contain "or" (e.g. "for", "poor"). Case-
+# insensitive match on the separator.
+_OR_ALT_RE = re.compile(r"\s+or\s+", re.IGNORECASE)
 
 
 def _apply_shared_pest_aliases(

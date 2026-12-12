@@ -81,6 +81,7 @@ async def _fetch_cosh_catalog(
     db: AsyncSession, core_type: str, *,
     expand_paren_aliases: bool = False,
     expand_npk_aliases: bool = False,
+    expand_slash_alternates: bool = False,
 ) -> set[str]:
     """Return the set of English names in a Cosh core_type. Falls back
     to an empty set if the core_type has no active items — the
@@ -94,6 +95,14 @@ async def _fetch_cosh_catalog(
     OR the short code. Without this, short-code entries in the SE's
     file (which is the SE's natural convention) all come back as
     unmatched even though Cosh has them.
+
+    `expand_slash_alternates` (2026-12-12): for catalogs where Cosh
+    curators pack multiple aliases into one entry separated by "/",
+    e.g. "Potassium sulphate / Sulphate of potash / N:P:K(00:00:50)",
+    also add each side as an accepted alias so the SE file can carry
+    any single form. Pass 5.5's `_slash_alternates` already does this
+    at match time; this flag pre-expands at catalog-build time so
+    Pass 5 (flat set membership) gets the same treatment.
     """
     rows = (await db.execute(
         select(CoshCoreItem.translations).where(
@@ -117,6 +126,11 @@ async def _fetch_cosh_catalog(
                 m = _NPK_RATIO_RE.search(name)
                 if m:
                     out.add(m.group(1).strip())
+            if expand_slash_alternates and "/" in name:
+                for alt in name.split("/"):
+                    alt = alt.strip()
+                    if alt:
+                        out.add(alt)
     return out
 
 
@@ -224,7 +238,8 @@ async def upload_crop_health_doc(
     # (`19:19:19`) — expand the ratio as an alias so both forms match.
     cosh_common = (
         await _fetch_cosh_catalog(
-            db, "common_names_of_inputs", expand_npk_aliases=True,
+            db, "common_names_of_inputs",
+            expand_npk_aliases=True, expand_slash_alternates=True,
         )
     ) | (
         await _fetch_cosh_catalog(db, "itk_data")
@@ -468,7 +483,8 @@ async def upload_label_claim_insecticide(
     cosh_pests = await _fetch_cosh_catalog(db, "biological_names")
     cosh_common = (
         await _fetch_cosh_catalog(
-            db, "common_names_of_inputs", expand_npk_aliases=True,
+            db, "common_names_of_inputs",
+            expand_npk_aliases=True, expand_slash_alternates=True,
         )
     ) | (
         await _fetch_cosh_catalog(db, "itk_data")
