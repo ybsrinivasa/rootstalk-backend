@@ -634,6 +634,33 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # (1 row, 2026-12-07). Trailing-punct strip doesn't catch "and";
     # specific scoped alias.
     ("soybean", "helicoverpa armigera and"): "Pod Borer/Helicoverpa Caterpillar",
+
+    # ── 2026-12-12 PM: user report batch #1 (134 unmatched rows) ────
+    # Mandarin: CIBRC writes "Soft greens scale" (lowercase + spurious
+    # 's' on green); Cosh canonical is "Green Scale".
+    ("mandarin", "soft greens scale"): "Green Scale",
+    # Chilli: CIBRC's "White aphid" — Cosh for Chilli has only the
+    # generic "Aphid".
+    ("chilli", "white aphid"): "Aphid",
+    # Maize stem-borer family: Cosh has only the generic "Stem Borer"
+    # on Maize. CIBRC writes species-level names (Spotted = Chilo
+    # partellus, Pink = Sesamia inferens). Both regulatory claims land
+    # on the generic Cosh canonical.
+    ("maize", "spotted stem borer"): "Stem Borer",
+    ("maize", "pink stem borer"): "Stem Borer",
+    # Compound cell naming two stem-borer species on one row — same
+    # regulatory claim on Maize's single Cosh canonical.
+    ("maize", "stem borer pink stem borer"): "Stem Borer",
+    # Soybean: "Fruit Borer" and "Tobacco" are CIBRC colloquialisms
+    # for Helicoverpa armigera and Spodoptera litura respectively.
+    # Soybean's Cosh canonicals are "Pod Borer/Helicoverpa Caterpillar"
+    # (slash-form) and "Spodoptera Caterpillar".
+    ("soybean", "fruit borer"): "Pod Borer/Helicoverpa Caterpillar",
+    ("soybean", "tobacco"): "Spodoptera Caterpillar",
+    # Tomato: "Tobacco" fragment = Spodoptera Caterpillar.
+    ("tomato", "tobacco"): "Spodoptera Caterpillar",
+    # Sugarcane: "Early shoot" is a truncation of "Early Shoot Borer".
+    ("sugarcane", "early shoot"): "Early Shoot Borer",
 }
 
 
@@ -675,6 +702,21 @@ _PEST_SUBSTRING_REWRITES: list[tuple[re.Pattern, str, str]] = [
         re.compile(r"\bleafhopper\b", re.IGNORECASE),
         "Leaf Hopper",
         "pest_leafhopper_split",
+    ),
+    # "stemborer" (no space) → "Stem Borer". Observed on Rice (Yellow
+    # Stemborer) + Maize (Spotted Stemborer) 2026-12-12. Applied
+    # globally so future CIBRC releases on other crops normalise too.
+    (
+        re.compile(r"\bstemborer\b", re.IGNORECASE),
+        "Stem Borer",
+        "pest_stemborer_split",
+    ),
+    # "wooly" (one L) → "Woolly" (two L). Apple + Sugarcane both use
+    # the two-L spelling in Cosh. 2026-12-12.
+    (
+        re.compile(r"\bwooly\b", re.IGNORECASE),
+        "Woolly",
+        "pest_wooly_spelling",
     ),
     # "semi looper" / "semi-looper" (CIBRC splits with a space OR a
     # hyphen) → Cosh's "Semilooper" (no separator). Castor had the
@@ -820,6 +862,13 @@ _PEST_ALIASES_GLOBAL: dict[str, str] = {
     # Plural → singular Cosh canonicals (user call 2026-12-06).
     "aphids": "Aphid",
     "whiteflies": "Whitefly",
+    # 2026-12-12 — "Tobacco leaf eating caterpillar" is the colloquial
+    # name for Spodoptera litura in CIBRC paperwork. Cosh canonical is
+    # "Spodoptera Caterpillar" (available on Cotton, Cabbage, and ~25
+    # other crops). Global alias — any crop that has the Cosh entry
+    # picks it up automatically.
+    "tobacco leaf eating caterpillar": "Spodoptera Caterpillar",
+    "tobacco leaf eating caterpillars": "Spodoptera Caterpillar",
     # Root Grub(s) ↔ White Grub(s): universally equivalent in Cosh
     # (slash-form canonical `{Crop} - Root Grub/White Grub`). CIBRC
     # canonical is `White Grub` (set by the whitegrub-regex rewrite
