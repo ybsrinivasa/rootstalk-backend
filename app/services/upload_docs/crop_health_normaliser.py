@@ -762,9 +762,18 @@ def _pad_fert_num(s: str) -> str:
 # Cosh canonical (case + spacing preserved for the normalised xlsx +
 # downstream Cosh match). Extend as SE reports more mismatches.
 def _cn_alias_key(s: str) -> str:
-    """Lookup key — lowercase + collapse any run of whitespace to
-    a single space. Keeps the alias dict tolerant to typing drift."""
-    return re.sub(r"\s+", " ", s.strip().lower())
+    """Lookup key — lowercase + collapse whitespace + normalize dash
+    variants to ASCII hyphen. Excel auto-corrects "-" to "–" (en-dash)
+    inside cells, so "17:17:17 – Liquid" wouldn't match an alias keyed
+    on hyphen-minus. Fold en-dash (U+2013), em-dash (U+2014),
+    figure-dash (U+2012), horizontal-bar (U+2015), and non-breaking
+    hyphen (U+2011) all onto ASCII "-"."""
+    s = s.strip().lower()
+    s = s.translate(_DASH_FOLD)
+    return re.sub(r"\s+", " ", s)
+
+
+_DASH_FOLD = {ord(c): "-" for c in "‐‑‒–—―"}
 
 
 _COMMON_NAME_ALIASES: dict[str, str] = {
