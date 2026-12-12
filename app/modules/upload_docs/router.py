@@ -1270,6 +1270,31 @@ async def cp_library_label_claim_chips(
             SpecificProblemPractice.crop_cosh_id == crop_cosh_id,
         )
     )).scalars().all()
+    # Resolve each row's problem_name → pest_cosh_id via text match
+    # against LC pest_name_raw for the same crop. Library rows store
+    # the problem as free text ("Tomato - Fruit Borer"); LC stores the
+    # same shape (with case variants) and carries pest_cosh_id. Case-
+    # insensitive + whitespace-collapsed match is enough — both sides
+    # already share the "{crop} - {pest}" convention.
+    lc_pest_rows = (await db.execute(
+        select(
+            CibrcLabelClaimPractice.pest_name_raw,
+            CibrcLabelClaimPractice.pest_cosh_id,
+        ).where(
+            CibrcLabelClaimPractice.crop_cosh_id == crop_cosh_id,
+            CibrcLabelClaimPractice.pest_cosh_id.isnot(None),
+        ).distinct()
+    )).all()
+
+    def _norm_problem(s: Optional[str]) -> str:
+        return " ".join((s or "").lower().split())
+
+    pest_cosh_by_problem: dict[str, str] = {}
+    for pest_name, pest_cosh in lc_pest_rows:
+        key = _norm_problem(pest_name)
+        if key and key not in pest_cosh_by_problem:
+            pest_cosh_by_problem[key] = pest_cosh
+
     # SpecificProblemPractice has no common_name_cosh_id — the agri-
     # team xlsx ingest only stores the text form. Match via name only.
     molecules = [
@@ -1277,6 +1302,7 @@ async def cp_library_label_claim_chips(
             "key": r.id,
             "cosh_ref": None,
             "value": r.common_name_of_input,
+            "pest_cosh_id": pest_cosh_by_problem.get(_norm_problem(r.problem_name)),
         }
         for r in rows
     ]

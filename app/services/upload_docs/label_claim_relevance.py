@@ -66,6 +66,10 @@ async def _resolve_chips_for_molecules(
         (practice_id, library_row_id, …).
       - ``cosh_ref`` — molecule's cosh id (preferred match path).
       - ``value`` — text form (fallback match path).
+      - ``pest_cosh_id`` *(optional)* — per-molecule pest context,
+        used for the PEST tier when the caller has heterogeneous pest
+        context per row (e.g., CHA Library browse rows). When absent,
+        the top-level ``pest_cosh_id`` arg is used instead.
 
     Returns ``{key: "PEST" | "CROP" | "CROP_GROUP"}``. Molecules with
     no match are omitted from the dict.
@@ -133,10 +137,12 @@ async def _resolve_chips_for_molecules(
                 matches = name_matches[nkey]
         if not matches:
             continue
-        # Priority ladder: PEST > CROP > CROP_GROUP.
+        # Priority ladder: PEST > CROP > CROP_GROUP. Per-molecule
+        # pest_cosh_id overrides the top-level arg when present.
+        effective_pest = m.get("pest_cosh_id") or pest_cosh_id
         hit_pest = bool(
-            pest_cosh_id
-            and any(c == crop_cosh_id and p == pest_cosh_id for c, p in matches)
+            effective_pest
+            and any(c == crop_cosh_id and p == effective_pest for c, p in matches)
         )
         hit_crop = any(c == crop_cosh_id for c, _ in matches)
         hit_group = bool(family) and any(
