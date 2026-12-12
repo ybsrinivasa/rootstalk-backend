@@ -839,12 +839,12 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
         "Spiny Bollworm",
         "Spotted Bollworm",
     ],
-    ("cotton", "bollworm"): [
-        "American Bollworm",
-        "Pink Bollworm",
-        "Spiny Bollworm",
-        "Spotted Bollworm",
-    ],
+    # 2026-12-12 — user rule: SINGULAR "bollworm" on Cotton = American
+    # bollworm only (default for the unqualified term, Helicoverpa
+    # armigera). Moved out of the hand-curated dict so the umbrella-
+    # expansion layer in `pest_resolution.py` can serve it — keeping
+    # the singular/plural split visible in one place.
+    # PLURAL "bollworms" retains the 4-expansion below.
     # NOTE: "boll worm" / "boll worms" variants no longer need their
     # own expansions — `_PEST_SUBSTRING_REWRITES` collapses them to
     # "Bollworm"/"Bollworms" upstream, which then hit the two
@@ -944,34 +944,69 @@ def _pest_suffix_key(raw_pest: str, canonical_crop: str) -> Optional[str]:
 
 def _apply_pest_aliases_and_expand(
     row: dict, row_idx: int, canonical_crop: str,
+    crop_pest_index: Optional[dict] = None,
 ) -> tuple[list[dict], list[dict]]:
     """Returns (output_rows, auto_correction_records). Normally one
     output row; MAY return multiple if the pest expands.
+
+    Resolution ladder:
+      0. Numeric/empty pest cell → drop (returns [], with skip entry
+         encoded as a correction so the caller can route to skipped[]).
+      1. Hand-curated _PEST_EXPANSIONS (authoritative; "bollworms" → 4).
+      2. Hand-curated _PEST_ALIASES scoped rename.
+      3. Hand-curated _PEST_ALIASES_GLOBAL rename.
+      4. Scientific name → common (full / abbrev-genus / spp. rollup).
+      5. Umbrella expansion ("sucking pest" → list, per crop).
+      6. Multi-pest split (hard-separator + greedy longest-match).
+      7. Fuzzy fallback (edit-distance, threshold 0.88, abstain on tie).
+      8. Pass through unchanged → downstream Cosh match will flag.
     """
+    from app.services.upload_docs.pest_resolution import (
+        is_unresolvable_cell, resolve_scientific, resolve_umbrella,
+        split_multi_pest, resolve_fuzzy,
+    )
+
     raw_pest = _trim(row.get(COL_PEST))
     suffix_key = _pest_suffix_key(raw_pest, canonical_crop)
     if suffix_key is None:
         return ([row], [])
     crop_key = canonical_crop.strip().lower()
     corrections: list[dict] = []
+    crop_bucket = (crop_pest_index or {}).get(crop_key) or {}
 
-    # (3) Expansion first — produces multiple rows.
-    exps = _PEST_EXPANSIONS.get((crop_key, suffix_key))
-    if exps:
+    # (0) Numeric/empty drop — mark with a sentinel correction so caller
+    # can route to skipped[]. Can't return [] + plain correction list
+    # without losing the audit trail; use a reserved reason.
+    if is_unresolvable_cell(suffix_key):
+        corrections.append({
+            "row": row_idx, "field": COL_PEST,
+            "from": raw_pest, "to": "",
+            "reason": "pest_unresolvable_dropped",
+        })
+        return ([], corrections)
+
+    # Helper to produce N expanded rows from a list of canonical suffixes.
+    def _expand(suffixes: list[str], reason: str) -> tuple[list[dict], list[dict]]:
         out: list[dict] = []
-        for exp in exps:
+        cs: list[dict] = []
+        for exp in suffixes:
             new_row = dict(row)
             new_pest = f"{canonical_crop} - {exp}"
             new_row[COL_PEST] = new_pest
             out.append(new_row)
-            corrections.append({
+            cs.append({
                 "row": row_idx, "field": COL_PEST,
                 "from": raw_pest, "to": new_pest,
-                "reason": "pest_expansion",
+                "reason": reason,
             })
-        return (out, corrections)
+        return (out, cs)
 
-    # (1) Scoped rename.
+    # (1) Hand-curated expansion dict.
+    exps = _PEST_EXPANSIONS.get((crop_key, suffix_key))
+    if exps:
+        return _expand(exps, "pest_expansion")
+
+    # (2) Scoped rename.
     scoped = _PEST_ALIASES.get((crop_key, suffix_key))
     if scoped is not None:
         new_pest = f"{canonical_crop} - {scoped}"
@@ -986,7 +1021,7 @@ def _apply_pest_aliases_and_expand(
             return ([new_row], corrections)
         return ([row], [])
 
-    # (2) Global rename.
+    # (3) Global rename.
     glob = _PEST_ALIASES_GLOBAL.get(suffix_key)
     if glob is not None:
         new_pest = f"{canonical_crop} - {glob}"
@@ -1001,6 +1036,35 @@ def _apply_pest_aliases_and_expand(
             return ([new_row], corrections)
         return ([row], [])
 
+    # Short-circuit: if the suffix is already an exact Cosh pest for
+    # this crop, no resolution needed — the existing row is correct
+    # as-is. Prevents the fuzzy fallback from emitting noise
+    # corrections on already-valid rows.
+    if suffix_key in crop_bucket.get("exact", {}):
+        return ([row], [])
+
+    # (4) Scientific-name resolution.
+    sci = resolve_scientific(suffix_key, crop_bucket)
+    if sci:
+        return _expand(sci[0], sci[1])
+
+    # (5) Umbrella expansion.
+    umb = resolve_umbrella(suffix_key, crop_key)
+    if umb:
+        return _expand(umb[0], umb[1])
+
+    # (6) Multi-pest split — rolls into _expand because every fragment
+    # becomes its own row.
+    frags = split_multi_pest(suffix_key, crop_bucket)
+    if frags and len(frags) >= 2:
+        return _expand(frags, "multi_pest_split")
+
+    # (7) Fuzzy fallback (last resort, abstain when ambiguous).
+    fuz = resolve_fuzzy(suffix_key, crop_bucket)
+    if fuz:
+        return _expand(fuz[0], fuz[1])
+
+    # (8) Pass through unchanged — Cosh match warning will fire.
     return ([row], [])
 
 
@@ -1394,6 +1458,11 @@ def normalise_cibrc_insecticide_xlsx(
     # Build lower-case Cosh lookup sets for case-insensitive matching.
     cosh_crop_lower = {c.lower() for c in cosh_crop_names}
     cosh_pest_lower = {c.lower() for c in cosh_pest_names}
+
+    # Per-crop pest reverse index — shared by all resolution layers.
+    # Built once per normalise-call.
+    from app.services.upload_docs.pest_resolution import build_crop_pest_index
+    crop_pest_index = build_crop_pest_index(cosh_pest_names)
     cosh_common_lower = {c.lower() for c in cosh_common_names}
     cosh_app_lower = {c.lower() for c in cosh_application_methods}
     cosh_du_lower = {c.lower() for c in cosh_dosage_units}
@@ -1613,11 +1682,30 @@ def normalise_cibrc_insecticide_xlsx(
         # Pest-name alias + expansion (after crop-prefix rewrite + the
         # substring rewrites above, so suffix extraction uses the
         # canonical crop AND canonical pest spelling). May yield
-        # multiple rows for expansion cases ("bollworms" → 4 rows).
+        # multiple rows for expansion cases ("bollworms" → 4 rows) or
+        # zero rows for numeric/empty cells (dropped with audit trail).
         expanded_rows, pest_corrections = _apply_pest_aliases_and_expand(
             corrected, row_idx, _trim(corrected.get(COL_CROP)),
+            crop_pest_index,
         )
-        auto_corrections.extend(pest_corrections)
+        # Route numeric/empty drops to skipped[] with the raw context;
+        # the SE can inspect these in the upload report. Other
+        # corrections flow through auto_corrections[] as usual.
+        for c in pest_corrections:
+            if c.get("reason") == "pest_unresolvable_dropped":
+                skipped.append({
+                    "row": row_idx,
+                    "reason": "pest_unresolvable",
+                    "crop": _trim(corrected.get(COL_CROP)),
+                    "pest": c.get("from"),
+                    "message": (
+                        f"Pest cell {c.get('from')!r} is numeric-only / "
+                        f"empty / has no alphabetic content — dropped. "
+                        f"Fix the source xlsx or leave for SE review."
+                    ),
+                })
+            else:
+                auto_corrections.append(c)
 
         # Row-level validation + processed-list insertion per expanded row.
         for expanded in expanded_rows:
