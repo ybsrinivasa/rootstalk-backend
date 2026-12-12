@@ -1270,10 +1270,12 @@ async def cp_library_label_claim_chips(
             SpecificProblemPractice.crop_cosh_id == crop_cosh_id,
         )
     )).scalars().all()
+    # SpecificProblemPractice has no common_name_cosh_id — the agri-
+    # team xlsx ingest only stores the text form. Match via name only.
     molecules = [
         {
             "key": r.id,
-            "cosh_ref": r.common_name_cosh_id,
+            "cosh_ref": None,
             "value": r.common_name_of_input,
         }
         for r in rows
