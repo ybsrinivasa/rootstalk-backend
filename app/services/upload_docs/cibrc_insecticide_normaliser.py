@@ -62,7 +62,62 @@ COL_AI_CONC = "a.i. (%)"
 _LIQUID_FORMULATION_CODES = frozenset({
     "SC", "SL", "EC", "OD", "ME", "CS", "SE", "EW", "EO",
     "DC", "FS", "ZC", "ZE", "ZW", "OF", "OL", "AL", "GL",
+    "AF",  # AF = Aqueous Flowable, identical to SC per user 2026-12-12.
 })
+
+# 2026-12-12 — formulation aliases. Simple one-to-one rewrites applied
+# to the Formulation Type column (same column + normalised comparison
+# shape as `_DOSAGE_UNIT_ALIASES`).
+_FORMULATION_ALIASES: dict[str, str] = {
+    # "AF" (Aqueous Flowable) is identical to "SC" (Suspension
+    # Concentrate) for regulatory purposes per user call 2026-12-12.
+    "af": "SC",
+}
+
+# 2026-12-12 — per-(common_name, ai%) formulation overrides for rows
+# marked "Other" in Formulation Type. CIBRC uses "Other" as a catch-
+# all when the registered product uses a formulation not in CIBRC's
+# dropdown. User's per-molecule mapping resolves the specific
+# formulation for each known case.
+#
+# Key shape: (common_name_lowered_ws_collapsed, ai_pct_str_lowered).
+# Match against raw CIBRC values BEFORE substring rewrites + alias so
+# the key reflects the agri-team's wording (e.g., "chlorpyrifos" not
+# the post-rewrite "chlorpyriphos").
+_FORMULATION_OTHER_OVERRIDES: dict[tuple[str, str], str] = {
+    # Single-molecule overrides.
+    ("quinalphos", "25"): "EC",
+    ("quinalphos", "05"): "GR",
+    ("quinalphos", "5"): "GR",
+    ("carbosulfan", "06"): "GR",
+    ("carbosulfan", "6"): "GR",
+    ("cartap hydrochloride", "04"): "GR",
+    ("cartap hydrochloride", "4"): "GR",
+    ("chlorpyrifos", "10"): "GR",    # CIBRC pre-rewrite spelling
+    ("chlorpyriphos", "10"): "GR",   # post-rewrite (safety belt)
+    ("deltamethrin", "25"): "WDG",
+    ("thiamethoxam", "1.2"): "GR",
+    # Combo-molecule overrides. Keyed on the CIBRC combo CN form
+    # before alias decoration — values like "7.3 + 36.4 + 40 + 400"
+    # come straight from the a.i. (%) cell and are kept literal.
+    ("cyantraniliprole + diafenthiuron + diafenthiuron + diafenthiuron",
+     "7.3 + 36.4 + 40 + 400"): "SC",
+    ("fluxametamide + bifenthrin", "5.81 + 5.81"): "EC",
+    ("flubendiamide + emamectin benzoate", "5.75 + 1.92"): "ME",
+    ("imidacloprid + carboxin + thiram", "18 + 22.5 + 22.5"): "WS",
+    ("nitenpyram + pymetrozine", "20 + 60"): "WG",
+}
+
+# 2026-12-12 — (common_name, ai%) pairs where the registered formu-
+# lation genuinely doesn't exist in Cosh. Rows are skipped silently
+# rather than left as noisy unmatched Formulation Type rows. If Cosh
+# adds the formulation later, remove.
+_FORMULATION_NOT_IN_COSH: set[tuple[str, str]] = {
+    # Fenvalerate 2% is a "Low Volume Formulation" — special formu-
+    # lation code that Cosh's formulations catalog doesn't carry.
+    ("fenvalerate", "02"),
+    ("fenvalerate", "2"),
+}
 COL_FORMULATION = "Formulation Type"
 COL_CROP = "Crop Name"
 COL_PEST = "Pest Name"
@@ -261,6 +316,19 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
         "Pyrifluquinazon 6% + Buprofezin 30% SC",
     "nitenpyram + pymetrozine":
         "Nitenpyram 20% + Pymetrozine 60% WG",
+    # 2026-12-12 PM user batch — more combo-bare → combo-decorated.
+    # Fenobucarb carries the "(BPMC)" annotation in Cosh (BPMC is
+    # the chemical acronym for 2-sec-Butylphenyl methylcarbamate =
+    # Fenobucarb). Same molecule, Cosh prefers the annotated form.
+    "fenobucarb 20% + buprofezin 5% se":
+        "Fenobucarb (BPMC) 20% + Buprofezin 5% SE",
+    # CIBRC lists molecules in input order (Imidacloprid first);
+    # Cosh canonical reorders (Carboxin first). Also adds WS formu-
+    # lation suffix absent from CIBRC CN column.
+    "imidacloprid + carboxin + thiram":
+        "Carboxin 22.5% + Thiram 22.5% + Imidacloprid 18% WS",
+    "fluxametamide + bifenthrin":
+        "Fluxametamide 5.81% + Bifenthrin 5.81% EC",
     # Note: "Tetraniliprole + Lambda-cyhalothrin" in CIBRC is already
     # in the post-substring form (CIBRC happens to use the Cosh
     # hyphenation here); exact alias just decorates it.
@@ -1906,6 +1974,57 @@ def normalise_cibrc_insecticide_xlsx(
                     "reason": "application_method_alias",
                 })
                 corrected[COL_APPLICATION_METHOD] = canon_am
+
+        # Formulation Type canonicalisation (2026-12-12). Three layers:
+        #   (a) Known-not-in-Cosh pairs (Fenvalerate 2% Low Volume) →
+        #       skip the row silently with an audit entry.
+        #   (b) Per-(cn, ai%) overrides when Formulation = "Other" →
+        #       rewrite to the specific formulation code. Uses RAW
+        #       CIBRC CN + AI% values (before substring rewrites), so
+        #       keys reflect the agri-team's wording.
+        #   (c) Simple global aliases (AF → SC) → rewrite.
+        raw_form = _trim(corrected.get(COL_FORMULATION))
+        raw_cn_for_form = _trim(corrected.get(COL_COMMON_NAME))
+        raw_ai_for_form = _trim(corrected.get(COL_AI_CONC))
+        if raw_form and raw_cn_for_form:
+            cn_key = re.sub(r"\s+", " ", raw_cn_for_form.strip().lower())
+            ai_key = re.sub(r"\s+", " ", raw_ai_for_form.strip().lower())
+            # (a) Not-in-Cosh skip.
+            if (cn_key, ai_key) in _FORMULATION_NOT_IN_COSH:
+                skipped.append({
+                    "row": row_idx,
+                    "reason": "formulation_not_in_cosh",
+                    "common_name": raw_cn_for_form,
+                    "ai_concentration": raw_ai_for_form,
+                    "formulation_type": raw_form,
+                    "message": (
+                        f"{raw_cn_for_form} {raw_ai_for_form}% uses a "
+                        f"formulation not present in Cosh — regulatory "
+                        f"claim preserved in audit but not composable."
+                    ),
+                })
+                continue
+            # (b) Per-(cn, ai%) override for Formulation = "Other".
+            if raw_form.lower() == "other":
+                override = _FORMULATION_OTHER_OVERRIDES.get((cn_key, ai_key))
+                if override:
+                    auto_corrections.append({
+                        "row": row_idx, "field": COL_FORMULATION,
+                        "from": raw_form, "to": override,
+                        "reason": "formulation_other_override",
+                    })
+                    corrected[COL_FORMULATION] = override
+                    raw_form = override
+        # (c) Simple alias — AF → SC and any future one-to-one maps.
+        if raw_form:
+            canon_form = _FORMULATION_ALIASES.get(raw_form.lower())
+            if canon_form and canon_form != raw_form:
+                auto_corrections.append({
+                    "row": row_idx, "field": COL_FORMULATION,
+                    "from": raw_form, "to": canon_form,
+                    "reason": "formulation_alias",
+                })
+                corrected[COL_FORMULATION] = canon_form
 
         # Common Name of Input canonicalisation — two-stage:
         #   (a) Substring rewrites (chlorpyrifos→chlorpyriphos, all
