@@ -2224,6 +2224,116 @@ async def cp_label_claim_by_crop(
     return [_label_claim_row_out(r) for r in rows]
 
 
+# ── LC crop-family map (2026-12-12) ──────────────────────────────────
+#
+# Addresses the Chilli-vs-Capsicum (34× asymmetry) kind of situation —
+# pesticide manufacturers register CIBRC Label Claims per crop
+# common-name, so biologically-related crops end up with wildly
+# different coverage. SE should be able to see the whole family's
+# LC rows when authoring for any single member, with a "approved for
+# <source crop>" chip so provenance stays honest.
+#
+# Lists are hand-curated per user call 2026-12-12 — SE explicitly
+# rejected the Solanaceous grouping (tomato/chilli/potato etc.) as
+# controversial. If an authority ever objects to a specific pairing,
+# drop that crop from the family in one dict edit.
+#
+# Keys are family names; values are {cosh_id: display_name} (display
+# only for readability + debugging; the lookup uses cosh_id).
+_LC_CROP_FAMILIES: dict[str, dict[str, str]] = {
+    "cucurbits": {
+        "578bf0bf-6379-429e-b6eb-dd9e6792a13e": "Ash Gourd",
+        "84f3cbe8-4e10-4051-a9a0-21e05c0098fc": "Bitter Gourd",
+        "1a2133af-d003-418a-814b-94603a5337ec": "Bottle Gourd",
+        "e8cae126-4f50-47ab-bb15-96eaa702fc55": "Ridge Gourd",
+        "8dfc7ec8-7e8a-4564-8dfa-71fd874fbacc": "Snake Gourd",
+        "300b8897-9d5c-4425-a83b-5d994c11b6da": "Ivy Gourd",
+        "95d70c63-f984-4a84-8d35-3c6603fa23e5": "Pointed gourd",
+        "bf5ef6c8-1f42-43a6-b501-cac956524c48": "Pumpkin",
+        "0f3fec90-d0a4-4c6d-8117-234cf8a9099d": "Cucumber",
+        "7098ec28-ac10-4766-907f-62d934a54ded": "Gherkin",
+        "5fe12037-67df-4781-964d-62d163f4970a": "Watermelon",
+        "39ca3d42-42c4-4903-b151-81f185e692e7": "Muskmelon",
+    },
+    "crucifers": {
+        "f40a31b5-d733-4d37-9384-3b8b5ea5b100": "Mustard",
+        "61930dda-78ad-4a82-ba01-3165e46c9860": "Cabbage",
+        "2aae4bb6-46d0-40b6-8dbb-ce1ffe99d6f8": "Cauliflower",
+        "5cab6011-94a9-4fbc-8aee-782a2285e414": "Radish",
+        "68e33826-3d6e-40b5-a239-272e58296d7b": "Turnip",
+        "3e5f9bd2-e27b-4b74-9c9f-46e75a87c27d": "Knol Khol",
+    },
+    "citrus": {
+        "f66c1866-4eb5-472b-83ec-9c75c0fc453d": "Mandarin",
+        "775d0d01-f77b-40e0-8ba1-f5b9650f8d7e": "Lemon",
+        "ad8bdd55-a6f2-4ecd-95be-6fb288ae266d": "Orange",
+        "44de300f-2afd-4e1a-ba46-ccd4f8f06f3d": "Acid Lime",
+    },
+    "capsicum": {
+        "460cbefe-d49d-4cf7-ae9a-9bf224f1510b": "Chilli",
+        "f50d4064-6e3e-4736-90cf-1deb4781b6c1": "Capsicum",
+    },
+}
+
+# Inverse lookup — populated once at import time.
+_FAMILY_BY_CROP_ID: dict[str, str] = {
+    cosh_id: family
+    for family, members in _LC_CROP_FAMILIES.items()
+    for cosh_id in members
+}
+
+
+@router.get("/client/{client_id}/advisory-library/label-claim/by-crop-group")
+async def cp_label_claim_by_crop_group(
+    client_id: str,
+    crop_cosh_id: str,
+    chemistry_class: str = CHEMISTRY_CLASS_INSECTICIDE,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """CropGroup-level view (2026-12-12) — rows for every crop in
+    the picked crop's family. Addresses regulatory asymmetry where
+    pesticide manufacturers register label claims per crop-common-name
+    (e.g., Chilli has 269 LC rows, Capsicum has 8, both same species).
+
+    Returns an empty list if the picked crop isn't in any family —
+    SE sees the "no related-crop coverage" empty state. Each row
+    carries `crop_cosh_id`, `crop_name_raw`, AND `pest_name_raw` so
+    the picker can render both chips per row.
+
+    Response shape is the same `_label_claim_row_out` as the other
+    two views, plus a header dict naming the family + the member
+    list so the SE can see the scope they're browsing.
+    """
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    family = _FAMILY_BY_CROP_ID.get(crop_cosh_id)
+    if family is None:
+        return {"family": None, "members": [], "rows": []}
+    family_ids = list(_LC_CROP_FAMILIES[family].keys())
+    rows = (await db.execute(
+        select(CibrcLabelClaimPractice)
+        .where(
+            CibrcLabelClaimPractice.chemistry_class == chemistry_class,
+            CibrcLabelClaimPractice.crop_cosh_id.in_(family_ids),
+        )
+        .order_by(
+            CibrcLabelClaimPractice.common_name_of_input,
+            CibrcLabelClaimPractice.crop_name_raw,
+            CibrcLabelClaimPractice.pest_name_raw,
+            CibrcLabelClaimPractice.source_row,
+            CibrcLabelClaimPractice.expansion_index,
+        )
+    )).scalars().all()
+    return {
+        "family": family,
+        "members": [
+            {"cosh_id": cid, "name": name}
+            for cid, name in _LC_CROP_FAMILIES[family].items()
+        ],
+        "rows": [_label_claim_row_out(r) for r in rows],
+    }
+
+
 # ── Phase 5 Chunk B (2026-12-09) — Brand List / Own Brands ────────────────
 
 @router.get("/client/{client_id}/brand-list/own-brands")
