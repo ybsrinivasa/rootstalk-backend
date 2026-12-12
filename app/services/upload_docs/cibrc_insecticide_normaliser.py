@@ -558,9 +558,13 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # of "white fly" → "Whitefly"; original CIBRC must have had "White
     # fly fly" — probably a copy-paste duplication).
     ("tomato", "whitefly fly"): "Whitefly",
-    # Apple Woolly aphid (standard English spelling) → Cosh's less-
-    # standard "Wooly Aphid" spelling (single 'o').
-    ("apple", "woolly aphid"): "Wooly Aphid",
+    # Apple "Woolly Aphid" is the Cosh canonical (two L's, verified
+    # 2026-12-12 against cosh_pest_list CSV). The earlier assumption
+    # that Cosh used "Wooly Aphid" (single L) was wrong — the alias
+    # was degrading correct inputs to the typo. Both single- and
+    # double-L inputs now converge on "Apple - Woolly Aphid" via the
+    # wooly/wolly → Woolly substring rewrites + the existing Cosh
+    # exact match.
     # Brinjal nematode family — user generalises all specific species
     # (Root knot, Reniform) to Cosh's bare "Nematode" entry. Cosh does
     # keep "Brinjal - Reniform Nematode" separately but user's intent
@@ -668,6 +672,7 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
 
     # Apple
     ("apple", "wolly apple aphid"): "Woolly Aphid",
+    ("apple", "woolly apple aphid"): "Woolly Aphid",
     ("apple", "sanjose scale"): "Scale",
     ("apple", "green aphid"): "Aphid",
 
@@ -789,6 +794,9 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
 
     # Okra — generic Nematode Cosh entry
     ("okra", "root knot nematode"): "Nematode",
+
+    # Black Gram — CIBRC calls Pod Borer "Fruit Borer" on this crop.
+    ("black gram", "fruit borer"): "Pod Borer",
 }
 
 
@@ -1037,6 +1045,15 @@ _PEST_SKIPS: set[tuple[str, str]] = {
     ("french beans", "grey"),              # no Grey pest on French Beans
     ("cabbage", "leaf feeder"),            # too generic
     ("apple", "tortricid moth"),           # Codling Moth not in Apple Cosh
+    # 2026-12-12 PM — Cosh doesn't have these pests on these crops;
+    # CIBRC regulatory data is wider than our Cosh pest list. Skipped
+    # silently rather than left as unmatched noise. If Cosh adds them
+    # later, remove these entries.
+    ("pea", "leaf hoppers"),
+    ("black gram", "leaf hoppers"),
+    ("black gram", "whitefly"),
+    ("cumin", "leaf hoppers"),
+    ("groundnut", "leaf webber"),
     # Dosage leakage into pest column — same pattern as Okra.
     ("cucumber", "0.02 g/plant"),
     ("cucumber", "160 to 200 g/ha"),
@@ -1208,6 +1225,15 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
     # Semilooper, Hairy Caterpillar (Soybean has all three).
     ("soybean", "defoliators"): [
         "Spodoptera Caterpillar", "Semilooper", "Hairy Caterpillar",
+    ],
+    # Black Gram pod-borer complex — three Cosh canonicals: Pod
+    # Borer (bare Helicoverpa), Spotted Pod Borer, Spiny Pod Borer.
+    # Same pattern as Pigeon Pea pod borer complex.
+    ("black gram", "black gram pod borer complex"): [
+        "Pod Borer", "Spotted Pod Borer", "Spiny Pod Borer",
+    ],
+    ("black gram", "pod borer complex"): [
+        "Pod Borer", "Spotted Pod Borer", "Spiny Pod Borer",
     ],
 }
 
