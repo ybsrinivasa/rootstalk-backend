@@ -322,6 +322,16 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     # Fenobucarb). Same molecule, Cosh prefers the annotated form.
     "fenobucarb 20% + buprofezin 5% se":
         "Fenobucarb (BPMC) 20% + Buprofezin 5% SE",
+    # Bare-combo variant observed on v37 rows 2009 + 2010 (no %, no
+    # formulation suffix in CN; the AI% and Formulation Type columns
+    # carry the info). Same Cosh canonical.
+    "fenobucarb + buprofezin":
+        "Fenobucarb (BPMC) 20% + Buprofezin 5% SE",
+    # Triple combo observed on v37 rows 2011-2013 — Cosh DOESN'T use
+    # the (BPMC) annotation here (verified 2026-12-12 against the
+    # common_names_of_inputs catalog). Match Cosh verbatim.
+    "fenobucarb + buprofezin + acephate":
+        "Fenobucarb 22.5% + Buprofezin 11.25% + Acephate 2.5% ME",
     # CIBRC lists molecules in input order (Imidacloprid first);
     # Cosh canonical reorders (Carboxin first). Also adds WS formu-
     # lation suffix absent from CIBRC CN column.
