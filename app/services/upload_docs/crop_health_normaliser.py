@@ -722,6 +722,20 @@ def _auto_correct_row(row: dict) -> tuple[dict, list[dict]]:
                 "reason": "Agri-team name mapped to Cosh canonical.",
             })
 
+    # Application Method alias rename (2026-12-12). Same shape as the
+    # CN alias dict; keyed on lowercase + whitespace-collapsed.
+    am = _trim(out.get(COL_APPLICATION_METHOD))
+    if am:
+        canonical = _APPLICATION_METHOD_ALIASES.get(_cn_alias_key(am))
+        if canonical and canonical != am:
+            out[COL_APPLICATION_METHOD] = canonical
+            fixes.append({
+                "field": COL_APPLICATION_METHOD,
+                "rule": "application_method_alias",
+                "from": am, "to": canonical,
+                "reason": "Agri-team name mapped to Cosh canonical.",
+            })
+
     return out, fixes
 
 
@@ -791,6 +805,22 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     "methyl eugenol trap": "Methyl eugenol fruitfly trap",
     "cue lure trap": "Cuelure fruitfly trap",
     "cuelure trap": "Cuelure fruitfly trap",
+}
+
+
+# 2026-12-12 — agri-team → Cosh canonical for Application Method.
+# Same lookup shape as _COMMON_NAME_ALIASES (lowercase +
+# whitespace-collapsed key). Grows as the SE spots more drift.
+#
+# Known risk: "Spray" is ambiguous on its own — could mean Foliar
+# vs Soil spray. User explicitly OK'd mapping bare "Spray" → "Foliar
+# Spray" per the agri team's internal convention (Cosh also carries
+# "Soil spray" as a distinct canonical — any row that genuinely means
+# soil-spray must spell it out).
+_APPLICATION_METHOD_ALIASES: dict[str, str] = {
+    "spray": "Foliar Spray",
+    "seed furrow application": "Furrow Application",
+    "fertigation": "Apply Through Drip Irrigation",
 }
 
 
