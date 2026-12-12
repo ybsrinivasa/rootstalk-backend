@@ -805,6 +805,24 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     "methyl eugenol trap": "Methyl eugenol fruitfly trap",
     "cue lure trap": "Cuelure fruitfly trap",
     "cuelure trap": "Cuelure fruitfly trap",
+    # User call 2026-12-12 — four more disambiguations.
+    #
+    # "Magnesium sulphate": Cosh has the slash-form "Magnesium
+    # sulphate heptahydrate / Epsom Salt" + also narrower variants
+    # like "Magnesium Sulphate - 9.5%". User picks the heptahydrate
+    # slash-form as the default when bare.
+    "magnesium sulphate": "Magnesium sulphate heptahydrate / Epsom Salt",
+    # "Calcium nitrate": Cosh has "Calcium nitrate - Solid" and the
+    # inverse-worded "Liquid Calcium Nitrate". Bare → Solid per user.
+    "calcium nitrate": "Calcium nitrate - Solid",
+    # "Humic substances": Cosh has dozens of humic-prefixed variants.
+    # User picks the bare pair "Humic acid + Fulvic acid" (lowercase
+    # 'acid') as the canonical default.
+    "humic substances": "Humic acid + Fulvic acid",
+    # "Calcium chloride": Cosh has 12% / 27% / Dehydrated Granules -
+    # 30% / Liquid - 17.5%. Bare → 12% per user. Note Cosh's capital
+    # C in "Chloride" (agri writes lowercase c).
+    "calcium chloride": "Calcium Chloride - 12%",
 }
 
 
