@@ -782,6 +782,15 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     # the without-Arka form v15 actually carries.
     "iihr arka vegetable special": "Vegetable Special",
     "iihr vegetable special": "Vegetable Special",
+    # User call 2026-12-12. v15 row 246 "Methyl eugenol trap or Cue
+    # lure trap" row-expands into two rows; neither bare name is in
+    # Cosh, which uses the full "<species> fruitfly trap" form.
+    # Cosh spellings verified: "Methyl eugenol fruitfly trap" (two
+    # words at the front) and "Cuelure fruitfly trap" (ONE word
+    # "Cuelure", capital C — agri doc writes it as two words).
+    "methyl eugenol trap": "Methyl eugenol fruitfly trap",
+    "cue lure trap": "Cuelure fruitfly trap",
+    "cuelure trap": "Cuelure fruitfly trap",
 }
 
 
