@@ -827,10 +827,10 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     # " - liquid" / " - solid" suffix (user tweaked the source to
     # resolve the earlier 17:17:17-ambiguity flagged yesterday). Cosh
     # has only 17:17:17 with explicit Liquid/Solid variants + 19:19:19
-    # bare. Spacing around the dash is INCONSISTENT in Cosh (no-space
-    # for Liquid, with-space for Solid — verified by direct query),
-    # so the right-hand sides match Cosh verbatim.
-    "17:17:17 - liquid": "N:P:K(17:17:17)-Liquid",
+    # bare. Right-hand sides match Cosh verbatim — user also tidied
+    # Cosh same day so BOTH Liquid + Solid now use the " - " with
+    # spaces (was mixed no-space / with-space earlier).
+    "17:17:17 - liquid": "N:P:K(17:17:17) - Liquid",
     "17:17:17 - solid": "N:P:K(17:17:17) - Solid",
 }
 
