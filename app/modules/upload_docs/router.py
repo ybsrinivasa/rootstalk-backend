@@ -1286,7 +1286,7 @@ async def cp_library_label_claim_chips(
         ).distinct()
     )).all()
 
-    def _norm_problem(s: Optional[str]) -> str:
+    def _norm_problem(s):
         return " ".join((s or "").lower().split())
 
     pest_cosh_by_problem: dict[str, str] = {}
