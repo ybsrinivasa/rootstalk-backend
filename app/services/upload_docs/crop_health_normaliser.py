@@ -823,6 +823,15 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     # 30% / Liquid - 17.5%. Bare → 12% per user. Note Cosh's capital
     # C in "Chloride" (agri writes lowercase c).
     "calcium chloride": "Calcium Chloride - 12%",
+    # User call 2026-12-12 — agri doc now disambiguates with
+    # " - liquid" / " - solid" suffix (user tweaked the source to
+    # resolve the earlier 17:17:17-ambiguity flagged yesterday). Cosh
+    # has only 17:17:17 with explicit Liquid/Solid variants + 19:19:19
+    # bare. Spacing around the dash is INCONSISTENT in Cosh (no-space
+    # for Liquid, with-space for Solid — verified by direct query),
+    # so the right-hand sides match Cosh verbatim.
+    "17:17:17 - liquid": "N:P:K(17:17:17)-Liquid",
+    "17:17:17 - solid": "N:P:K(17:17:17) - Solid",
 }
 
 
