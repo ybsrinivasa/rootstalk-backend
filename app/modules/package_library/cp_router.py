@@ -181,6 +181,45 @@ async def cp_get_package_library_for_crop(
     }
 
 
+@router.get(
+    "/client/{client_id}/package-library/{crop_cosh_id}/label-claim-chips",
+)
+async def cp_package_library_label_claim_chips(
+    client_id: str, crop_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Per-library-practice Label Claim relevance chips for one crop's
+    Package Library.
+
+    Response: ``{chips: {<library_practice_id>: "CROP" | "CROP_GROUP"}}``.
+    Package Library has no pest axis so the PEST tier never fires —
+    only CROP / CROP_GROUP tiers surface. Rows with no match omitted.
+    """
+    await _assert_view(db, current_user.id, client_id)
+    rows = (await db.execute(
+        select(PackageCropPractice).where(
+            PackageCropPractice.crop_cosh_id == crop_cosh_id,
+            PackageCropPractice.status == PackagePracticeStatus.ACTIVE,
+        )
+    )).scalars().all()
+    molecules: list[dict] = []
+    for r in rows:
+        cn = (r.elements or {}).get("COMMON_NAME") or {}
+        molecules.append({
+            "key": r.id,
+            "cosh_ref": cn.get("cosh_ref"),
+            "value": cn.get("value") or r.common_name_of_input,
+        })
+    from app.services.upload_docs.label_claim_relevance import (
+        label_claim_relevance_for_library_rows,
+    )
+    chips = await label_claim_relevance_for_library_rows(
+        db, crop_cosh_id=crop_cosh_id, molecules=molecules,
+    )
+    return {"chips": chips}
+
+
 # ── Composer ─────────────────────────────────────────────────────────
 
 class ComposeIn(BaseModel):

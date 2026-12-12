@@ -2074,6 +2074,34 @@ async def activate_standard_response(
     return _serialise_standard_response(sr)
 
 
+@router.get("/client/{client_id}/standard-responses/{sr_id}/label-claim-chips")
+async def get_standard_response_label_claim_chips(
+    client_id: str, sr_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Per-Practice Label Claim relevance chips for one Q&A Standard
+    Response. Response: ``{chips: {<practice_id>: "CROP" | "CROP_GROUP"}}``.
+    Crop-agnostic SRs (``crop_cosh_id`` NULL) return an empty dict —
+    regulatory context is undefined without a crop. SRs have no pest
+    axis so the PEST tier never fires.
+    """
+    await _assert_portal_member(db, current_user.id, client_id)
+    sr = (await db.execute(
+        select(StandardResponse).where(
+            StandardResponse.id == sr_id,
+            StandardResponse.client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if not sr:
+        raise HTTPException(status_code=404, detail="Standard response not found")
+    from app.services.upload_docs.label_claim_relevance import (
+        label_claim_relevance_for_standard_response,
+    )
+    chips = await label_claim_relevance_for_standard_response(db, sr_id)
+    return {"chips": chips}
+
+
 @router.delete("/client/{client_id}/standard-responses/{sr_id}", status_code=204)
 async def delete_standard_response(
     client_id: str,

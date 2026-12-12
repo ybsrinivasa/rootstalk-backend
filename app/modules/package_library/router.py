@@ -616,6 +616,43 @@ async def get_practice(
     return _practice_to_out(row)
 
 
+@router.get("/sa/package-practices-label-claim-chips")
+async def sa_package_library_label_claim_chips(
+    crop_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Per-practice Label Claim relevance chips for the SA Portal
+    Package Library view, scoped to one crop.
+
+    Response: ``{chips: {<practice_id>: "CROP" | "CROP_GROUP"}}``.
+    Includes DRAFT practices too (SA/CM sees the full lifecycle
+    unlike the CP view which filters to ACTIVE). Rows with no match
+    are omitted.
+    """
+    _require_sa_or_cm(current_user)
+    rows = (await db.execute(
+        select(PackageCropPractice).where(
+            PackageCropPractice.crop_cosh_id == crop_cosh_id,
+        )
+    )).scalars().all()
+    molecules: list[dict] = []
+    for r in rows:
+        cn = (r.elements or {}).get("COMMON_NAME") or {}
+        molecules.append({
+            "key": r.id,
+            "cosh_ref": cn.get("cosh_ref"),
+            "value": cn.get("value") or r.common_name_of_input,
+        })
+    from app.services.upload_docs.label_claim_relevance import (
+        label_claim_relevance_for_library_rows,
+    )
+    chips = await label_claim_relevance_for_library_rows(
+        db, crop_cosh_id=crop_cosh_id, molecules=molecules,
+    )
+    return {"chips": chips}
+
+
 @router.post(
     "/sa/package-practices", response_model=PracticeOut, status_code=201,
 )

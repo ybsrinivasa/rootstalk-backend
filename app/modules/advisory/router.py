@@ -10625,10 +10625,11 @@ async def get_sp_label_claim_chips(
     current_user: User = Depends(get_current_user),
 ):
     """Per-Practice Label Claim relevance chips for one SpRec.
-    Response: `{chips: {<practice_id>: "PEST" | "CROP"}}`. Practices
-    with no chip are omitted. Both SA + CA portals call this alongside
-    the primary SP details fetch to render Pest/Crop Label Claim
-    badges next to each chemistry Practice.
+    Response: ``{chips: {<practice_id>: "PEST" | "CROP" | "CROP_GROUP"}}``.
+    Practices with no chip are omitted. Both SA + CA portals call
+    this alongside the primary SP details fetch to render Pest /
+    Crop / CropGroup Label Claim badges next to each chemistry
+    Practice.
     """
     await _assert_can_view_client_advisory(db, current_user.id, client_id)
     # Sanity: SpRec exists and belongs to this client.
@@ -10644,6 +10645,26 @@ async def get_sp_label_claim_chips(
         label_claim_relevance_for_sp,
     )
     chips = await label_claim_relevance_for_sp(db, sp_id)
+    return {"chips": chips}
+
+
+@router.get("/client/{client_id}/packages/{package_id}/label-claim-chips")
+async def get_package_label_claim_chips(
+    client_id: str, package_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Per-Practice Label Claim relevance chips for one CCA Package.
+    Response: ``{chips: {<practice_id>: "CROP" | "CROP_GROUP"}}``.
+    Packages have no pest axis so the PEST tier never fires — only
+    CROP / CROP_GROUP tiers surface here.
+    """
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    await _get_package(db, package_id, client_id)  # 404s on missing / wrong client
+    from app.services.upload_docs.label_claim_relevance import (
+        label_claim_relevance_for_package,
+    )
+    chips = await label_claim_relevance_for_package(db, package_id)
     return {"chips": chips}
 
 

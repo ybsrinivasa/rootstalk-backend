@@ -1249,6 +1249,44 @@ async def cp_get_library_for_crop(
     }
 
 
+@router.get("/client/{client_id}/advisory-library/{crop_cosh_id}/label-claim-chips")
+async def cp_library_label_claim_chips(
+    client_id: str,
+    crop_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Per-library-row Label Claim relevance chips for one crop's
+    advisory library.
+
+    Response: ``{chips: {<library_row_id>: "CROP" | "CROP_GROUP"}}``.
+    Library browse views don't carry a pest context — the chip answers
+    the regulatory-scope question only (approved for THIS crop vs a
+    related crop in the same family). Rows with no match are omitted.
+    """
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+    rows = (await db.execute(
+        select(SpecificProblemPractice).where(
+            SpecificProblemPractice.crop_cosh_id == crop_cosh_id,
+        )
+    )).scalars().all()
+    molecules = [
+        {
+            "key": r.id,
+            "cosh_ref": r.common_name_cosh_id,
+            "value": r.common_name_of_input,
+        }
+        for r in rows
+    ]
+    from app.services.upload_docs.label_claim_relevance import (
+        label_claim_relevance_for_library_rows,
+    )
+    chips = await label_claim_relevance_for_library_rows(
+        db, crop_cosh_id=crop_cosh_id, molecules=molecules,
+    )
+    return {"chips": chips}
+
+
 from pydantic import BaseModel
 
 
