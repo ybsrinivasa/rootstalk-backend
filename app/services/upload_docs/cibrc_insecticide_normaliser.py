@@ -661,6 +661,134 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("tomato", "tobacco"): "Spodoptera Caterpillar",
     # Sugarcane: "Early shoot" is a truncation of "Early Shoot Borer".
     ("sugarcane", "early shoot"): "Early Shoot Borer",
+
+    # ── 2026-12-12 PM: user report batch #2 (remaining 119 unmatched) ─
+    # Each entry below targets one of the specific CIBRC spellings seen
+    # in the staging v37 upload. Grouped by crop for readability.
+
+    # Apple
+    ("apple", "wolly apple aphid"): "Woolly Aphid",
+    ("apple", "sanjose scale"): "Scale",
+    ("apple", "green aphid"): "Aphid",
+
+    # Banana — Burrowing nematode (= Radopholus similis) maps to the
+    # generic Nematode Cosh entry (Banana has no Burrowing-specific
+    # canonical).
+    ("banana", "burrowing nematode"): "Nematode",
+    ("banana", "radopholus similis"): "Nematode",
+
+    # Bitter Gourd — Leaf Caterpillars is the generic term for the
+    # cucurbit Pumpkin Caterpillar (Diaphania indica).
+    ("bitter gourd", "leaf caterpillars"): "Pumpkin Caterpillar",
+
+    # Brinjal
+    ("brinjal", "two spotted spider mite"): "Mite",
+    ("brinjal", "red spider"): "Mite",
+
+    # Cabbage
+    ("cabbage", "cabbage aphid"): "Aphid",
+    ("cabbage", "mustard aphid"): "Aphid",
+    ("cabbage", "diamond moth back"): "Diamond Back Moth",
+    ("cabbage", "dbm"): "Diamond Back Moth",
+
+    # Cauliflower
+    ("cauliflower", "mustard aphid"): "Aphid",
+    ("cauliflower", "fruit borer"): "Head Borer",
+
+    # Chilli — CIBRC uses many redundant-prefix + colloquial variants.
+    # All Chilli "fruit borer"-like rows collapse to Fruit Borer.
+    ("chilli", "yellow"): "Mite/Yellow Mite",
+    ("chilli", "chilli yellow mite"): "Mite/Yellow Mite",
+    ("chilli", "borer"): "Fruit Borer",
+    ("chilli", "chilli fruit"): "Fruit Borer",
+    ("chilli", "chilli fruit borer"): "Fruit Borer",
+    ("chilli", "chilli thrips"): "Thrips",
+    ("chilli", "pod borer"): "Fruit Borer",
+    ("chilli", "gram pod borer"): "Fruit Borer",
+    ("chilli", "fruit borer complex"): "Fruit Borer",
+
+    # Chickpea
+    ("chickpea", "gram pod borer"): "Pod Borer/Helicoverpa Caterpillar",
+
+    # Citrus
+    ("citrus", "citrus psylla"): "Psylla",
+    ("citrus", "black citrus"): "Aphid",
+
+    # Cotton — bollworm complex + sucking + jassid variants
+    ("cotton", "cotton mealybug"): "Mealybug",
+    ("cotton", "aphis"): "Aphid",
+    ("cotton", "jassid (leaf hopper)"): "Leaf Hopper",
+    ("cotton", "jassid s"): "Leaf Hopper",
+
+    # Cucumber
+    ("cucumber", "cucumber moth"): "Pumpkin Caterpillar",
+
+    # Gherkin
+    ("gherkin", "red pumpkin beetle"): "Pumpkin Beetle",
+    ("gherkin", "fruit borer"): "Fruit Fly",
+
+    # Grapes
+    ("grapes", "red spider mite"): "Mite",
+
+    # Groundnut
+    ("groundnut", "groundnut leaf minor"): "Leaf Miner",
+    # Tikka disease = Late Leaf Spot (Cercosporidium personatum).
+    ("groundnut", "tikka leaf spot"): "Late Leaf Spot",
+
+    # Jowar
+    ("jowar", "red spider mite"): "Mite",
+    ("jowar", "ear head midge"): "Midge",
+    ("jowar", "earhead midge"): "Midge",
+
+    # Maize
+    ("maize", "stem fly"): "Shoot Fly",
+    ("maize", "(faw)"): "Fall Armyworm",
+
+    # Pomegranate — the "Pomegranate butterfly" is Deudorix epijarbas,
+    # colloquially the fruit-borer of pomegranate.
+    ("pomegranate", "pomegranate butterfly"): "Fruit Borer",
+
+    # Rice (incl. Paddy variants — crop canonicalisation strips the
+    # paren/alias upstream, so keys are scoped to "rice"). All
+    # redundant-prefix rows collapse.
+    ("rice", "rice gall midge"): "Gall Midge",
+    ("rice", "rice yellow stem borer"): "Stem Borer",
+    ("rice", "rice case worm"): "Caseworm",
+    ("rice", "rice ear head bug"): "Gundhi Bug",
+    ("rice", "white backed plant"): "White Backed Plant Hopper",
+    ("rice", "medinalis)"): "Leaf Folder",
+    ("rice", "blast"): "Leaf Blast",
+    ("rice", "and glume discoloration"): "Grain Discoloration",
+    ("rice", "and blast disease"): "Leaf Blast",
+
+    # Sesamum
+    ("sesamum", "leaf webber"): "Leaf Webber and Capsule Borer",
+
+    # Soybean
+    ("soybean", "shoot fly"): "Stem Fly",
+    ("soybean", "girdle"): "Girdle Beetle",
+
+    # Sugarcane — bare "Shoot borer" on Sugarcane most commonly means
+    # Early Shoot Borer (Chilo infuscatellus). "Early" alone is a
+    # truncation of the same.
+    ("sugarcane", "shoot borer"): "Early Shoot Borer",
+    ("sugarcane", "early"): "Early Shoot Borer",
+
+    # Sunflower
+    ("sunflower", "bihar hairy caterpillar"): "Hairy Caterpillar",
+
+    # Tomato — pinworm + mite variants
+    ("tomato", "two spotted spider mite"): "Red Spider Mite",
+    ("tomato", "tomato pinworm"): "Pinworm",
+    ("tomato", "mite"): "Red Spider Mite",
+    ("tomato", "mites"): "Red Spider Mite",
+    ("tomato", "early blight leaf spot"): "Early Blight",
+
+    # Wheat
+    ("wheat", "ear head caterpillar"): "Armyworm/Oriental Armyworm",
+
+    # Okra — generic Nematode Cosh entry
+    ("okra", "root knot nematode"): "Nematode",
 }
 
 
@@ -717,6 +845,42 @@ _PEST_SUBSTRING_REWRITES: list[tuple[re.Pattern, str, str]] = [
         re.compile(r"\bwooly\b", re.IGNORECASE),
         "Woolly",
         "pest_wooly_spelling",
+    ),
+    # "wolly" (single L, variant typo of Wooly) → "Woolly".
+    (
+        re.compile(r"\bwolly\b", re.IGNORECASE),
+        "Woolly",
+        "pest_wolly_spelling",
+    ),
+    # "helicovepra" → "Helicoverpa" (letter swap typo, 2026-12-12).
+    (
+        re.compile(r"\bhelicovepra\b", re.IGNORECASE),
+        "Helicoverpa",
+        "pest_helicovepra_spelling",
+    ),
+    # "shoofly" (no t) → "Shoot Fly". Observed on Maize.
+    (
+        re.compile(r"\bshoofly\b", re.IGNORECASE),
+        "Shoot Fly",
+        "pest_shoofly_spelling",
+    ),
+    # "leaf minor" → "Leaf Miner" (minor/miner homophone typo).
+    (
+        re.compile(r"\bleaf\s+minor\b", re.IGNORECASE),
+        "Leaf Miner",
+        "pest_leaf_minor_spelling",
+    ),
+    # "ball worm" / "ball worms" → "Bollworm" / "Bollworms" (Ba vs Bo
+    # typo). Observed on Cotton. Collapses to the bollworm family.
+    (
+        re.compile(r"\bball\s+worms\b", re.IGNORECASE),
+        "Bollworms",
+        "pest_ball_worms_canonical",
+    ),
+    (
+        re.compile(r"\bball\s+worm\b", re.IGNORECASE),
+        "Bollworm",
+        "pest_ball_worm_canonical",
     ),
     # "semi looper" / "semi-looper" (CIBRC splits with a space OR a
     # hyphen) → Cosh's "Semilooper" (no separator). Castor had the
@@ -853,6 +1017,31 @@ _PEST_SKIPS: set[tuple[str, str]] = {
     # Name column. No recoverable pest info; skip silently.
     ("okra", "0.02 g/plant"),
     ("okra", "800 to 910 g/ha"),
+    # ── 2026-12-12 PM: more data-entry fragments + junk observed on
+    # the v37 CIBRC xlsx that have no recoverable canonical.
+    ("rice", "rice"),                      # truncated to crop name
+    ("rice", "38igut"),                    # alphanumeric junk
+    ("rice", "and diseases viz"),          # prose fragment
+    ("rice", "yellow"),                    # ambiguous (stem borer? dwarf?)
+    ("rice", "diseases: sheath"),          # prose fragment
+    ("rice", "sheath"),                    # ambiguous (sheath blight/rot)
+    ("chilli", "and"),                     # conjunction-only fragment
+    ("chilli", "chilli fruit"),            # covered by alias, kept for safety
+    ("chilli", "white mite"),              # ambiguous (spider vs yellow mite)
+    ("tomato", "leaf"),                    # fragment
+    ("tomato", "miner"),                   # fragment
+    ("soybean", "beetle"),                 # ambiguous
+    ("soybean", "caterpillar"),            # ambiguous
+    ("tomato", "caterpillar"),             # ambiguous
+    ("sugarcane", "borer"),                # ambiguous (5 borer variants)
+    ("french beans", "grey"),              # no Grey pest on French Beans
+    ("cabbage", "leaf feeder"),            # too generic
+    ("apple", "tortricid moth"),           # Codling Moth not in Apple Cosh
+    # Dosage leakage into pest column — same pattern as Okra.
+    ("cucumber", "0.02 g/plant"),
+    ("cucumber", "160 to 200 g/ha"),
+    ("pomegranate", "0.20g/ dripper"),
+    ("pomegranate", "0.80 g/ plant"),
 }
 
 # (2) Global rename: raw suffix key → canonical suffix, regardless of crop.
@@ -862,6 +1051,8 @@ _PEST_ALIASES_GLOBAL: dict[str, str] = {
     # Plural → singular Cosh canonicals (user call 2026-12-06).
     "aphids": "Aphid",
     "whiteflies": "Whitefly",
+    "leaf hoppers": "Leaf Hopper",
+    "leafhoppers": "Leaf Hopper",
     # 2026-12-12 — "Tobacco leaf eating caterpillar" is the colloquial
     # name for Spodoptera litura in CIBRC paperwork. Cosh canonical is
     # "Spodoptera Caterpillar" (available on Cotton, Cabbage, and ~25
@@ -869,6 +1060,16 @@ _PEST_ALIASES_GLOBAL: dict[str, str] = {
     # picks it up automatically.
     "tobacco leaf eating caterpillar": "Spodoptera Caterpillar",
     "tobacco leaf eating caterpillars": "Spodoptera Caterpillar",
+    # Generic "Leaf eating caterpillar" without the Tobacco prefix also
+    # means Spodoptera litura in CIBRC paperwork. Observed on Tomato +
+    # Groundnut 2026-12-12.
+    "leaf eating caterpillar": "Spodoptera Caterpillar",
+    "leaf eating caterpillars": "Spodoptera Caterpillar",
+    # Trailing slash variant (`Tomato - Leaf eating caterpillar/`).
+    "leaf eating caterpillar/": "Spodoptera Caterpillar",
+    # Plural "Cut worms" → singular Cosh canonical.
+    "cut worms": "Cutworm",
+    "cut worm": "Cutworm",
     # Root Grub(s) ↔ White Grub(s): universally equivalent in Cosh
     # (slash-form canonical `{Crop} - Root Grub/White Grub`). CIBRC
     # canonical is `White Grub` (set by the whitegrub-regex rewrite
@@ -970,6 +1171,43 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
     ("chilli", "mites"): [
         "Mite/Spider Mite",
         "Mite/Yellow Mite",
+    ],
+
+    # ── 2026-12-12 PM: multi-pest run-on cells observed on v37 xlsx.
+    # These don't carry a hard separator the multi-pest splitter can
+    # detect — hand-curated expansions for the specific wordings.
+    ("brinjal", "leucinodes orbonalis aphids"): [
+        "Shoot and Fruit Borer", "Aphid",
+    ],
+    ("brinjal", "aphis gossypii thrips- thrips tabaci"): [
+        "Aphid", "Thrips",
+    ],
+    ("bitter gourd", "aphis gossypii pumpkin"): [
+        "Aphid", "Pumpkin Caterpillar",
+    ],
+    ("bitter gourd", "caterpillar- diaphania indica"): ["Pumpkin Caterpillar"],
+    ("ridge gourd", "aphis gossypii pumpkin"): [
+        "Aphid", "Pumpkin Caterpillar",
+    ],
+    ("ridge gourd", "caterpillar- diaphania indica"): ["Pumpkin Caterpillar"],
+    ("watermelon", "aphis gossypii leaf miner"): [
+        "Aphid", "Leaf Miner",
+    ],
+    ("cotton", "jassid whitefly"): ["Leaf Hopper", "Whitefly"],
+    ("cotton", "helicoverpa armigera thrips"): [
+        "American Bollworm", "Thrips",
+    ],
+    ("tomato", "helicoverpa armigera leaf miner: liriomyza trifolii thrips"): [
+        "Fruit Borer", "Serpentine Leaf Miner", "Thrips",
+    ],
+    ("cotton", "pectinophora gossypiella leaf worm: spodoptera caterpillar american"): [
+        "Pink Bollworm", "Spodoptera Caterpillar", "American Bollworm",
+    ],
+    # Soybean "Defoliators" — generic umbrella for leaf-eating
+    # caterpillars. Cosh entries that fit: Spodoptera Caterpillar,
+    # Semilooper, Hairy Caterpillar (Soybean has all three).
+    ("soybean", "defoliators"): [
+        "Spodoptera Caterpillar", "Semilooper", "Hairy Caterpillar",
     ],
 }
 
@@ -1103,10 +1341,24 @@ def _apply_pest_aliases_and_expand(
         return _expand(umb[0], umb[1])
 
     # (6) Multi-pest split — rolls into _expand because every fragment
-    # becomes its own row.
+    # becomes its own row. Each fragment runs through the alias ladder
+    # (scoped → global → exact) so "Fruit borer; Leaf miner" on Tomato
+    # emits ("Tomato - Fruit Borer", "Tomato - Serpentine Leaf Miner")
+    # not the raw fragments which wouldn't Cosh-match on their own.
     frags = split_multi_pest(suffix_key, crop_bucket)
     if frags and len(frags) >= 2:
-        return _expand(frags, "multi_pest_split")
+        canonical: list[str] = []
+        for frag in frags:
+            f = frag.strip()
+            f_low = f.lower()
+            mapped = (
+                _PEST_ALIASES.get((crop_key, f_low))
+                or _PEST_ALIASES_GLOBAL.get(f_low)
+                or crop_bucket.get("exact", {}).get(f_low)
+                or f  # fall through — Cosh match stage flags it
+            )
+            canonical.append(mapped)
+        return _expand(canonical, "multi_pest_split")
 
     # (7) Fuzzy fallback (last resort, abstain when ambiguous).
     fuz = resolve_fuzzy(suffix_key, crop_bucket)

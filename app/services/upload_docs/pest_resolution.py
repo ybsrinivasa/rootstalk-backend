@@ -370,6 +370,12 @@ _UMBRELLA_EXPANSIONS: dict[tuple[str, str], list[str]] = {
         "Aphid", "Leaf Hopper", "Mealybug", "Mirid Bug",
         "Mite", "Thrips", "Whitefly",
     ],
+    # CIBRC also writes "Sucking insects" (lowercase i) + "Sucking
+    # Insects" — both lowercase to "sucking insects" in the key.
+    ("cotton", "sucking insects"): [
+        "Aphid", "Leaf Hopper", "Mealybug", "Mirid Bug",
+        "Mite", "Thrips", "Whitefly",
+    ],
     ("chilli", "sucking pest"): [
         "Aphid", "Leaf Hopper", "Mealybug",
         "Mite/Spider Mite", "Mite/Yellow Mite", "Thrips", "Whitefly",
