@@ -1047,12 +1047,14 @@ _PEST_SKIPS: set[tuple[str, str]] = {
     ("apple", "tortricid moth"),           # Codling Moth not in Apple Cosh
     # 2026-12-12 PM — Cosh doesn't have these pests on these crops;
     # CIBRC regulatory data is wider than our Cosh pest list. Skipped
-    # silently rather than left as unmatched noise. If Cosh adds them
-    # later, remove these entries.
-    ("pea", "leaf hoppers"),
-    ("black gram", "leaf hoppers"),
+    # silently rather than left as unmatched noise. Entries are keyed
+    # on the PRE-alias CIBRC form ("jassids") because the skip check
+    # fires BEFORE the global alias (`jassids → Leaf hoppers`).
+    # If Cosh adds the pest for the crop later, remove.
+    ("pea", "jassids"),
+    ("black gram", "jassids"),
     ("black gram", "whitefly"),
-    ("cumin", "leaf hoppers"),
+    ("cumin", "jassids"),
     ("groundnut", "leaf webber"),
     # Dosage leakage into pest column — same pattern as Okra.
     ("cucumber", "0.02 g/plant"),
