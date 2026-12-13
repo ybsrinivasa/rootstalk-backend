@@ -2218,7 +2218,26 @@ async def cp_list_label_claim_chemistry_classes(
         {"value": c, "label": _LABELS.get(c, c.title())}
         for c in sorted(classes, key=lambda c: (_ORDER.get(c, 99), c))
     ]
+    # 2026-12-13 — prepend an "All" sentinel when 2+ chemistries are
+    # live. Drives the Option-A chemistry filter UX on the CP LC tab.
+    if len(out) > 1:
+        out.insert(0, {"value": _CHEMISTRY_CLASS_ALL, "label": "All"})
     return out
+
+
+# 2026-12-13 — Chemistry filter sentinel. "ALL" means "union across
+# every chemistry class present in the library" — the LC browse +
+# compose modal use this for the Option-A UX (single Label Claim tab
+# with a chemistry filter chip set including All).
+_CHEMISTRY_CLASS_ALL = "ALL"
+
+
+def _chemistry_filter(column, chemistry_class: str):
+    """Returns a SQLAlchemy clause for the chemistry_class filter.
+    When chemistry_class == ALL, returns TRUE so no filter applies."""
+    if chemistry_class == _CHEMISTRY_CLASS_ALL:
+        return True
+    return column == chemistry_class
 
 
 @router.get("/client/{client_id}/advisory-library/label-claim/crops")
@@ -2239,7 +2258,7 @@ async def cp_list_label_claim_crops(
     await _assert_can_view_client_advisory(db, current_user.id, client_id)
     crop_ids = (await db.execute(
         select(CibrcLabelClaimPractice.crop_cosh_id).distinct().where(
-            CibrcLabelClaimPractice.chemistry_class == chemistry_class,
+            _chemistry_filter(CibrcLabelClaimPractice.chemistry_class, chemistry_class),
             CibrcLabelClaimPractice.crop_cosh_id.isnot(None),
         )
     )).scalars().all()
@@ -2272,7 +2291,7 @@ async def cp_list_label_claim_pests(
     await _assert_can_view_client_advisory(db, current_user.id, client_id)
     pest_ids = (await db.execute(
         select(CibrcLabelClaimPractice.pest_cosh_id).distinct().where(
-            CibrcLabelClaimPractice.chemistry_class == chemistry_class,
+            _chemistry_filter(CibrcLabelClaimPractice.chemistry_class, chemistry_class),
             CibrcLabelClaimPractice.crop_cosh_id == crop_cosh_id,
             CibrcLabelClaimPractice.pest_cosh_id.isnot(None),
         )
@@ -2313,7 +2332,7 @@ async def cp_label_claim_by_pest(
     rows = (await db.execute(
         select(CibrcLabelClaimPractice)
         .where(
-            CibrcLabelClaimPractice.chemistry_class == chemistry_class,
+            _chemistry_filter(CibrcLabelClaimPractice.chemistry_class, chemistry_class),
             CibrcLabelClaimPractice.crop_cosh_id == crop_cosh_id,
             CibrcLabelClaimPractice.pest_cosh_id == pest_cosh_id,
         )
@@ -2348,7 +2367,7 @@ async def cp_label_claim_by_crop(
     rows = (await db.execute(
         select(CibrcLabelClaimPractice)
         .where(
-            CibrcLabelClaimPractice.chemistry_class == chemistry_class,
+            _chemistry_filter(CibrcLabelClaimPractice.chemistry_class, chemistry_class),
             CibrcLabelClaimPractice.crop_cosh_id == crop_cosh_id,
         )
         .order_by(
@@ -2450,7 +2469,7 @@ async def cp_label_claim_by_crop_group(
     rows = (await db.execute(
         select(CibrcLabelClaimPractice)
         .where(
-            CibrcLabelClaimPractice.chemistry_class == chemistry_class,
+            _chemistry_filter(CibrcLabelClaimPractice.chemistry_class, chemistry_class),
             CibrcLabelClaimPractice.crop_cosh_id.in_(family_ids),
         )
         .order_by(
