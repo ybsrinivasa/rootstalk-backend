@@ -226,6 +226,10 @@ _CROP_ALIASES: dict[str, str] = {
     "apples": "Apple",
     # Cluster Beans (plural) → Cluster Bean
     "cluster beans": "Cluster Bean",
+    # Cherries (plural) → Cherry
+    "cherries": "Cherry",
+    # Roses (plural) → Rose
+    "roses": "Rose",
     # 2026-12-13 — Fungicide doc additions. Extractor chemistry-
     # verified: CIBRC lists Moong and Urd separately, so "Bean" alone
     # must be French Beans (all three "Bean" fungicide claims — Rust,
@@ -1033,6 +1037,158 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # Mango. Cosh canonical = bare "Dieback". Trailing period on
     # "spp." is stripped by _strip_trail upstream.
     ("mango", "botryosphaeria spp"): "Dieback",
+
+    # ── 2026-12-13 batch #4 (recheck pass against Cosh) ─────────────
+    # Apple
+    ("apple", "apple scab"): "Scab",
+    ("apple", "apple blotch"): "Alternaria Blotch",
+    ("apple", "leaf scab"): "Scab",
+    ("apple", "fruit scab"): "Scab",
+    ("apple", "marssonina leaf blotch"): "Premature Leaf Fall",
+    ("apple", "premature leaf fall disease"): "Premature Leaf Fall",
+    ("apple", "alternaria leaf spot"): "Alternaria Leaf Blight",
+    ("apple", "alternaria leaf spot and blight"): "Alternaria Leaf Blight",
+    ("apple", "alternaria spot/blight"): "Alternaria Leaf Blight",
+    # Scientific names → Cosh commons on Apple.
+    ("apple", "botrytis cinerea"): "Grey Mold",
+    ("apple", "penicillium sp"): "Blue Mold",
+    ("apple", "alternaria alternata"): "Alternaria Blotch",
+    ("apple", "mucor piriformis"): "Mucor Rot",
+
+    # Rice blast + bakanae + dirty panicle variants
+    ("rice", "rice blast"): "Leaf Blast",
+    ("rice", "blast disease"): "Leaf Blast",
+    ("rice", "blast of rice"): "Leaf Blast",
+    ("rice", "panicle blast"): "Neck Blast",
+    ("rice", "bakanae"): "Bakane Disease",
+    ("rice", "dirty panicle complex"): "Grain Discoloration",
+    ("rice", "dirty panicles- grain discoloration"): "Grain Discoloration",
+    ("rice", "dirty panicle disease"): "Grain Discoloration",
+    ("rice", "glume discoloration"): "Grain Discoloration",
+    ("rice", "rice sheath blight"): "Sheath Blight",
+
+    # Wheat rusts + blight + bunt + root aphid
+    ("wheat", "black rust"): "Rust/Stem Rust",
+    ("wheat", "blight"): "Leaf Blight",
+    ("wheat", "leaf rust"): "Rust/Brown Rust",
+    ("wheat", "blast like disease"): "Blast",
+    ("wheat", "root aphid"): "Aphid",
+
+    # Maize downy mildew + blight + rust variants
+    ("maize", "sorghum downy mildew"): "Downy Mildew",
+    ("maize", "sugarcane downy mildew"): "Downy Mildew",
+    ("maize", "phillippine downy mildew"): "Downy Mildew",
+    ("maize", "browny stripe downy mildew"): "Downy Mildew",
+    ("maize", "common rust"): "Rust",
+    ("maize", "turcicum blight"): "Leaf Blight",
+    ("maize", "northern leaf blight"): "Leaf Blight",
+    ("maize", "southern leaf blight"): "Leaf Blight",
+    ("maize", "northern corn leaf blight"): "Leaf Blight",
+    ("maize", "southern corn leaf blight"): "Leaf Blight",
+    ("maize", "blight"): "Leaf Blight",
+
+    # Chilli — Anthracnose umbrella covers CIBRC's many fruit-rot /
+    # ripe-rot / leaf-spot labels (all Colletotrichum capsici).
+    ("chilli", "anthracnose leaf spot"): "Anthracnose",
+    ("chilli", "anthracnose diseases"): "Anthracnose",
+    ("chilli", "anthracnose fruit rot"): "Anthracnose",
+    ("chilli", "ripe rot"): "Anthracnose",
+    ("chilli", "fruit rot/spots"): "Anthracnose",
+    ("chilli", "powdery mildew"): "Powdery Mildew",  # safety belt
+
+    # Soybean
+    ("soybean", "rhizoctonia root rot"): "Root Rot",
+    ("soybean", "stem blight"): "Pod and Stem Blight",
+
+    # Pomegranate
+    ("pomegranate", "alternaria fruit spot"): "Fruit Spot",
+    ("pomegranate", "anthracnose disease"): "Anthracnose",
+    ("pomegranate", "cercospora leaf spot"): "Leaf and Fruit Spot",
+    ("pomegranate", "alternaria leaf spot"): "Leaf and Fruit Spot",
+    ("pomegranate", "leaf spots"): "Leaf and Fruit Spot",
+    ("pomegranate", "phytophthora fruit rot"): "Fruit Rot",
+
+    # Citrus
+    ("citrus", "bacterial canker"): "Canker",
+    ("citrus", "alternaria spot"): "Leaf Spot",
+    ("citrus", "gummosis"): "Gummosis",
+    ("citrus", "phytophthora foot rot"): "Gummosis",
+
+    # Chickpea Wilt — all paren variants collapse to bare "wilt"
+    # after paren-strip. One scoped alias handles them all.
+    ("chickpea", "wilt"): "Fusarium Wilt",
+
+    # Cotton
+    ("cotton", "alternaria leaf blight"): "Alternaria Leaf Spot",
+    ("cotton", "alternaria leaf"): "Alternaria Leaf Spot",
+    ("cotton", "boll rot complex"): "Boll Rot",
+
+    # Cumin — paren-strip collapses "cumin blight (alternaria burnsii)"
+    # to "cumin blight".
+    ("cumin", "cumin blight"): "Blight",
+    ("cumin", "early blight"): "Blight",
+
+    # Groundnut
+    ("groundnut", "tikka leaf spot disease"): "Late Leaf Spot",
+    ("groundnut", "sclerotium rot"): "Stem Rot",
+
+    # Black Gram — plural + "disease" suffix variants collapse.
+    ("black gram", "leaf spot disease"): "Cercospora Leaf Spot",
+    ("black gram", "leaf spots"): "Cercospora Leaf Spot",
+
+    # Pea
+    ("pea", "ascochyta foot rot"): "Ascochyta Blight",
+
+    # Mango — scientific name aliases.
+    ("mango", "diplodia spp"): "Dieback",
+    ("mango", "colletotrichum gloeosporiodes"): "Anthracnose",
+
+    # Banana Sigatoka family — all CIBRC spellings → Cosh's bare Leaf
+    # Spot (the Sigatoka diseases are Mycosphaerella spp. that cause
+    # leaf-spotting).
+    ("banana", "sigatoka leaf spot/blight"): "Leaf Spot",
+    ("banana", "sigatoka leaf spots"): "Leaf Spot",
+    ("banana", "sigatoka"): "Leaf Spot",
+    ("banana", "sigatoka leaf spot disease"): "Leaf Spot",
+    ("banana", "yellow sigatoka disease"): "Leaf Spot",
+
+    # Gourds — per-crop Cosh Leaf Spot defaults (Snake Gourd + Ash
+    # Gourd have no Leaf Spot canonical, so those stay unresolved).
+    ("muskmelon", "leaf spot"): "Alternaria Leaf Spot",
+    ("gherkin", "leaf spot"): "Alternaria Leaf Spot",
+    ("bitter gourd", "leaf spot"): "Alternaria Leaf Spot",
+    ("ridge gourd", "leaf spot"): "Alternaria Leaf Spot",
+
+    # Onion
+    ("onion", "stemphylium"): "Stemphylium Blight",
+    ("onion", "stemphylium leaf blight"): "Stemphylium Blight",
+
+    # Rose
+    ("rose", "black spot disease"): "Black Spot",
+    ("rose", "anthracnose leaf spot"): "Anthracnose",
+
+    # Coffee
+    ("coffee", "rust disease"): "Rust",
+    ("coffee", "coffee leaf rust"): "Rust",
+
+    # Tea
+    ("tea", "grey blight disease"): "Grey Blight",
+
+    # French Beans
+    ("french beans", "leaf spot"): "Cercospora Leaf Spot",
+
+    # Tomato Alternaria aliases — Alternaria solani on Tomato = Early
+    # Blight (not a separate Alternaria Leaf Spot canonical).
+    ("tomato", "alternaria blight"): "Early Blight",
+    ("tomato", "alternaria leaf spot"): "Early Blight",
+    ("tomato", "septoria leaf blight"): "Septoria Leaf Spot",
+
+    # Tobacco — Cercospora nicotianae causes Frog Eye Spot (Cosh
+    # canonical). "Leaf spot" on Tobacco → same.
+    ("tobacco", "leaf spot"): "Frog Eye Spot",
+
+    # Grapes
+    ("grapes", "anthracnose disease"): "Anthracnose",
 }
 
 
@@ -1495,6 +1651,30 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
     ("banana", "fruit rot"): [
         "Anthracnose/Fruit Rot", "Cigar End Rot",
     ],
+
+    # ── 2026-12-13 batch #4 multi-pest expansions ──────────────────
+    # Apple compound cell listing both diseases on one row.
+    ("apple", "alternaria blotch apple scab"): [
+        "Alternaria Blotch", "Scab",
+    ],
+    # Chilli — Fruit rot + Dieback co-mentioned.
+    ("chilli", "fruit rot /die- back"): ["Anthracnose", "Dieback"],
+    # Soybean multi-genus Leaf spots cell.
+    ("soybean", "leaf spots"): [
+        "Alternaria Leaf Spot", "Cercospora Leaf Spot", "Myrothecium Spot",
+    ],
+    # Pomegranate compound Bacterial Blight + Alternaria.
+    ("pomegranate", "bacterial blight alternaria"): [
+        "Bacterial Blight", "Leaf and Fruit Spot",
+    ],
+    # Wheat "Bunt of Wheat" — same 2-way as "Bunt" (user call).
+    ("wheat", "bunt of wheat"): ["Hill Bunt", "Karnal Bunt"],
+    # Wheat multi-rust shorthand → all three rust slash-forms.
+    ("wheat", "rust (brown/leaf/stem/stripe)"): [
+        "Rust/Brown Rust", "Rust/Stem Rust", "Rust/Yellow Rust",
+    ],
+    # Groundnut "Leaf spots" plural — same 2-way as singular.
+    ("groundnut", "leaf spots"): ["Early Leaf Spot", "Late Leaf Spot"],
 }
 
 
@@ -1517,9 +1697,14 @@ def _pest_suffix_key(raw_pest: str, canonical_crop: str) -> Optional[str]:
     if not raw_pest.lower().startswith(prefix.lower()):
         return None
     suffix = raw_pest[len(prefix):].strip()
-    # Strip trailing parenthesised scientific name BEFORE other trim
-    # steps so the lookup key doesn't carry the paren annotation.
-    suffix = _TRAIL_PAREN_RE.sub("", suffix).strip()
+    # Iteratively strip trailing parenthesised annotations so multi-
+    # paren cells like "Gummosis (Foot Rot) (Phytophthora palmivora)"
+    # → "Gummosis" collapse through to the bare canonical. A single
+    # pass wouldn't touch the inner "(Foot Rot)" paren.
+    prev = None
+    while prev != suffix:
+        prev = suffix
+        suffix = _TRAIL_PAREN_RE.sub("", suffix).strip()
     # Strip trailing punctuation (incl. en/em dash) + trailing
     # conjunction words ("and"/"or"/"&"). Shared helper matches
     # `_clean_alt` so alias lookup + Cosh-match tokens agree.
