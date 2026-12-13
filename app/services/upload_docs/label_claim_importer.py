@@ -44,7 +44,7 @@ from app.modules.upload_docs.models import (
     UploadedDocument,
 )
 from app.services.cosh_crop_view import list_crops
-from app.services.upload_docs.cibrc_insecticide_normaliser import (
+from app.services.upload_docs.cibrc_label_claim_normaliser import (
     COL_AI_CONC, COL_AI_DOSAGE, COL_AI_DOSAGE_UNIT, COL_APPLICATION_METHOD,
     COL_COMMON_NAME, COL_CROP, COL_DOSAGE_NOTE, COL_FORM_DOSAGE,
     COL_FORM_DOSAGE_UNIT, COL_FORMULATION, COL_PEST, COL_PRODUCT_TYPE,

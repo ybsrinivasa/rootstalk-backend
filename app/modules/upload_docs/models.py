@@ -48,11 +48,13 @@ def _new_uuid():
 # static lookup + route-level validation.
 DOC_TYPE_CROP_HEALTH_ADVISORY = "CROP_HEALTH_ADVISORY"
 DOC_TYPE_LABEL_CLAIM_INSECTICIDE = "LABEL_CLAIM_INSECTICIDE"
-# Future: LABEL_CLAIM_FUNGICIDE, LABEL_CLAIM_HERBICIDE, etc. Add as
-# the SA team starts uploading each chemistry-class file.
+DOC_TYPE_LABEL_CLAIM_FUNGICIDE = "LABEL_CLAIM_FUNGICIDE"
+# Future: LABEL_CLAIM_HERBICIDE, LABEL_CLAIM_ACARICIDE. Add as the
+# SA team starts uploading each chemistry-class file.
 KNOWN_DOC_TYPES = frozenset({
     DOC_TYPE_CROP_HEALTH_ADVISORY,
     DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+    DOC_TYPE_LABEL_CLAIM_FUNGICIDE,
 })
 
 
@@ -61,8 +63,10 @@ KNOWN_DOC_TYPES = frozenset({
 # CP picker can filter by chemistry tab without joining back to the
 # source document.
 CHEMISTRY_CLASS_INSECTICIDE = "INSECTICIDE"
+CHEMISTRY_CLASS_FUNGICIDE = "FUNGICIDE"
 DOC_TYPE_TO_CHEMISTRY_CLASS = {
     DOC_TYPE_LABEL_CLAIM_INSECTICIDE: CHEMISTRY_CLASS_INSECTICIDE,
+    DOC_TYPE_LABEL_CLAIM_FUNGICIDE: CHEMISTRY_CLASS_FUNGICIDE,
 }
 
 # Status enum. Only two values in v1 — UPLOADED (the live one) and

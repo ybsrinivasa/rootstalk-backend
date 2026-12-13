@@ -1,7 +1,7 @@
 """CIBRC pest-name resolution — new layers added 2026-12-12 PM.
 
 Sits BELOW the hand-curated `_PEST_ALIASES` / `_PEST_EXPANSIONS` in
-`cibrc_insecticide_normaliser.py` (those are authoritative overrides).
+`cibrc_label_claim_normaliser.py` (those are authoritative overrides).
 Each layer kicks in only if higher layers couldn't resolve the row:
 
     1. Numeric-only / empty drop    → report + skip

@@ -34,7 +34,7 @@ aliases first.
     3. Unresolved           (surface in Cosh-match report)
 
 **Ownership for v1**: the three dicts physically live in
-`cibrc_insecticide_normaliser.py` — that's where they evolved +
+`cibrc_label_claim_normaliser.py` — that's where they evolved +
 where the SE + I adds new entries as new CIBRC releases drop.
 This module re-exports them + exposes the resolver. If the dict
 grows substantially with Crop-Health-only entries later, we can
@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 # Re-export the live dicts so callers only know about this module.
-from app.services.upload_docs.cibrc_insecticide_normaliser import (
+from app.services.upload_docs.cibrc_label_claim_normaliser import (
     _PEST_ALIASES as PEST_ALIASES,
     _PEST_ALIASES_GLOBAL as PEST_ALIASES_GLOBAL,
     _PEST_EXPANSIONS as PEST_EXPANSIONS,

@@ -1930,7 +1930,7 @@ def _maybe_convert_ai_gperlitre(
     corrected[COL_AI_CONC] = new_str
 
 
-def normalise_cibrc_insecticide_xlsx(
+def normalise_cibrc_label_claim_xlsx(
     raw_bytes: bytes,
     *,
     cosh_crop_names: set[str],           # canonical crop names
@@ -2349,7 +2349,7 @@ def normalise_cibrc_insecticide_xlsx(
                 "message": (
                     f"Crop {p['data'].get(COL_CROP)!r} is not in the "
                     f"Cosh crops catalog. Add to the alias map in "
-                    f"cibrc_insecticide_normaliser.py or ask Cosh ops "
+                    f"cibrc_label_claim_normaliser.py or ask Cosh ops "
                     f"to catalogue it. Row will not surface in CP "
                     f"until this resolves."
                 ),

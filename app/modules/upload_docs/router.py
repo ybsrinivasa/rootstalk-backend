@@ -24,9 +24,11 @@ from app.modules.upload_docs.models import (
     SpecificProblemPractice,
     CibrcLabelClaimPractice,
     CHEMISTRY_CLASS_INSECTICIDE,
+    CHEMISTRY_CLASS_FUNGICIDE,
     KNOWN_DOC_TYPES,
     DOC_TYPE_CROP_HEALTH_ADVISORY,
     DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+    DOC_TYPE_LABEL_CLAIM_FUNGICIDE,
     STATUS_UPLOADED,
     STATUS_SUPERSEDED,
 )
@@ -36,8 +38,8 @@ from app.services.upload_docs.crop_health_normaliser import (
 from app.services.upload_docs.library_importer import (
     _rebuild_library_for_crop,
 )
-from app.services.upload_docs.cibrc_insecticide_normaliser import (
-    normalise_cibrc_insecticide_xlsx,
+from app.services.upload_docs.cibrc_label_claim_normaliser import (
+    normalise_cibrc_label_claim_xlsx,
 )
 from app.services.upload_docs.label_claim_importer import (
     _rebuild_library_for_label_claim,
@@ -432,21 +434,24 @@ async def list_label_claim_insecticide_history(
     return [_doc_out(d) for d in rows]
 
 
-@router.post("/admin/upload-docs/label-claim-insecticide", status_code=201)
-async def upload_label_claim_insecticide(
-    file: UploadFile = File(...),
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+async def _upload_label_claim_doc(
+    *,
+    file: UploadFile,
+    db: AsyncSession,
+    current_user: User,
+    doc_type: str,
+    s3_folder_slug: str,
+    default_filename: str,
 ):
-    """Upload a new CIBRC Insecticides Label Claim xlsx.
+    """Chemistry-agnostic CIBRC Label Claim xlsx uploader. Shared by
+    the insecticide + fungicide (+ future herbicide/acaricide) endpoints.
 
-    Single shot:
-      1. Supersedes the current UPLOADED row for
-         (LABEL_CLAIM_INSECTICIDE, crop=NULL) if any.
-      2. Stores original to S3 (immutable).
-      3. Runs CIBRC Insecticide normaliser → report + normalised xlsx.
+    Single-shot:
+      1. Supersedes current UPLOADED row for (doc_type, crop=NULL).
+      2. Stores original to S3.
+      3. Runs the (chemistry-agnostic) normaliser → report + norm xlsx.
       4. Stores normalised to S3.
-      5. Writes UploadedDocument row with everything inline.
+      5. Writes UploadedDocument row.
     """
     _require_sa(current_user)
 
@@ -536,7 +541,7 @@ async def upload_label_claim_insecticide(
             cosh_form_l2.add(m.group(1).strip())
 
     try:
-        normalised_bytes, report = normalise_cibrc_insecticide_xlsx(
+        normalised_bytes, report = normalise_cibrc_label_claim_xlsx(
             raw,
             cosh_crop_names=cosh_crop_names,
             cosh_pest_names=cosh_pests,
@@ -559,22 +564,22 @@ async def upload_label_claim_insecticide(
     from app.modules.media.router import upload_to_s3
     orig_wrapper = _BytesUpload(
         raw,
-        file.filename or "cibrc_insecticides.xlsx",
+        file.filename or default_filename,
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
     orig_res = await upload_to_s3(
-        orig_wrapper, folder="upload-docs/label-claim-insecticide/original",
+        orig_wrapper, folder=f"upload-docs/{s3_folder_slug}/original",
         allowed_types={"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
         max_size_bytes=MAX_XLSX_SIZE,
     )
-    base = (file.filename or "cibrc_insecticides.xlsx").rsplit(".", 1)[0]
+    base = (file.filename or default_filename).rsplit(".", 1)[0]
     norm_wrapper = _BytesUpload(
         normalised_bytes,
         f"{base}_normalised.xlsx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
     norm_res = await upload_to_s3(
-        norm_wrapper, folder="upload-docs/label-claim-insecticide/normalised",
+        norm_wrapper, folder=f"upload-docs/{s3_folder_slug}/normalised",
         allowed_types={"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
         max_size_bytes=MAX_XLSX_SIZE,
     )
@@ -582,7 +587,7 @@ async def upload_label_claim_insecticide(
     # Supersede the current UPLOADED row (crop_cosh_id IS NULL).
     current = (await db.execute(
         select(UploadedDocument).where(
-            UploadedDocument.doc_type == DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+            UploadedDocument.doc_type == doc_type,
             UploadedDocument.crop_cosh_id.is_(None),
             UploadedDocument.status == STATUS_UPLOADED,
         )
@@ -591,20 +596,20 @@ async def upload_label_claim_insecticide(
         current.status = STATUS_SUPERSEDED
     latest_version = (await db.execute(
         select(UploadedDocument.version).where(
-            UploadedDocument.doc_type == DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+            UploadedDocument.doc_type == doc_type,
             UploadedDocument.crop_cosh_id.is_(None),
         ).order_by(desc(UploadedDocument.version)).limit(1)
     )).scalar_one_or_none()
     next_version = (latest_version or 0) + 1
 
     row = UploadedDocument(
-        doc_type=DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+        doc_type=doc_type,
         crop_cosh_id=None,
         version=next_version,
         status=STATUS_UPLOADED,
         uploaded_by_user_id=current_user.id,
         uploaded_at=datetime.now(timezone.utc),
-        original_filename=file.filename or "cibrc_insecticides.xlsx",
+        original_filename=file.filename or default_filename,
         original_s3_url=orig_res["url"],
         normalised_s3_url=norm_res["url"],
         report_json=report,
@@ -614,6 +619,69 @@ async def upload_label_claim_insecticide(
     await db.commit()
     await db.refresh(row)
     return _doc_out(row)
+
+
+@router.post("/admin/upload-docs/label-claim-insecticide", status_code=201)
+async def upload_label_claim_insecticide(
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Upload a new CIBRC Insecticides Label Claim xlsx."""
+    return await _upload_label_claim_doc(
+        file=file, db=db, current_user=current_user,
+        doc_type=DOC_TYPE_LABEL_CLAIM_INSECTICIDE,
+        s3_folder_slug="label-claim-insecticide",
+        default_filename="cibrc_insecticides.xlsx",
+    )
+
+
+@router.get("/admin/upload-docs/label-claim-fungicide")
+async def list_label_claim_fungicide_docs(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sa(current_user)
+    rows = (await db.execute(
+        select(UploadedDocument).where(
+            UploadedDocument.doc_type == DOC_TYPE_LABEL_CLAIM_FUNGICIDE,
+            UploadedDocument.status == STATUS_UPLOADED,
+        ).order_by(UploadedDocument.uploaded_at.desc())
+    )).scalars().all()
+    return [_doc_out(d) for d in rows]
+
+
+@router.get("/admin/upload-docs/label-claim-fungicide/history")
+async def list_label_claim_fungicide_history(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sa(current_user)
+    rows = (await db.execute(
+        select(UploadedDocument).where(
+            UploadedDocument.doc_type == DOC_TYPE_LABEL_CLAIM_FUNGICIDE,
+        ).order_by(desc(UploadedDocument.version))
+    )).scalars().all()
+    return [_doc_out(d) for d in rows]
+
+
+@router.post("/admin/upload-docs/label-claim-fungicide", status_code=201)
+async def upload_label_claim_fungicide(
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Upload a new CIBRC Fungicides Label Claim xlsx.
+
+    Same shape as the Insecticides upload — parallel doc_type, parallel
+    S3 folder. The normaliser is chemistry-agnostic.
+    """
+    return await _upload_label_claim_doc(
+        file=file, db=db, current_user=current_user,
+        doc_type=DOC_TYPE_LABEL_CLAIM_FUNGICIDE,
+        s3_folder_slug="label-claim-fungicide",
+        default_filename="cibrc_fungicides.xlsx",
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -634,18 +702,17 @@ async def upload_label_claim_insecticide(
 
 @router.post("/admin/cibrc-label-claim/re-resolve-unmatched-pests")
 async def re_resolve_unmatched_pests(
+    chemistry_class: str | None = None,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """2026-12-11 — Re-run the pest-name resolver on CIBRC Insecticide
-    Label Claim rows that currently have pest_cosh_id=NULL. Lets the
-    SE iterate on the pest alias / token / normaliser rules without
-    re-uploading the CIBRC xlsx each time.
+    """2026-12-11 — Re-run the pest-name resolver on CIBRC Label Claim
+    rows that currently have pest_cosh_id=NULL. Lets the SE iterate on
+    the pest alias / token / normaliser rules without re-uploading the
+    CIBRC xlsx each time.
 
-    Fetches the current Cosh biological-name token lookup, re-tries
-    `_resolve_by_tokens(pest_name_raw, ...)` for each NULL row, writes
-    newly-resolved cosh_ids back. Idempotent — rows that still don't
-    match stay NULL.
+    Optional `chemistry_class` query param scopes the re-resolve to
+    one chemistry (INSECTICIDE / FUNGICIDE / …). Default = all.
 
     Response: `{before, after, newly_resolved, remaining, sample}`.
     `sample` lists up to 20 (raw, cosh_id) pairs we just fixed so the
@@ -658,12 +725,14 @@ async def re_resolve_unmatched_pests(
     )
     bio_name_lookup = await _build_biological_name_lookup(db)
 
-    rows = (await db.execute(
-        select(CibrcLabelClaimPractice).where(
-            CibrcLabelClaimPractice.chemistry_class == "INSECTICIDE",
-            CibrcLabelClaimPractice.pest_cosh_id.is_(None),
+    q = select(CibrcLabelClaimPractice).where(
+        CibrcLabelClaimPractice.pest_cosh_id.is_(None),
+    )
+    if chemistry_class:
+        q = q.where(
+            CibrcLabelClaimPractice.chemistry_class == chemistry_class.upper(),
         )
-    )).scalars().all()
+    rows = (await db.execute(q)).scalars().all()
     before = len(rows)
 
     newly_resolved: list[tuple[str, str]] = []
@@ -751,7 +820,9 @@ async def _rebuild_library_for_doc(
     class (derived from doc_type)."""
     if doc.doc_type == DOC_TYPE_CROP_HEALTH_ADVISORY:
         await _rebuild_library_for_crop(db, doc.crop_cosh_id)
-    elif doc.doc_type == DOC_TYPE_LABEL_CLAIM_INSECTICIDE:
+    elif doc.doc_type in (
+        DOC_TYPE_LABEL_CLAIM_INSECTICIDE, DOC_TYPE_LABEL_CLAIM_FUNGICIDE,
+    ):
         await _rebuild_library_for_label_claim(db, doc.doc_type)
     # Unknown doc_type is a no-op — publish gate still flips, but
     # no library is populated. Caller sees this as "publish succeeded"
