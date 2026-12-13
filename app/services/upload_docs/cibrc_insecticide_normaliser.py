@@ -220,6 +220,39 @@ _CROP_ALIASES: dict[str, str] = {
     "french bean": "French Beans",
     # Green Pea → Pea
     "green pea": "Pea",
+    # 2026-12-13 — Fungicide doc additions. Extractor chemistry-
+    # verified: CIBRC lists Moong and Urd separately, so "Bean" alone
+    # must be French Beans (all three "Bean" fungicide claims — Rust,
+    # Halo Blight, Damping Off — exist in Cosh only under French Beans;
+    # Halo Blight is French-Beans-exclusive). Kidney bean is a French
+    # Beans synonym by cultivar.
+    "bean": "French Beans",
+    "kidney bean": "French Beans",
+    # Grape (singular, CIBRC) → Grapes (Cosh plural canonical).
+    "grape": "Grapes",
+    # Chilli variants observed on fungicide xlsx (adds to existing
+    # chilies/chili/chilli`).
+    "chillies": "Chilli",
+    "chilly": "Chilli",
+    # Pulse crops Cosh canonicals.
+    "moong": "Green Gram",
+    "greengram": "Green Gram",
+    "urd": "Black Gram",
+    "urid": "Black Gram",
+    # Betel → Betel Vine (Cosh canonical carries the "Vine" suffix).
+    "betel": "Betel Vine",
+    # Cowpea → Cow Pea (Cosh uses the space-separated form).
+    "cowpea": "Cow Pea",
+    # Soya bean (space-separated) → Soybean (Cosh single word).
+    "soya bean": "Soybean",
+    # Cluster bean synonym.
+    "guar": "Cluster Bean",
+    # Finger millet / ragi.
+    "ragi": "Finger Millet",
+    # Pearl millet synonym (no space).
+    "pearlmillet": "Pearl Millet",
+    # Maize synonym.
+    "corn": "Maize",
 }
 
 
@@ -339,6 +372,34 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
         "Carboxin 22.5% + Thiram 22.5% + Imidacloprid 18% WS",
     "fluxametamide + bifenthrin":
         "Fluxametamide 5.81% + Bifenthrin 5.81% EC",
+
+    # ── 2026-12-13 fungicide xlsx batch ─────────────────────────────
+    # "Pyraclostrobin Al" is a CIBRC printing error on p.13 of the
+    # 30.09.2026 Fungicide MUP — "AL" denotes an aluminium salt,
+    # which pyraclostrobin isn't. All six independent signals
+    # (80% WP strength, grape rate ≈ 2 g/L, water-mould disease
+    # targets, Fosetyl-Al combo filings elsewhere in the PDF, F-
+    # section placement) point to Fosetyl-Al. CIBRC wording preserved
+    # in the extractor output; alias applied here.
+    "pyraclostrobin al": "Fosetyl-Al",
+    "pyraclostrobin al 80% wp": "Fosetyl-Al",
+    # Kresoxim-methyl bare — Cosh canonical uses space, not hyphen,
+    # on the bare form. Combos in Cosh inconsistently use the hyphen;
+    # exact-alias only fires on the bare form so combo matches stay
+    # intact.
+    "kresoxim-methyl": "Kresoxim methyl",
+    # Streptomycin Sulphate + Tetracycline Hydrochloride — Cosh
+    # canonical PRESERVES two typos ("Tetracylin" missing a 'c',
+    # "hydrocloride" missing 'h'). Alias matches Cosh verbatim.
+    "streptomycin sulphate + tetracycline hydrochloride":
+        "Streptomycin sulphate + Tetracylin hydrocloride",
+    # Metalaxyl-M + Mancozeb — Cosh combo forms use "Metalaxyl M"
+    # (space, no hyphen). Alias strips hyphen; L2-linked stripped
+    # form picks up both 3.9%+64% WG and 4%+64% WP via combo-match.
+    "metalaxyl-m + mancozeb": "Metalaxyl M + Mancozeb",
+    # Boscalid + Pyraclostrobin — Cosh orders Pyraclostrobin first.
+    "boscalid + pyraclostrobin":
+        "Pyraclostrobin 12.8% + Boscalid 25.2% WG",
     # Note: "Tetraniliprole + Lambda-cyhalothrin" in CIBRC is already
     # in the post-substring form (CIBRC happens to use the Cosh
     # hyphenation here); exact alias just decorates it.
@@ -1321,13 +1382,25 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
 def _pest_suffix_key(raw_pest: str, canonical_crop: str) -> Optional[str]:
     """Extract the pest-name suffix (text after '{crop} - '), lowered
     and stripped of trailing punctuation. Returns None if the pest
-    name doesn't start with the crop prefix (defensive)."""
+    name doesn't start with the crop prefix (defensive).
+
+    2026-12-13 — also strips trailing parenthesised scientific names
+    ("Late blight (Phytophthora infestans)" → "late blight") so the
+    alias dict can key on the bare common name. Mirrors the trailing-
+    paren strip already present on the Cosh-match side via
+    `_annotation_strip_variants`. Fungicide xlsx carries scientific
+    names inline in Pest Name per the extractor convention; this
+    layer makes the alias path see the same bare form as Cosh-match.
+    """
     if not raw_pest or not canonical_crop:
         return None
     prefix = f"{canonical_crop} - "
     if not raw_pest.lower().startswith(prefix.lower()):
         return None
     suffix = raw_pest[len(prefix):].strip()
+    # Strip trailing parenthesised scientific name BEFORE other trim
+    # steps so the lookup key doesn't carry the paren annotation.
+    suffix = _TRAIL_PAREN_RE.sub("", suffix).strip()
     # Strip trailing punctuation (incl. en/em dash) + trailing
     # conjunction words ("and"/"or"/"&"). Shared helper matches
     # `_clean_alt` so alias lookup + Cosh-match tokens agree.
