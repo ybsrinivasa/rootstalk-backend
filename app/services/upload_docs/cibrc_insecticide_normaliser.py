@@ -220,6 +220,8 @@ _CROP_ALIASES: dict[str, str] = {
     "french bean": "French Beans",
     # Green Pea → Pea
     "green pea": "Pea",
+    # Peas (plural) → Pea
+    "peas": "Pea",
     # 2026-12-13 — Fungicide doc additions. Extractor chemistry-
     # verified: CIBRC lists Moong and Urd separately, so "Bean" alone
     # must be French Beans (all three "Bean" fungicide claims — Rust,
@@ -936,6 +938,53 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
 
     # Black Gram — CIBRC calls Pod Borer "Fruit Borer" on this crop.
     ("black gram", "fruit borer"): "Pod Borer",
+
+    # ── 2026-12-13 Fungicide disease aliases (batch 1) ──────────────
+    # Chilli — CIBRC's "Fruit rot" on Chilli is Colletotrichum capsici,
+    # same pathogen as Anthracnose. Cosh has only Anthracnose on Chilli.
+    ("chilli", "fruit rot"): "Anthracnose",
+    ("chilli", "fruit rot (anthracnose)"): "Anthracnose",
+    ("chilli", "die- back"): "Dieback",
+    # Groundnut Tikka — Hindi for leaf spot; the Cosh canonical for
+    # Cercosporidium personatum is Late Leaf Spot.
+    ("groundnut", "tikka"): "Late Leaf Spot",
+    ("groundnut", "tikka disease"): "Late Leaf Spot",
+    # Groundnut Root Rot variants — all point to Cosh's Dry Root Rot
+    # (Macrophomina phaseolina = Rhizoctonia bataticola, same fungus).
+    ("groundnut", "root rot"): "Dry Root Rot",
+    ("groundnut", "root rot (macrophomina phaseolina)"): "Dry Root Rot",
+    ("groundnut", "root rot (rhizoctonia bataticola)"): "Dry Root Rot",
+    # Rice — Brown leaf spot is Cosh's Brown Spot; Dirty Panicle is
+    # Grain Discoloration; Bacterial Leaf Blight is Bacterial Blight.
+    ("rice", "brown leaf spot"): "Brown Spot",
+    ("rice", "brown leaf spot (helminthosporium oryzae)"): "Brown Spot",
+    ("rice", "dirty panicle"): "Grain Discoloration",
+    ("rice", "bacterial leaf blight"): "Bacterial Blight",
+    # Cumin — Alternaria blight is the Cosh generic Blight entry.
+    ("cumin", "alternaria blight"): "Blight",
+    # Maize — Turcicum/Maydis leaf blights are Cosh's Leaf Blight.
+    ("maize", "turcicum leaf blight"): "Leaf Blight",
+    ("maize", "maydis leaf blight"): "Leaf Blight",
+    # Soybean specialisations — Myrothecium leaf spot vs Cosh's
+    # Myrothecium Spot; Pod blight → Leaf Spot and Pod Blight; root
+    # rot variants → Root Rot; seedling blight variants → Seedling
+    # Blight; Frog eye → Target Leaf Spot.
+    ("soybean", "myrothecium leaf spot"): "Myrothecium Spot",
+    ("soybean", "pod blight"): "Leaf Spot and Pod Blight",
+    ("soybean", "fusarium root rot"): "Root Rot",
+    ("soybean", "phytophthora root rot"): "Root Rot",
+    ("soybean", "rhizoctonia seedling blight"): "Seedling Blight",
+    ("soybean", "pythium seedling blight"): "Seedling Blight",
+    ("soybean", "frog eye leaf spot"): "Target Leaf Spot",
+    # Jowar — Grain smut is the generic Smut entry.
+    ("jowar", "grain smut"): "Smut",
+    # Citrus — redundant crop prefix.
+    ("citrus", "citrus canker"): "Canker",
+    # Pomegranate — bare "Leaf spot" aliases to Cosh's Leaf and Fruit
+    # Spot (the combined entry).
+    ("pomegranate", "leaf spot"): "Leaf and Fruit Spot",
+    # Banana — Sigatoka leaf spot is Cosh's generic Leaf Spot.
+    ("banana", "sigatoka leaf spot"): "Leaf Spot",
 }
 
 
