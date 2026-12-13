@@ -1002,6 +1002,15 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("tomato", "leaf spot"): "Septoria Leaf Spot",
     # Tomato bacterial variant → Cosh's bare "Bacterial Spot".
     ("tomato", "bacterial leaf spot"): "Bacterial Spot",
+
+    # ── 2026-12-13 Potato bacterial aliases (user judgment call) ───
+    # Blackleg and Soft rot (both Pectobacterium carotovorum
+    # subspecies) land on Cosh's "Potato - Bacterial Soft Rot";
+    # "Bacterial brown wilt" is the Ralstonia solanacearum disease =
+    # Cosh's "Potato - Bacterial Wilt".
+    ("potato", "blackleg"): "Bacterial Soft Rot",
+    ("potato", "soft rot"): "Bacterial Soft Rot",
+    ("potato", "bacterial brown wilt"): "Bacterial Wilt",
 }
 
 
