@@ -1987,10 +1987,10 @@ def _depluralize_last_word(s: str) -> Optional[str]:
 _WS_RE = re.compile(r"\s+")
 _SLASH_SPLIT_RE = re.compile(r"\s*/\s*")
 # ASCII hyphen + en-dash (U+2013) + em-dash (U+2014) + common punct.
-# 2026-12-13 — also strip trailing straight/curly quotes + brackets.
-# CIBRC rows occasionally end with `"` or `]` artefacts from PDF
-# extraction (e.g., `"Chilli - Powdery mildew (Leveillula taurica) "`).
-_TRAIL_PUNCT_RE = re.compile(r"[\s\-,:;.–—\"'’”)\]]+$")
+# 2026-12-13 — also strip trailing straight/curly quotes. Don't
+# include `)` or `]` here — those need to stay so the paren-strip
+# regex sees balanced `(...)` / `[...]` to remove.
+_TRAIL_PUNCT_RE = re.compile(r"[\s\-,:;.–—\"'’”]+$")
 # Trailing conjunctions ("...and" / "...or" / "...&") — CIBRC frequently
 # leaves hanging words after a compound-pest cell got truncated.
 _TRAIL_CONJ_RE = re.compile(r"\s+(and|or|&)\s*$", re.IGNORECASE)
