@@ -1025,7 +1025,7 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("potato", "black scurf disease"): "Black Scurf",
 
     # ── 2026-12-13 batch #2 (user judgment calls) ──────────────────
-    ("tobacco", "frog eye leaf"): "Frog Eye Spot",
+    ("tobacco", "frog eye leaf"): "Frog-eye Leaf Spot",
     ("black gram", "leaf spot"): "Cercospora Leaf Spot",
     ("green gram", "leaf spot"): "Cercospora Leaf Spot",
     # Apple Fly speck — slash-tolerance at Cosh match time matches
@@ -1039,20 +1039,25 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("mango", "botryosphaeria spp"): "Dieback",
 
     # ── 2026-12-13 batch #4 (recheck pass against Cosh) ─────────────
-    # Apple
+    # Apple — Cosh canonicals use slash-form for Alternaria Blotch
+    # (`Alternaria Leaf Blotch/Alternarai Leaf Spot` — note the Cosh-
+    # side typo "Alternarai" preserved; slash-match tolerates it) and
+    # Premature Leaf Fall (`Premature Leaf Fall/Marssonina Blotch`).
+    # Verified 2026-12-13 against live staging Cosh.
     ("apple", "apple scab"): "Scab",
-    ("apple", "apple blotch"): "Alternaria Blotch",
+    ("apple", "alternaria blotch"): "Alternaria Leaf Blotch/Alternarai Leaf Spot",
+    ("apple", "apple blotch"): "Alternaria Leaf Blotch/Alternarai Leaf Spot",
     ("apple", "leaf scab"): "Scab",
     ("apple", "fruit scab"): "Scab",
-    ("apple", "marssonina leaf blotch"): "Premature Leaf Fall",
-    ("apple", "premature leaf fall disease"): "Premature Leaf Fall",
-    ("apple", "alternaria leaf spot"): "Alternaria Leaf Blight",
-    ("apple", "alternaria leaf spot and blight"): "Alternaria Leaf Blight",
-    ("apple", "alternaria spot/blight"): "Alternaria Leaf Blight",
+    ("apple", "marssonina leaf blotch"): "Premature Leaf Fall/Marssonina Blotch",
+    ("apple", "premature leaf fall disease"): "Premature Leaf Fall/Marssonina Blotch",
+    ("apple", "alternaria leaf spot"): "Alternaria Leaf Blotch/Alternarai Leaf Spot",
+    ("apple", "alternaria leaf spot and blight"): "Alternaria Leaf Blotch/Alternarai Leaf Spot",
+    ("apple", "alternaria spot/blight"): "Alternaria Leaf Blotch/Alternarai Leaf Spot",
     # Scientific names → Cosh commons on Apple.
     ("apple", "botrytis cinerea"): "Grey Mold",
     ("apple", "penicillium sp"): "Blue Mold",
-    ("apple", "alternaria alternata"): "Alternaria Blotch",
+    ("apple", "alternaria alternata"): "Alternaria Leaf Blotch/Alternarai Leaf Spot",
     ("apple", "mucor piriformis"): "Mucor Rot",
 
     # Rice blast + bakanae + dirty panicle variants
@@ -1183,12 +1188,23 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("tomato", "alternaria leaf spot"): "Early Blight",
     ("tomato", "septoria leaf blight"): "Septoria Leaf Spot",
 
-    # Tobacco — Cercospora nicotianae causes Frog Eye Spot (Cosh
-    # canonical). "Leaf spot" on Tobacco → same.
-    ("tobacco", "leaf spot"): "Frog Eye Spot",
+    # Tobacco — Cercospora nicotianae causes Frog-eye Leaf Spot
+    # (Cosh canonical, verified 2026-12-13 on staging — note the
+    # hyphen in "Frog-eye" and the "Leaf Spot" suffix). "Leaf spot"
+    # on Tobacco → same.
+    ("tobacco", "leaf spot"): "Frog-eye Leaf Spot",
+    ("tobacco", "frog eye spot"): "Frog-eye Leaf Spot",
 
     # Grapes
     ("grapes", "anthracnose disease"): "Anthracnose",
+
+    # Cardamom — Cosh spells it "Azukal" (without the 'h'); user's
+    # file uses "Azhukal". Alias to canonical form.
+    ("cardamom", "azhukal"): "Azukal Disease",
+
+    # Jowar — "Loose smut" is covered by Cosh's bare "Smut" entry
+    # (Jowar doesn't carry separate Loose/Grain Smut canonicals).
+    ("jowar", "loose smut"): "Smut",
 }
 
 
@@ -1971,7 +1987,10 @@ def _depluralize_last_word(s: str) -> Optional[str]:
 _WS_RE = re.compile(r"\s+")
 _SLASH_SPLIT_RE = re.compile(r"\s*/\s*")
 # ASCII hyphen + en-dash (U+2013) + em-dash (U+2014) + common punct.
-_TRAIL_PUNCT_RE = re.compile(r"[\s\-,:;.–—]+$")
+# 2026-12-13 — also strip trailing straight/curly quotes + brackets.
+# CIBRC rows occasionally end with `"` or `]` artefacts from PDF
+# extraction (e.g., `"Chilli - Powdery mildew (Leveillula taurica) "`).
+_TRAIL_PUNCT_RE = re.compile(r"[\s\-,:;.–—\"'’”)\]]+$")
 # Trailing conjunctions ("...and" / "...or" / "...&") — CIBRC frequently
 # leaves hanging words after a compound-pest cell got truncated.
 _TRAIL_CONJ_RE = re.compile(r"\s+(and|or|&)\s*$", re.IGNORECASE)
