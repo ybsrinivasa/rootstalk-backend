@@ -985,6 +985,23 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("pomegranate", "leaf spot"): "Leaf and Fruit Spot",
     # Banana — Sigatoka leaf spot is Cosh's generic Leaf Spot.
     ("banana", "sigatoka leaf spot"): "Leaf Spot",
+
+    # ── 2026-12-13 "Leaf spot" judgment calls per user ──────────────
+    # CIBRC uses bare "Leaf spot" on many crops where Cosh has
+    # multiple specific leaf-spot canonicals. User's per-crop
+    # defaults below; case-insensitive lookup handles "Leaf Spot" /
+    # "Leaf spot" capitalisation drift. Groundnut is a 2-way expansion
+    # (both Early + Late Leaf Spot), handled in _PEST_EXPANSIONS below.
+    ("chilli", "leaf spot"): "Cercospora Leaf Spot",
+    ("cauliflower", "leaf spot"): "Alternaria Leaf Spot",
+    ("cotton", "leaf spot"): "Alternaria Leaf Spot",
+    ("cotton", "leaf spots"): "Alternaria Leaf Spot",  # plural variant
+    ("soybean", "leaf spot"): "Cercospora Leaf Spot",
+    ("cucumber", "leaf spot"): "Target Leaf Spot",
+    ("watermelon", "leaf spot"): "Alternaria Leaf Spot",
+    ("tomato", "leaf spot"): "Septoria Leaf Spot",
+    # Tomato bacterial variant → Cosh's bare "Bacterial Spot".
+    ("tomato", "bacterial leaf spot"): "Bacterial Spot",
 }
 
 
@@ -1424,6 +1441,14 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
     ],
     ("black gram", "pod borer complex"): [
         "Pod Borer", "Spotted Pod Borer", "Spiny Pod Borer",
+    ],
+
+    # 2026-12-13 — Groundnut "Leaf spot" expands to both Early + Late
+    # Leaf Spot per user. Both are significant fungal diseases
+    # (Cercospora arachidicola = Early, Cercosporidium personatum =
+    # Late); CIBRC fungicide registrations typically cover both.
+    ("groundnut", "leaf spot"): [
+        "Early Leaf Spot", "Late Leaf Spot",
     ],
 }
 
