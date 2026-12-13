@@ -222,6 +222,10 @@ _CROP_ALIASES: dict[str, str] = {
     "green pea": "Pea",
     # Peas (plural) → Pea
     "peas": "Pea",
+    # Apples (plural) → Apple
+    "apples": "Apple",
+    # Cluster Beans (plural) → Cluster Bean
+    "cluster beans": "Cluster Bean",
     # 2026-12-13 — Fungicide doc additions. Extractor chemistry-
     # verified: CIBRC lists Moong and Urd separately, so "Bean" alone
     # must be French Beans (all three "Bean" fungicide claims — Rust,
@@ -1011,6 +1015,24 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     ("potato", "blackleg"): "Bacterial Soft Rot",
     ("potato", "soft rot"): "Bacterial Soft Rot",
     ("potato", "bacterial brown wilt"): "Bacterial Wilt",
+    # Potato - Black scurf disease (suffix after paren-strip) →
+    # Cosh's bare Black Scurf. The (Rhizoctonia solani) annotation
+    # gets stripped upstream by _pest_suffix_key's paren handler.
+    ("potato", "black scurf disease"): "Black Scurf",
+
+    # ── 2026-12-13 batch #2 (user judgment calls) ──────────────────
+    ("tobacco", "frog eye leaf"): "Frog Eye Spot",
+    ("black gram", "leaf spot"): "Cercospora Leaf Spot",
+    ("green gram", "leaf spot"): "Cercospora Leaf Spot",
+    # Apple Fly speck — slash-tolerance at Cosh match time matches
+    # Cosh's bare "Sooty Blotch" to either half of this slash form.
+    ("apple", "fly speck"): "Sooty Blotch/Flyspeck",
+    # Rice "Bakane" → Cosh's "Bakane Disease" (full form).
+    ("rice", "bakane"): "Bakane Disease",
+    # Mango Botryosphaeria — the fungal genus that causes dieback on
+    # Mango. Cosh canonical = bare "Dieback". Trailing period on
+    # "spp." is stripped by _strip_trail upstream.
+    ("mango", "botryosphaeria spp"): "Dieback",
 }
 
 
@@ -1458,6 +1480,20 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
     # Late); CIBRC fungicide registrations typically cover both.
     ("groundnut", "leaf spot"): [
         "Early Leaf Spot", "Late Leaf Spot",
+    ],
+
+    # 2026-12-13 — more 2-way expansions per user judgment.
+    ("brinjal", "leaf spot"): [
+        "Alternaria Leaf Spot", "Cercospora Leaf Spot",
+    ],
+    ("wheat", "bunt"): [
+        "Hill Bunt", "Karnal Bunt",
+    ],
+    # Banana Fruit rot — Anthracnose (slash form Cosh has as bare
+    # "Anthracnose"; match tolerance handles the slash split) + the
+    # distinct Cigar End Rot entry.
+    ("banana", "fruit rot"): [
+        "Anthracnose/Fruit Rot", "Cigar End Rot",
     ],
 }
 
