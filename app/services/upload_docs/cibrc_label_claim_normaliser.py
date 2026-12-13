@@ -383,6 +383,17 @@ _COMMON_NAME_ALIASES: dict[str, str] = {
     "fluxametamide + bifenthrin":
         "Fluxametamide 5.81% + Bifenthrin 5.81% EC",
 
+    # 2026-12-13 — bare CIBRC "Sulphur" → Cosh's Chemical-Pesticides
+    # canonical "Wettable Sulphur". The 47 CIBRC Sulphur rows span
+    # multiple AI%/formulations (80% WP, 85% DP, 80% WG, 40% SC,
+    # 55.16% SC, 52% FS) — all are micronised elemental sulphur
+    # products registered as wettable sulphur. Cosh has decorated
+    # entries (`Sulphur 80% WDG`, `Sulphur 90%`, etc.) but those are
+    # currently tagged as Chemical Fertilizer products; the SE picks
+    # the umbrella "Wettable Sulphur" at compose time and the AI% +
+    # formulation columns carry the row-specific detail.
+    "sulphur": "Wettable Sulphur",
+
     # ── 2026-12-13 fungicide xlsx batch ─────────────────────────────
     # "Pyraclostrobin Al" is a CIBRC printing error on p.13 of the
     # 30.09.2026 Fungicide MUP — "AL" denotes an aluminium salt,
@@ -437,6 +448,9 @@ _APPLICATION_METHOD_ALIASES: dict[str, str] = {
     # too since the SE may rephrase in future releases.
     "seedling drench": "Seedling Dip",
     "nursery seedling drench": "Seedling Dip",
+    # 2026-12-13 — CIBRC fungicide xlsx uses the shorter "Post-harvest
+    # Dip"; Cosh canonical is "Post-harvest Dipping".
+    "post-harvest dip": "Post-harvest Dipping",
 }
 
 
