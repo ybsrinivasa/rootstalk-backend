@@ -1,7 +1,7 @@
 """operational_alert_log — debounce table for operational alerts.
 
-Revision ID: a9x6s2u85z1q
-Revises: z8w5r1t74y0p
+Revision ID: b0y7t3v96a2r
+Revises: a9x6s2u85z1q
 Create Date: 2026-12-14
 
 Single-purpose infra table. One row per alert type we track (e.g.
@@ -15,8 +15,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = "a9x6s2u85z1q"
-down_revision: Union[str, Sequence[str], None] = "z8w5r1t74y0p"
+revision: str = "b0y7t3v96a2r"
+down_revision: Union[str, Sequence[str], None] = "a9x6s2u85z1q"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
