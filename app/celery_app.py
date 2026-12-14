@@ -253,6 +253,17 @@ celery_app.conf.beat_schedule = {
         "task": "app.tasks.feature_access_expiry.sweep_expiries",
         "schedule": crontab(hour=0, minute=15),
     },
+    # 2026-12-14 — PWA OTP conversion-rate monitor. Fires every 15 min;
+    # compares last-30-min OTP verify rate against 24h baseline. Pushes
+    # FCM alerts to OTP_MONITOR_ALERT_PHONES (env override; default
+    # three admin numbers hardcoded in the task) when conversion
+    # collapses. Catches Draft4SMS outages the dashboard doesn't
+    # explain (incident 2026-12-14 — "Success" on submit, silent drop
+    # at operator, discovered by farmer complaints).
+    "otp-conversion-monitor": {
+        "task": "app.tasks.otp_conversion_monitor.check_otp_conversion",
+        "schedule": crontab(minute="*/15"),
+    },
 }
 
 celery_app.conf.timezone = "UTC"
