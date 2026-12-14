@@ -45,6 +45,14 @@ logger = logging.getLogger(__name__)
 # Hardcoded defaults — operations can override via env without a code
 # push. Three initial recipients per user call 2026-12-14.
 _DEFAULT_ALERT_PHONES = ["9901399939", "9000889927", "8310550142"]
+# Email fallback channel — does NOT depend on FCM registration state
+# or device liveness. SMTP via the existing _send_email helper. Env
+# override: OTP_MONITOR_ALERT_EMAILS (comma-separated).
+_DEFAULT_ALERT_EMAILS = [
+    "yb@eywa.farm",
+    "muniraj@tene-ag.com",
+    "khazakhan@tene-ag.com",
+]
 _ALERT_KEY = "otp_conversion_low"
 
 # Tuning knobs. 15-min task cadence + 30-min window = overlap but each
@@ -133,27 +141,74 @@ async def _mark_alerted(db) -> None:
     await db.commit()
 
 
-async def _send_alerts(db, title: str, body: str, data: dict) -> int:
-    """Fan out an FCM push to every admin on the alert list. Returns
-    the number of successful sends. Phones without a user or without
-    an FCM token are silently skipped (logged at DEBUG)."""
+def _send_email_alerts(title: str, body: str) -> int:
+    """Fan out an SMTP email to the admin email list. Separate from the
+    FCM fan-out so the two channels are independent — a broken FCM
+    token on one admin doesn't deprive others of the email, and vice
+    versa. Reuses the existing `_send_email` helper to inherit the
+    same SMTP creds + logging surface as onboarding emails."""
+    raw = os.environ.get("OTP_MONITOR_ALERT_EMAILS", "")
+    emails = [e.strip() for e in raw.split(",") if e.strip()] or _DEFAULT_ALERT_EMAILS
+    if not emails:
+        return 0
+    # Local import — avoids a module-level dependency from tasks on a
+    # clients submodule (and the clients module's own import graph).
+    from app.modules.clients.service import _send_email
+    plain = f"{body}\n\n— RootsTalk OTP monitor"
+    html = (
+        '<body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;'
+        'padding:24px;max-width:600px;margin:0 auto">'
+        f'<h3 style="color:#b91c1c;margin:0 0 12px 0">{title}</h3>'
+        f'<p style="font-size:14px;line-height:1.6;color:#334155">{body}</p>'
+        '<p style="font-size:12px;color:#94a3b8;margin-top:24px">'
+        '— RootsTalk OTP monitor. This alert fires when PWA OTP '
+        'verify-rate drops; see app/tasks/otp_conversion_monitor.py '
+        'for the thresholds.</p>'
+        '</body>'
+    )
+    sent = 0
+    for email in emails:
+        ok = _send_email(email, title, html, plain)
+        if ok:
+            sent += 1
+            logger.info("OTP-monitor email sent to %s", email)
+        else:
+            logger.warning("OTP-monitor email failed for %s", email)
+    return sent
+
+
+async def _send_alerts(db, title: str, body: str, data: dict) -> dict:
+    """Fan out BOTH an FCM push and an SMTP email to the admin alert
+    lists. Returns a dict `{fcm: N, email: M}` with per-channel success
+    counts. Each channel runs independently — one failing doesn't
+    affect the other.
+
+    Returning a dict (not an int) makes it easy to tell at a glance
+    which channel landed during triage; both channels are expected to
+    be live for a real alert to reach admins reliably (FCM tokens
+    decay, SMTP is persistent — they're complements).
+    """
+    # FCM channel
     raw = os.environ.get("OTP_MONITOR_ALERT_PHONES", "")
     phones = [p.strip() for p in raw.split(",") if p.strip()] or _DEFAULT_ALERT_PHONES
     triples = await _lookup_fcm_tokens(db, phones)
-    sent = 0
+    fcm_sent = 0
     for phone, user_id, token in triples:
         ok = await send_fcm(token, title, body, data)
         if ok:
-            sent += 1
-            logger.info("OTP-monitor alert sent to %s (user %s)", phone, user_id[:8])
+            fcm_sent += 1
+            logger.info("OTP-monitor FCM sent to %s (user %s)", phone, user_id[:8])
         else:
             logger.warning("OTP-monitor FCM failed for %s (user %s)", phone, user_id[:8])
     if not triples:
         logger.warning(
-            "OTP-monitor had NO FCM-registered recipients from %s — "
-            "alert fired but no push went out.", phones,
+            "OTP-monitor had NO FCM-registered recipients from %s.",
+            phones,
         )
-    return sent
+    # Email channel — runs even if FCM landed zero so admins still get
+    # the alert when every FCM token happens to be stale.
+    email_sent = _send_email_alerts(title, body)
+    return {"fcm": fcm_sent, "email": email_sent}
 
 
 async def _run_check() -> dict:
@@ -212,14 +267,14 @@ async def _run_check() -> dict:
             f"{WINDOW_MINUTES} min ({cur_used}/{cur_total}). "
             f"Baseline: {pct_base}. Check Draft4SMS."
         )
-        sent = await _send_alerts(db, title, body, data={
+        channels = await _send_alerts(db, title, body, data={
             "type": "OTP_CONVERSION_LOW",
             "cur_total": cur_total,
             "cur_used": cur_used,
             "cur_conv": pct_cur,
             "base_conv": pct_base,
         })
-        summary["pushes_sent"] = sent
+        summary["channels_sent"] = channels
         await _mark_alerted(db)
         return summary
 
