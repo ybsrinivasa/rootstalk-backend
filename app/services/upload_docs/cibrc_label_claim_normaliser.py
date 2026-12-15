@@ -1219,6 +1219,18 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # Jowar — "Loose smut" is covered by Cosh's bare "Smut" entry
     # (Jowar doesn't carry separate Loose/Grain Smut canonicals).
     ("jowar", "loose smut"): "Smut",
+
+    # ── 2026-12-15 batch #5 (user judgment calls, fungicide review) ─
+    # Brinjal — Cosh has it as a slash-form `Phomopsis Blight/Fruit
+    # Rot`; alias to the exact slash-form so `_match_tokens` resolves.
+    ("brinjal", "blight"): "Phomopsis Blight/Fruit Rot",
+    # Onion — bare "Blight" on CIBRC = Stemphylium Blight per SE.
+    ("onion", "blight"): "Stemphylium Blight",
+    # Rose — plural "Leaf Spots" on CIBRC = Black Spot per SE.
+    ("rose", "leaf spots"): "Black Spot",
+    # Cardamom — Pythium / Rhizoctonia paren qualifier stripped
+    # upstream by _pest_suffix_key; alias the bare form.
+    ("cardamom", "rhizome rot"): "Rhizome Rot",
 }
 
 
@@ -1705,6 +1717,13 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
     ],
     # Groundnut "Leaf spots" plural — same 2-way as singular.
     ("groundnut", "leaf spots"): ["Early Leaf Spot", "Late Leaf Spot"],
+
+    # ── 2026-12-15 batch #5 (user judgment calls, fungicide review) ─
+    # Mango — bare "leaf spot" splits into the two fungal causes per SE.
+    ("mango", "leaf spot"): ["Anthracnose", "Phoma Blight"],
+    # Apple — bare "Fruit rot" splits into the two canonical Apple
+    # fruit rots per SE. (Separate from the Alternaria Blotch alias.)
+    ("apple", "fruit rot"): ["Bitter Rot", "Black Rot"],
 }
 
 
