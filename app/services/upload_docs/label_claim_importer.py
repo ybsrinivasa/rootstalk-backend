@@ -160,10 +160,9 @@ async def _build_common_name_lookups(
 
 
 async def _build_crop_lookup(db: AsyncSession) -> dict[str, str]:
-    """`{crop_name_lower: cosh_id}` for Cosh crops. Simpler than
-    `_match_tokens` because crops don't use slash-forms and plural
-    tolerance isn't needed (Cosh crop names are curated singular
-    forms). Direct lowercase lookup."""
+    """`{crop_name_lower: cosh_id}` for Cosh crops. Direct lowercase
+    lookup — plural tolerance is handled in `_resolve_crop` so the
+    lookup stays canonical (Cosh crop names are curated singular)."""
     crops = await list_crops(db)
     return {c["name_en"].strip().lower(): c["cosh_id"] for c in crops}
 
@@ -172,9 +171,26 @@ def _resolve_crop(
     crop_name: Optional[str],
     crop_lookup: dict[str, str],
 ) -> Optional[str]:
+    """Lookup crop_cosh_id, with plural → singular fold for common
+    English plurals (CIBRC Fungicide xlsx has "Apples"/"Cherries"/
+    "Roses"/"Cluster Beans" where Cosh canonical is singular)."""
     if not crop_name:
         return None
-    return crop_lookup.get(crop_name.strip().lower())
+    key = crop_name.strip().lower()
+    hit = crop_lookup.get(key)
+    if hit:
+        return hit
+    # ies → y (Cherries → Cherry)
+    if key.endswith("ies") and len(key) > 3:
+        hit = crop_lookup.get(key[:-3] + "y")
+        if hit:
+            return hit
+    # trailing s (Apples → Apple, Roses → Rose, Cluster Beans → Cluster Bean)
+    if key.endswith("s") and len(key) > 1:
+        hit = crop_lookup.get(key[:-1])
+        if hit:
+            return hit
+    return None
 
 
 def _resolve_by_tokens(
