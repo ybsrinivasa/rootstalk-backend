@@ -1231,6 +1231,12 @@ _PEST_ALIASES: dict[tuple[str, str], str] = {
     # Cardamom — Pythium / Rhizoctonia paren qualifier stripped
     # upstream by _pest_suffix_key; alias the bare form.
     ("cardamom", "rhizome rot"): "Rhizome Rot",
+    # Cucumber + Bitter Gourd — strip trailing " disease" on Downy
+    # Mildew. Scoped per-crop (memory: probe before global rename) so
+    # other crops where CIBRC says "Downy mildew disease" don't get
+    # silently remapped to a Cosh entry they don't carry.
+    ("cucumber", "downy mildew disease"): "Downy Mildew",
+    ("bitter gourd", "downy mildew disease"): "Downy Mildew",
 }
 
 
