@@ -1730,6 +1730,23 @@ _PEST_EXPANSIONS: dict[tuple[str, str], list[str]] = {
     # Apple — bare "Fruit rot" splits into the two canonical Apple
     # fruit rots per SE. (Separate from the Alternaria Blotch alias.)
     ("apple", "fruit rot"): ["Bitter Rot", "Black Rot"],
+    # Wheat — the double-parens CIBRC entry
+    # "Rust (Brown/Leaf/Stem/Stripe) (Puccinia graminis tritici)" is
+    # reduced by iterative paren-strip to bare "rust", so the existing
+    # `("wheat", "rust (brown/leaf/stem/stripe)")` key never fires.
+    # Match on the post-strip suffix instead.
+    ("wheat", "rust"): [
+        "Rust/Brown Rust", "Rust/Stem Rust", "Rust/Yellow Rust",
+    ],
+    # Tomato — bare "Fruit spot" splits per SE.
+    ("tomato", "fruit spot"): ["Anthracnose", "Early Blight"],
+    # Rice — "Blast (Pyricularia oryzae) of Rice" paren is mid-string
+    # (not trailing), so paren-strip leaves it intact. Match the full
+    # suffix. Separate from the existing bare "blast of rice" alias
+    # (= Leaf Blast only) at the scoped-rename section.
+    ("rice", "blast (pyricularia oryzae) of rice"): [
+        "Leaf Blast", "Neck Blast",
+    ],
 }
 
 
