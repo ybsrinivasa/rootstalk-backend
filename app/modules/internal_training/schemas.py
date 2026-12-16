@@ -132,6 +132,26 @@ class InternalTrainingEnablePatch(BaseModel):
     internal_training_enabled: bool
 
 
+# ── Request: trainee-facilitator push-assign ───────────────────────────
+
+class TrainingPushAssignIn(BaseModel):
+    """Trainee-facilitator push-assigns a published package to a
+    trainee-farmer in the same session. Free subscription (no Razorpay)."""
+    trainee_user_id: str = Field(..., min_length=10, max_length=36)
+    package_id: str = Field(..., min_length=10, max_length=36)
+
+
+class TrainingPushAssignOut(BaseModel):
+    """Compact response after a successful push-assign."""
+    model_config = ConfigDict(from_attributes=True)
+
+    subscription_id: str
+    farmer_user_id: str
+    package_id: str
+    status: str
+    client_id: str
+
+
 # ── Response: SA cross-client oversight row ────────────────────────────
 
 class TrainingSessionSAOut(BaseModel):

@@ -174,6 +174,16 @@ async def request_otp(request: PhoneOtpRequest, db: AsyncSession = Depends(get_d
         logger.info(f"[COACHING TEMP] OTP for {request.phone}: {otp_code}")
         return {"detail": "OTP sent.", "dev_otp": otp_code, "coaching_temp": True}
 
+    # 2026-12-16 — Internal Training (spec v0.3): same +913 spare-range
+    # convention as Coaching. Surface OTP in-response for trainees
+    # whose session is ACTIVE; skip real SMS.
+    from app.modules.internal_training.service import (
+        is_active_internal_training_temp_phone,
+    )
+    if await is_active_internal_training_temp_phone(db, request.phone):
+        logger.info(f"[TRAINING TEMP] OTP for {request.phone}: {otp_code}")
+        return {"detail": "OTP sent.", "dev_otp": otp_code, "training_temp": True}
+
     if _surface_dev_otp_for_phone(request.phone):
         logger.info(f"[DEV_OTP_SURFACED] OTP for {request.phone}: {otp_code}")
         # Still attempt SMS if a gateway key is configured — useful

@@ -29,6 +29,7 @@ from app.modules.clients.models import (
     Client, ClientStatus, ClientUser, ClientUserRole, PaymentModel,
 )
 from app.modules.internal_training.models import (
+    TRAINING_ROLE_FACILITATOR,
     TrainingSession, TrainingSessionStatus, TrainingStudent,
     VALID_TRAINING_ROLES, utcnow, new_uuid,
 )
@@ -93,6 +94,28 @@ async def assert_internal_training_enabled(
             },
         )
     return client
+
+
+async def is_active_internal_training_temp_phone(
+    db: AsyncSession, phone: str,
+) -> bool:
+    """True iff `phone` belongs to a trainee user who's currently in
+    an ACTIVE TrainingSession. Used by the auth router to surface the
+    OTP in-response (no SMS) for +913xxx trainees — same convention as
+    is_active_coaching_temp_phone, but for Internal Training trainees.
+    """
+    phone_norm = _normalise_phone(phone)
+    row = (await db.execute(
+        select(TrainingSession.id)
+        .join(TrainingStudent, TrainingStudent.training_session_id == TrainingSession.id)
+        .join(User, User.id == TrainingStudent.user_id)
+        .where(
+            User.phone == phone_norm,
+            TrainingSession.status == TrainingSessionStatus.ACTIVE.value,
+        )
+        .limit(1)
+    )).scalar_one_or_none()
+    return row is not None
 
 
 async def is_in_active_training_session(
@@ -316,6 +339,155 @@ async def patch_student(
             setattr(student, k, v)
     await db.flush()
     return student
+
+
+async def push_assign_package(
+    db: AsyncSession,
+    session: TrainingSession,
+    actor: User,
+    trainee_user_id: str,
+    package_id: str,
+):
+    """Facilitator-trainee push-assigns a package to a farmer-trainee in
+    the same session. Free (no Razorpay); subscription is ACTIVE
+    immediately. Reuses the Coaching Sandbox admin-bypass pattern.
+
+    Guards:
+    - Session must be ACTIVE (workspace exists)
+    - Actor must be a TrainingStudent in this session with FACILITATOR
+      role (session-scoped — ignores actor's live FACILITATOR role on
+      their real Client)
+    - Target user must be a TrainingStudent in this session
+    - Package must belong to the real Client's catalogue
+    - No duplicate active subscription for (trainee, package) in this workspace
+    """
+    from app.modules.advisory.models import Package
+    from app.modules.subscriptions.models import (
+        Subscription, SubscriptionStatus, SubscriptionType,
+    )
+
+    _assert_session_in_status(
+        session, {TrainingSessionStatus.ACTIVE}, "push-assign in",
+    )
+    if not session.workspace_client_id:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "no_workspace_yet",
+                "message": "Workspace for this session hasn't been created.",
+            },
+        )
+
+    # Actor must be a trainee in this session with FACILITATOR role
+    actor_student = (await db.execute(
+        select(TrainingStudent).where(
+            TrainingStudent.training_session_id == session.id,
+            TrainingStudent.user_id == actor.id,
+        )
+    )).scalar_one_or_none()
+    if actor_student is None:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "not_a_trainee",
+                "message": "You are not a trainee in this session.",
+            },
+        )
+    if TRAINING_ROLE_FACILITATOR not in (actor_student.assigned_roles or []):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "facilitator_role_required",
+                "message": (
+                    "Only trainees with the Facilitator role can push-"
+                    "assign packages in this session."
+                ),
+            },
+        )
+
+    # Target must be a trainee in this session
+    target_student = (await db.execute(
+        select(TrainingStudent).where(
+            TrainingStudent.training_session_id == session.id,
+            TrainingStudent.user_id == trainee_user_id,
+        )
+    )).scalar_one_or_none()
+    if target_student is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "target_not_a_trainee",
+                "message": "Target user is not a trainee in this session.",
+            },
+        )
+
+    # Package must belong to the real Client
+    package = (await db.execute(
+        select(Package).where(Package.id == package_id)
+    )).scalar_one_or_none()
+    if package is None:
+        raise HTTPException(status_code=404, detail="Package not found")
+    if package.client_id != session.real_client_id:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "package_not_in_client_catalogue",
+                "message": (
+                    "The package must belong to the real Client's own "
+                    "published catalogue."
+                ),
+            },
+        )
+
+    # Dupe check: no active sub for (trainee, package) in this workspace
+    existing = (await db.execute(
+        select(Subscription).where(
+            Subscription.farmer_user_id == trainee_user_id,
+            Subscription.package_id == package_id,
+            Subscription.client_id == session.workspace_client_id,
+            Subscription.status == SubscriptionStatus.ACTIVE.value,
+        )
+    )).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "already_subscribed",
+                "message": (
+                    "This trainee already has an active subscription to "
+                    "this package in the current training session."
+                ),
+            },
+        )
+
+    # Snapshot workspace Client advisory flags onto the sub (same as the
+    # real self-subscribe path does — keeps the sub immune to later
+    # workspace-level toggles, even though the workspace is short-lived)
+    workspace = (await db.execute(
+        select(Client).where(Client.id == session.workspace_client_id)
+    )).scalar_one()
+
+    sub = Subscription(
+        id=new_uuid(),
+        farmer_user_id=trainee_user_id,
+        client_id=session.workspace_client_id,
+        package_id=package_id,
+        promoter_user_id=actor.id,
+        signup_promoter_user_id=actor.id,
+        subscription_type=SubscriptionType.ASSIGNED.value,
+        status=SubscriptionStatus.ACTIVE.value,
+        advisory_only_mode=bool(workspace.advisory_only_mode),
+        dealer_list_enabled=bool(workspace.dealer_list_enabled),
+        subscription_fee_paise=workspace.subscription_fee_paise,
+        input_alert_lead_days=workspace.input_alert_lead_days,
+        in_app_orders_enabled=(
+            bool(workspace.in_app_orders_enabled)
+            if workspace.in_app_orders_enabled is not None else None
+        ),
+    )
+    db.add(sub)
+    await db.flush()
+    return sub
 
 
 async def remove_student(

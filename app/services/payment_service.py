@@ -116,6 +116,7 @@ def create_subscription_payment_link(
     *, payment_request_id: str, farmer_name: str | None,
     expire_in_seconds: int,
     amount_paise_override: int | None = None,
+    extra_notes: dict | None = None,
 ) -> dict:
     """Create a Razorpay Payment Link the farmer can share with
     anyone (e.g., a relative in a city). Returns the link's
@@ -154,6 +155,7 @@ def create_subscription_payment_link(
         "notes": {
             "purpose": "RootsTalk Subscription",
             "payment_request_id": payment_request_id,
+            **(extra_notes or {}),
         },
         "callback_url": "",
     }

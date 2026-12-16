@@ -4026,12 +4026,26 @@ async def create_payment_share_link(
     db.add(pr)
     await db.flush()   # need pr.id for the Razorpay notes
 
+    # 2026-12-16 — Internal Training (spec v0.3): if the subscription
+    # is on an internal-training workspace Client, tag the Razorpay
+    # payment with training_session_id so the Client's accountant can
+    # filter training transactions out of real revenue in the Razorpay
+    # dashboard (where our v_real_clients view doesn't reach).
+    extra_notes: dict | None = None
+    _sub_client = await db.get(Client, sub.client_id)
+    if _sub_client and _sub_client.is_internal_training:
+        extra_notes = {
+            "purpose": "RootsTalk Training",
+            "training_session_id": _sub_client.parent_training_session_id or "",
+        }
+
     try:
         link = create_subscription_payment_link(
             payment_request_id=pr.id,
             farmer_name=current_user.name,
             expire_in_seconds=PAYMENT_REQUEST_EXPIRY_HOURS * 3600,
             amount_paise_override=amount_paise,
+            extra_notes=extra_notes,
         )
     except Exception as e:
         await db.rollback()

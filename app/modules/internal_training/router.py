@@ -31,6 +31,7 @@ from app.modules.internal_training.models import (
     TrainingSession, TrainingSessionStatus, TrainingStudent,
 )
 from app.modules.internal_training.schemas import (
+    TrainingPushAssignIn, TrainingPushAssignOut,
     TrainingSessionCreate, TrainingSessionDetail, TrainingSessionOut,
     TrainingSessionPatch, TrainingSessionSAOut, TrainingStudentCreate,
     TrainingStudentOut, TrainingStudentPatch,
@@ -319,6 +320,47 @@ async def remove_student(
 
     await svc.remove_student(db, student, session)
     await db.commit()
+
+
+# ── PWA: trainee-facilitator push-assign ───────────────────────────────
+
+@router.post(
+    "/pwa/internal-training/sessions/{session_id}/push-assign",
+    response_model=TrainingPushAssignOut,
+    status_code=201,
+)
+async def push_assign(
+    session_id: str,
+    payload: TrainingPushAssignIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Trainee-facilitator push-assigns a published package to a
+    trainee-farmer in the same session. Free subscription (no Razorpay).
+    All guards (actor is trainee+facilitator, target is trainee, package
+    belongs to real Client, no duplicate) in svc.push_assign_package.
+    """
+    session = (await db.execute(
+        select(TrainingSession).where(TrainingSession.id == session_id)
+    )).scalar_one_or_none()
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    sub = await svc.push_assign_package(
+        db,
+        session=session,
+        actor=current_user,
+        trainee_user_id=payload.trainee_user_id,
+        package_id=payload.package_id,
+    )
+    await db.commit()
+    return TrainingPushAssignOut(
+        subscription_id=sub.id,
+        farmer_user_id=sub.farmer_user_id,
+        package_id=sub.package_id,
+        status=sub.status,
+        client_id=sub.client_id,
+    )
 
 
 # ── SA Portal: cross-client oversight ──────────────────────────────────
