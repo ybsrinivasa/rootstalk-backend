@@ -846,6 +846,13 @@ async def get_me(request: Request, current_user: User = Depends(get_current_user
     from app.modules.coaching.service import load_coaching_context
     coaching_context = await load_coaching_context(db, current_user)
 
+    # Internal Training context (spec v0.3, 2026-12-16). Returns non-
+    # null only for users who are trainees in an ACTIVE session. PWA
+    # uses this to render the sticky 'TRAINING SESSION' banner + role
+    # switcher. DRAFT/ENDED → None → banner disappears automatically.
+    from app.modules.internal_training.service import load_training_context
+    training_context = await load_training_context(db, current_user)
+
     return {
         "id": current_user.id,
         "email": current_user.email,
@@ -889,6 +896,7 @@ async def get_me(request: Request, current_user: User = Depends(get_current_user
         "subscription_amount_inr": settings.subscription_amount_paise // 100,
         "query_amount_inr": settings.query_amount_paise // 100,
         "coaching_context": coaching_context,
+        "training_context": training_context,
         "share_cross_dealer_purchases": bool(current_user.share_cross_dealer_purchases),
     }
 

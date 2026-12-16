@@ -340,6 +340,78 @@ async def remove_student(
     await db.commit()
 
 
+# ── PWA: trainee's own-session context ─────────────────────────────────
+
+@router.get("/pwa/internal-training/my-session/roster")
+async def pwa_my_session_roster(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Called by the PWA facilitator push-assign page. Returns:
+    - Session basics (id, name, workspace_client_id)
+    - Other trainees in this session (excluding caller)
+    - All ACTIVE packages in the real Client's catalogue
+
+    Only trainee-facilitators realistically need this; backend doesn't
+    gate on role (that's the push-assign endpoint's job). 404 if the
+    user isn't currently in an ACTIVE training session.
+    """
+    from app.modules.advisory.models import Package, PackageStatus
+    session = await svc.is_in_active_training_session(db, current_user.id)
+    if session is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "not_in_active_training",
+                "message": "You are not in an active training session.",
+            },
+        )
+
+    # Trainees in this session (excluding self)
+    rows = (await db.execute(
+        select(TrainingStudent, User.phone, User.name)
+        .join(User, User.id == TrainingStudent.user_id)
+        .where(
+            TrainingStudent.training_session_id == session.id,
+            TrainingStudent.user_id != current_user.id,
+        )
+        .order_by(TrainingStudent.name.asc())
+    )).all()
+    other_trainees = [
+        {
+            "user_id": s.user_id,
+            "name": s.name or uname or "(unnamed)",
+            "phone": uphone or "",
+            "assigned_roles": list(s.assigned_roles or []),
+        }
+        for s, uphone, uname in rows
+    ]
+
+    # Published (ACTIVE) packages in the real Client's catalogue
+    pkg_rows = (await db.execute(
+        select(Package).where(
+            Package.client_id == session.real_client_id,
+            Package.status == PackageStatus.ACTIVE,
+        ).order_by(Package.name.asc())
+    )).scalars().all()
+    packages = [
+        {
+            "id": p.id,
+            "name": p.name,
+            "crop_cosh_id": p.crop_cosh_id,
+        }
+        for p in pkg_rows
+    ]
+
+    return {
+        "session_id": session.id,
+        "session_name": session.name,
+        "workspace_client_id": session.workspace_client_id,
+        "other_trainees": other_trainees,
+        "packages": packages,
+    }
+
+
 # ── PWA: trainee-facilitator push-assign ───────────────────────────────
 
 @router.post(

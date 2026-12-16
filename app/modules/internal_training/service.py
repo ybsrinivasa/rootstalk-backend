@@ -118,6 +118,51 @@ async def is_active_internal_training_temp_phone(
     return row is not None
 
 
+async def load_training_context(
+    db: AsyncSession, user: User,
+) -> Optional[dict]:
+    """Return PWA context for an Internal Training trainee user, or
+    None if the user isn't one. Used by /auth/me so the PWA can render
+    the sticky 'TRAINING SESSION' banner + role switcher on every
+    screen.
+
+    Returns a context dict only for trainees in an ACTIVE session;
+    DRAFT (not started) and ENDED (terminal) sessions return None so
+    the banner disappears automatically.
+
+    For a user who happens to be in multiple sessions concurrently
+    (edge case — same phone added to overlapping sessions), returns
+    the most recently-started one.
+    """
+    from app.modules.clients.models import Client
+    row = (await db.execute(
+        select(TrainingStudent, TrainingSession, Client)
+        .join(TrainingSession, TrainingSession.id == TrainingStudent.training_session_id)
+        .join(Client, Client.id == TrainingSession.real_client_id)
+        .where(
+            TrainingStudent.user_id == user.id,
+            TrainingSession.status == TrainingSessionStatus.ACTIVE.value,
+        )
+        .order_by(TrainingSession.starts_at.desc())
+        .limit(1)
+    )).first()
+    if row is None:
+        return None
+    student, session, real_client = row
+    return {
+        "session_id": session.id,
+        "session_name": session.name,
+        "session_ends_at": session.ends_at.isoformat() if session.ends_at else None,
+        "real_client_id": real_client.id,
+        "real_client_name": real_client.full_name or real_client.short_name,
+        "workspace_client_id": session.workspace_client_id,
+        # FARMER is implicit; UI adds it to the switcher automatically.
+        "assigned_roles": list(student.assigned_roles or []),
+        "trainee_name": student.name,
+        "is_existing_user": bool(student.is_existing_user),
+    }
+
+
 async def is_in_active_training_session(
     db: AsyncSession, user_id: str,
 ) -> Optional[TrainingSession]:
