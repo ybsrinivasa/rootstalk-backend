@@ -98,6 +98,12 @@ class ClientEdit(BaseModel):
     subscription_fee_paise: Optional[int] = None
     input_alert_lead_days: Optional[int] = None
     in_app_orders_enabled: Optional[bool] = None
+    # 2026-12-16 — Internal Training (spec v0.3) — SA toggle that gates
+    # whether the active CA can create training sessions for this
+    # Client's own field team. Only permitted on real Clients (not
+    # training-child / coaching-workspace / internal-training-workspace
+    # Clients). Guard in router.
+    internal_training_enabled: Optional[bool] = None
 
 
 class ClientStatusUpdate(BaseModel):
@@ -146,6 +152,9 @@ class ClientOut(BaseModel):
     subscription_fee_paise: Optional[int] = None
     input_alert_lead_days: Optional[int] = None
     in_app_orders_enabled: Optional[bool] = None
+    # 2026-12-16 — Internal Training (spec v0.3) SA toggle. Default
+    # false; gates CA creation of training sessions.
+    internal_training_enabled: bool = False
     status: ClientStatus
     ca_name: str
     ca_phone: str

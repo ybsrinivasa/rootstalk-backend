@@ -679,6 +679,27 @@ async def edit_client(
         for cosh_id in new_org_types:
             db.add(ClientOrganisationType(client_id=client_id, org_type_cosh_id=cosh_id))
 
+    # 2026-12-16 — Internal Training flag can only be toggled on REAL
+    # Clients. Training-child / coaching-workspace / internal-training-
+    # workspace Clients don't carry the capability. Refuse cleanly.
+    if "internal_training_enabled" in data and data["internal_training_enabled"] is not None:
+        if (
+            client.is_training
+            or client.is_coaching
+            or client.is_internal_training
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "internal_training_requires_real_client",
+                    "message": (
+                        "Internal Training can be enabled only on real "
+                        "Client rows — not on training/coaching/training-"
+                        "workspace sandbox Clients."
+                    ),
+                },
+            )
+
     for field, value in data.items():
         setattr(client, field, value)
 
