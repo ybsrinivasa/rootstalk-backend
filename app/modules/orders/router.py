@@ -12608,6 +12608,15 @@ async def _assert_active_dealer(db: AsyncSession, user_id: str) -> None:
     if training_slot is not None:
         return
 
+    # Internal Training bypass (2026-12-16) — trainee with DEALER role.
+    from app.modules.internal_training.service import (
+        get_training_student_for_user,
+    )
+    from app.modules.internal_training.models import TRAINING_ROLE_DEALER
+    training_student = await get_training_student_for_user(db, user_id)
+    if training_student is not None and TRAINING_ROLE_DEALER in (training_student.assigned_roles or []):
+        return
+
     raise HTTPException(
         status_code=403,
         detail={
@@ -12624,8 +12633,20 @@ async def _assert_active_dealer(db: AsyncSession, user_id: str) -> None:
 async def _assert_active_facilitator(db: AsyncSession, user_id: str) -> None:
     """Mirror of `_assert_active_dealer` for facilitator-side
     endpoints. Same rule: at least one ACTIVE FACILITATOR
-    ClientPromoter row required."""
+    ClientPromoter row required.
+
+    **Internal Training exception (2026-12-16)**: if the user is a
+    TrainingStudent in an ACTIVE training session with FACILITATOR in
+    their assigned_roles, let them through. Workspace Clients don't
+    have ClientPromoter rows (by design — training doesn't pollute
+    real promoter data), so without this bypass trainee-facilitators
+    would 403 on every facilitator endpoint (/promoted-farmers etc.).
+    """
     from app.modules.clients.models import ClientPromoter
+    from app.modules.internal_training.service import (
+        get_training_student_for_user,
+    )
+    from app.modules.internal_training.models import TRAINING_ROLE_FACILITATOR
 
     onboarded = (await db.execute(
         select(ClientPromoter).where(
@@ -12634,18 +12655,25 @@ async def _assert_active_facilitator(db: AsyncSession, user_id: str) -> None:
             ClientPromoter.status == "ACTIVE",
         ).limit(1)
     )).scalar_one_or_none()
-    if onboarded is None:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "not_an_active_facilitator",
-                "message": (
-                    "You aren't currently onboarded as a Facilitator at "
-                    "any RootsTalk company. Ask a Field Manager to "
-                    "onboard you first."
-                ),
-            },
-        )
+    if onboarded is not None:
+        return
+
+    # Internal Training bypass
+    training_student = await get_training_student_for_user(db, user_id)
+    if training_student is not None and TRAINING_ROLE_FACILITATOR in (training_student.assigned_roles or []):
+        return
+
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "code": "not_an_active_facilitator",
+            "message": (
+                "You aren't currently onboarded as a Facilitator at "
+                "any RootsTalk company. Ask a Field Manager to "
+                "onboard you first."
+            ),
+        },
+    )
 
 
 async def _get_dealer_order(db: AsyncSession, order_id: str, dealer_user_id: str) -> Order:
