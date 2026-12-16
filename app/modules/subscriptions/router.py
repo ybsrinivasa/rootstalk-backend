@@ -845,6 +845,21 @@ async def promoter_farmer_locations(
     from app.modules.coaching.service import (
         get_coaching_student_for_user, normalise_phone,
     )
+    from app.modules.internal_training.service import (
+        is_in_active_training_session, is_phone_in_same_training_session,
+    )
+
+    # 2026-12-16 — Internal Training: scope farmer lookup to trainees
+    # in the same session. Blocks accidental PII leak if the trainee-
+    # facilitator types a real farmer's phone. Self-lookup passes
+    # because the trainee IS a session member.
+    training_sess = await is_in_active_training_session(db, current_user.id)
+    if training_sess is not None:
+        if not await is_phone_in_same_training_session(db, current_user.id, phone):
+            raise HTTPException(
+                status_code=404,
+                detail="Farmer not registered. Ask them to install the RootsTalk app first.",
+            )
 
     # Coaching Sandbox — silence non-self lookups (see
     # /promoter/farmer-lookup for rationale).
@@ -3193,6 +3208,22 @@ async def promoter_farmer_lookup(
     from app.modules.coaching.service import (
         get_coaching_student_for_user, normalise_phone,
     )
+    from app.modules.internal_training.service import (
+        is_in_active_training_session, is_phone_in_same_training_session,
+    )
+
+    # 2026-12-16 — Internal Training: scope farmer lookup to trainees
+    # in the same session (prevents real-farmer PII leakage).
+    # Self-lookup passes because the trainee IS a session member.
+    # Parallel sessions within the same Client are supported — gate
+    # matches against actor's ACTIVE sessions only.
+    training_sess = await is_in_active_training_session(db, current_user.id)
+    if training_sess is not None:
+        if not await is_phone_in_same_training_session(db, current_user.id, phone):
+            raise HTTPException(
+                status_code=404,
+                detail="No farmer found with this phone number. They must register in the RootsTalk app first.",
+            )
 
     # Coaching Sandbox — OUTBOUND. A coaching student wearing the
     # Facilitator-Promoter hat may only look up their own approved

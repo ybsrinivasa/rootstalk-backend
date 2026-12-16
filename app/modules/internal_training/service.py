@@ -148,6 +148,47 @@ async def get_training_student_for_user(
     return row
 
 
+async def is_phone_in_same_training_session(
+    db: AsyncSession, actor_user_id: str, target_phone: str,
+) -> bool:
+    """True iff `target_phone` belongs to a trainee in the SAME ACTIVE
+    TrainingSession as `actor_user_id`. Used by promoter farmer-lookup
+    endpoints to prevent a trainee-facilitator from leaking real
+    production farmer PII by typing their phone."""
+    phone_norm = _normalise_phone(target_phone)
+
+    # 1. Target's user_id (None if the phone isn't registered at all).
+    target_user_id = (await db.execute(
+        select(User.id).where(User.phone == phone_norm).limit(1)
+    )).scalar_one_or_none()
+    if target_user_id is None:
+        return False
+
+    # 2. Actor's active session ids. Supports a user being in more than
+    # one concurrent session (edge case; spec allows).
+    actor_session_ids = (await db.execute(
+        select(TrainingSession.id)
+        .join(TrainingStudent, TrainingStudent.training_session_id == TrainingSession.id)
+        .where(
+            TrainingStudent.user_id == actor_user_id,
+            TrainingSession.status == TrainingSessionStatus.ACTIVE.value,
+        )
+    )).scalars().all()
+    if not actor_session_ids:
+        return False
+
+    # 3. Is the target also a TrainingStudent in any of those sessions?
+    hit = (await db.execute(
+        select(TrainingStudent.id)
+        .where(
+            TrainingStudent.user_id == target_user_id,
+            TrainingStudent.training_session_id.in_(actor_session_ids),
+        )
+        .limit(1)
+    )).scalar_one_or_none()
+    return hit is not None
+
+
 async def get_training_real_client_id(
     db: AsyncSession, user_id: str,
 ) -> Optional[str]:

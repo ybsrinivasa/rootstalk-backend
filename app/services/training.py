@@ -45,13 +45,19 @@ async def resolve_package_client_id(
     "client not found" gate before it needs a Package.
     """
     row = (await db.execute(
-        select(Client.is_training, Client.parent_client_id)
-        .where(Client.id == client_id)
+        select(
+            Client.is_training,
+            Client.is_internal_training,
+            Client.parent_client_id,
+        ).where(Client.id == client_id)
     )).first()
     if row is None:
         return client_id
-    is_training, parent_client_id = row
-    if is_training and parent_client_id:
+    is_training, is_internal_training, parent_client_id = row
+    # 2026-12-16 — Internal Training workspaces also practise against
+    # the real parent's Package catalogue (same pattern as training
+    # children, different flavour flag).
+    if (is_training or is_internal_training) and parent_client_id:
         return parent_client_id
     return client_id
 
