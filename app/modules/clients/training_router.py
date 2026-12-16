@@ -488,13 +488,27 @@ async def list_available_training_clients(
     lifecycle-status filter needed: if the training-child row still
     exists, the session is open (CA Close hard-cascades the row).
     """
-    parent_ids = (await db.execute(
+    parent_ids = list((await db.execute(
         select(ClientPromoter.client_id).where(
             ClientPromoter.user_id == current_user.id,
             ClientPromoter.is_promoter.is_(True),
             ClientPromoter.status == "ACTIVE",
         )
-    )).scalars().all()
+    )).scalars().all())
+
+    # 2026-12-17 — Internal Training: a trainee-facilitator sees the
+    # same FTS tile a real facilitator of the parent Client would see.
+    # Treat the session's real_client_id as an effective parent
+    # binding. The invite endpoint (/promoter/training/invite-farmer)
+    # is gated separately to whitelist session-member phones only, so
+    # this doesn't leak real farmer PII.
+    from app.modules.internal_training.service import (
+        is_in_active_training_session,
+    )
+    training_sess = await is_in_active_training_session(db, current_user.id)
+    if training_sess is not None and training_sess.real_client_id:
+        parent_ids = list(set(parent_ids) | {training_sess.real_client_id})
+
     if not parent_ids:
         return []
     rows = (await db.execute(
@@ -538,13 +552,21 @@ class TrainingInviteRequest(BaseModel):
 
 async def _assert_promoter_at_parent(
     db: AsyncSession, user: User, parent_client_id: str, promoter_type: str,
-) -> ClientPromoter:
+) -> ClientPromoter | None:
     """Verify caller has an ACTIVE ClientPromoter binding at the
     PARENT client (not the training child — training children carry
     no promoter rows of their own). Real F-P is single-parent per
     §11.2 exclusivity; D-P is multi-parent. Either way, the check
     is the same shape: ACTIVE binding on the parent with is_promoter
     True and the requested role.
+
+    2026-12-17 — Internal Training bypass: trainee-promoters in an
+    ACTIVE session whose session.real_client_id matches parent_client_id
+    pass the gate. They don't hold a real CP row on the parent — only
+    on the workspace — but their training identity allows them to
+    engage with the parent's FTS. Returns None in that case (no real
+    ClientPromoter row to return; callers must handle None gracefully
+    for the training-pass-through path).
     """
     row = (await db.execute(
         select(ClientPromoter).where(
@@ -555,20 +577,32 @@ async def _assert_promoter_at_parent(
             ClientPromoter.status == "ACTIVE",
         ).limit(1)
     )).scalar_one_or_none()
-    if row is None:
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "not_a_promoter_at_parent",
-                "message": (
-                    f"You don't have an active {promoter_type.title()}-"
-                    f"Promoter role at this company's parent client. "
-                    f"Only real promoters can invite farmers into "
-                    f"training."
-                ),
-            },
-        )
-    return row
+    if row is not None:
+        return row
+
+    # Internal Training bypass
+    from app.modules.internal_training.service import (
+        is_in_active_training_session,
+    )
+    training_sess = await is_in_active_training_session(db, user.id)
+    if (
+        training_sess is not None
+        and training_sess.real_client_id == parent_client_id
+    ):
+        return None
+
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "code": "not_a_promoter_at_parent",
+            "message": (
+                f"You don't have an active {promoter_type.title()}-"
+                f"Promoter role at this company's parent client. "
+                f"Only real promoters can invite farmers into "
+                f"training."
+            ),
+        },
+    )
 
 
 @router.post(
@@ -632,6 +666,35 @@ async def invite_farmer_to_training(
         db, current_user, child.parent_client_id,
         request.promoter_type,
     )
+
+    # 2026-12-17 — Internal Training whitelist: when the actor is in
+    # an ACTIVE Internal Training session, restrict FTS-invitable
+    # phones to session-member phones ONLY. Prevents a trainee-
+    # facilitator from accidentally onboarding a REAL farmer into the
+    # parent Client's FTS (which would send a [Training]-prefixed FCM
+    # to the real farmer — confusing and unintended). Same 404 message
+    # as the standard "not registered" branch so the trainee can't
+    # distinguish "phone exists but not in my session" from "phone
+    # doesn't exist at all".
+    from app.modules.internal_training.service import (
+        is_in_active_training_session, is_phone_in_same_training_session,
+    )
+    actor_training_sess = await is_in_active_training_session(db, current_user.id)
+    if actor_training_sess is not None:
+        if not await is_phone_in_same_training_session(
+            db, current_user.id, request.farmer_phone,
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": "farmer_not_registered",
+                    "message": (
+                        "That phone number isn't registered on RootsTalk. "
+                        "Ask the farmer to install and open the app first, "
+                        "then try again."
+                    ),
+                },
+            )
 
     # Farmer must be a registered user.
     from app.modules.auth.service import get_user_by_phone
