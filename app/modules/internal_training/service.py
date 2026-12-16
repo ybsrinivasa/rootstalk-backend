@@ -99,10 +99,14 @@ async def assert_internal_training_enabled(
 async def is_active_internal_training_temp_phone(
     db: AsyncSession, phone: str,
 ) -> bool:
-    """True iff `phone` belongs to a trainee user who's currently in
-    an ACTIVE TrainingSession. Used by the auth router to surface the
-    OTP in-response (no SMS) for +913xxx trainees — same convention as
-    is_active_coaching_temp_phone, but for Internal Training trainees.
+    """True iff `phone` belongs to a trainee user whose TrainingSession
+    is DRAFT or ACTIVE. Used by the auth router to surface the OTP in-
+    response (no SMS) for +913xxx trainees.
+
+    2026-12-16 — widened from ACTIVE-only to include DRAFT, so the CA
+    can log in as a trainee during session setup to sanity-check the
+    flow before clicking Start. ENDED trainees are deactivated by the
+    sweep, so they can't log in regardless.
     """
     phone_norm = _normalise_phone(phone)
     row = (await db.execute(
@@ -111,7 +115,10 @@ async def is_active_internal_training_temp_phone(
         .join(User, User.id == TrainingStudent.user_id)
         .where(
             User.phone == phone_norm,
-            TrainingSession.status == TrainingSessionStatus.ACTIVE.value,
+            TrainingSession.status.in_([
+                TrainingSessionStatus.DRAFT.value,
+                TrainingSessionStatus.ACTIVE.value,
+            ]),
         )
         .limit(1)
     )).scalar_one_or_none()
