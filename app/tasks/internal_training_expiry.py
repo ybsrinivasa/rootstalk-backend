@@ -38,7 +38,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.celery_app import celery_app
 from app.database import AsyncSessionLocal
-from app.modules.clients.models import Client
+from app.modules.clients.models import Client, ClientPromoter
 from app.modules.internal_training.models import (
     TrainingSession, TrainingSessionStatus, TrainingStudent,
 )
@@ -92,8 +92,14 @@ async def _delete_ended_workspaces(db) -> tuple[int, int]:
             )
         )).scalars().all()
 
-        # 2. Delete the workspace Client — FK CASCADE wipes downstream
+        # 2. Delete the workspace Client — FK CASCADE wipes downstream.
+        # ClientPromoter.client_id FK has no CASCADE, so we have to
+        # delete those rows explicitly first — otherwise the Client
+        # DELETE fails on FK violation. 2026-12-16 addition.
         workspace_id = session.workspace_client_id
+        await db.execute(
+            delete(ClientPromoter).where(ClientPromoter.client_id == workspace_id)
+        )
         await db.execute(
             delete(Client).where(Client.id == workspace_id)
         )

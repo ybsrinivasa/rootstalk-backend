@@ -333,6 +333,86 @@ async def delete_session(
     await db.flush()
 
 
+async def _sync_client_promoter_rows(
+    db: AsyncSession,
+    workspace_client_id: str,
+    user_id: str,
+    assigned_roles: list[str],
+    actor_user_id: str,
+) -> None:
+    """Ensure ClientPromoter rows on `workspace_client_id` match the
+    trainee's session-scoped assigned_roles. Called at session start
+    (initial creation) and on role edits (patch_student).
+
+    Mapping:
+      FACILITATOR in assigned_roles → ClientPromoter(promoter_type=FACILITATOR, is_promoter=True)
+      DEALER in assigned_roles      → ClientPromoter(promoter_type=DEALER, is_promoter=True)
+      FARM_PUNDIT                    → no ClientPromoter row (Pundits use a
+                                       different link table; out of v1 scope)
+      FARMER (implicit)              → no ClientPromoter row (farmers aren't Promoters)
+
+    Previously missing: trainee-facilitators would fail _assert_active_*
+    + _resolve_promoter_locked_client gates because they had no CP row.
+    We'd patched those gates with training-aware bypasses, but the
+    right architectural fix per YB 2026-12-16 is to make trainees
+    REAL Promoters of the workspace Client. Then the gates pass
+    natively and the training path matches production semantics.
+
+    Creates missing rows (idempotent via UniqueConstraint). Deactivates
+    rows whose role is no longer in assigned_roles (soft removal —
+    keeps audit trail, same as production facilitator step-down flow).
+
+    FACILITATOR exclusivity (spec §11.2): a real-user trainee who's
+    already a Facilitator-Promoter at their live Client would have a
+    second CP row created here, violating the one-client-at-a-time
+    rule for the duration of the session (≤3 days). Documented
+    accepted breach; workspace deletion at session end restores the
+    invariant automatically.
+    """
+    from app.modules.clients.models import ClientPromoter
+    desired_roles: set[str] = set()
+    if TRAINING_ROLE_FACILITATOR in (assigned_roles or []):
+        desired_roles.add("FACILITATOR")
+    if "DEALER" in (assigned_roles or []):
+        desired_roles.add("DEALER")
+
+    existing_rows = (await db.execute(
+        select(ClientPromoter).where(
+            ClientPromoter.client_id == workspace_client_id,
+            ClientPromoter.user_id == user_id,
+        )
+    )).scalars().all()
+    existing_by_type = {r.promoter_type: r for r in existing_rows}
+
+    # Create missing / reactivate stale
+    for ptype in desired_roles:
+        row = existing_by_type.get(ptype)
+        if row is None:
+            db.add(ClientPromoter(
+                id=new_uuid(),
+                client_id=workspace_client_id,
+                user_id=user_id,
+                promoter_type=ptype,
+                status="ACTIVE",
+                is_promoter=True,
+                promoter_request_status="ACCEPTED",
+                registered_by=actor_user_id,
+                registered_at=utcnow(),
+            ))
+        elif row.status != "ACTIVE":
+            row.status = "ACTIVE"
+            row.is_promoter = True
+            row.promoter_request_status = "ACCEPTED"
+
+    # Deactivate rows whose role was removed
+    for ptype, row in existing_by_type.items():
+        if ptype not in desired_roles and row.status == "ACTIVE":
+            row.status = "INACTIVE"
+            row.is_promoter = False
+
+    await db.flush()
+
+
 async def start_session(
     db: AsyncSession, session: TrainingSession, actor: User,
 ) -> TrainingSession:
@@ -377,6 +457,28 @@ async def start_session(
     session.starts_at = new_starts
     session.ends_at = new_starts + min(original_duration, timedelta(days=3))
     await db.flush()
+
+    # 2026-12-16 — create ClientPromoter rows for every trainee whose
+    # session-scoped roles include FACILITATOR or DEALER. Makes the
+    # trainee a REAL Promoter of the workspace Client so the standard
+    # production gates (_assert_active_facilitator, _resolve_promoter_
+    # locked_client, kitty check) pass natively instead of relying on
+    # our training-aware bypasses. The bypasses stay as defense-in-
+    # depth but become structurally redundant.
+    trainees = (await db.execute(
+        select(TrainingStudent).where(
+            TrainingStudent.training_session_id == session.id,
+        )
+    )).scalars().all()
+    for trainee in trainees:
+        await _sync_client_promoter_rows(
+            db,
+            workspace_client_id=workspace.id,
+            user_id=trainee.user_id,
+            assigned_roles=trainee.assigned_roles or [],
+            actor_user_id=actor.id,
+        )
+
     return session
 
 
@@ -478,15 +580,31 @@ async def patch_student(
     patch: dict,
 ) -> TrainingStudent:
     """Edit trainee name or roles. Allowed in DRAFT + ACTIVE, blocked
-    in ENDED."""
+    in ENDED. Role edits during ACTIVE session sync ClientPromoter
+    rows on the workspace so added roles immediately pass promoter
+    gates and removed roles lose Promoter status."""
     _assert_session_in_status(
         session, {TrainingSessionStatus.DRAFT, TrainingSessionStatus.ACTIVE},
         "edit trainee in",
     )
+    roles_changed = "assigned_roles" in patch and patch["assigned_roles"] is not None
     for k, v in patch.items():
         if v is not None:
             setattr(student, k, v)
     await db.flush()
+
+    # Sync ClientPromoter only when ACTIVE (workspace exists) and roles
+    # actually changed. For DRAFT edits, the workspace doesn't exist yet
+    # — CP rows get created in start_session.
+    if roles_changed and session.status == TrainingSessionStatus.ACTIVE.value and session.workspace_client_id:
+        await _sync_client_promoter_rows(
+            db,
+            workspace_client_id=session.workspace_client_id,
+            user_id=student.user_id,
+            assigned_roles=student.assigned_roles or [],
+            actor_user_id=student.user_id,  # best available proxy; real actor would come from router
+        )
+
     return student
 
 
