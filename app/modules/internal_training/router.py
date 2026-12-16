@@ -1,0 +1,397 @@
+"""Internal Training — CA Portal + SA Portal HTTP endpoints.
+
+URL convention: `/client/{client_id}/internal-training/...` for CA
+Portal (same shape as `/client/{client_id}/training/...` Farmer
+Training Sandbox). SA cross-client oversight at `/admin/internal-
+training/...`.
+
+Coverage in this first pass:
+- Session CRUD + lifecycle (list/create/detail/patch/delete/start/end)
+- Trainee CRUD (list is rolled into session detail; add/patch/remove)
+- SA cross-client oversight list
+
+NOT in this pass (follow-up commits):
+- Shadow-login read-only impersonation
+- PWA trainee endpoints (banner payload, role switcher)
+- Push-assign bypass + ₹1 Razorpay self-subscribe wiring
+"""
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.dependencies import get_current_user
+from app.modules.clients.models import Client
+from app.modules.internal_training import service as svc
+from app.modules.internal_training.models import (
+    TrainingSession, TrainingSessionStatus, TrainingStudent,
+)
+from app.modules.internal_training.schemas import (
+    TrainingSessionCreate, TrainingSessionDetail, TrainingSessionOut,
+    TrainingSessionPatch, TrainingSessionSAOut, TrainingStudentCreate,
+    TrainingStudentOut, TrainingStudentPatch,
+)
+from app.modules.platform.models import User
+
+
+router = APIRouter(tags=["internal-training"])
+
+
+# ── CA Portal: session CRUD ────────────────────────────────────────────
+
+@router.get(
+    "/client/{client_id}/internal-training/sessions",
+    response_model=list[TrainingSessionOut],
+)
+async def list_sessions(
+    client_id: str,
+    status: Annotated[str | None, Query()] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """List all Internal Training sessions for this Client. CA-gated."""
+    await svc.assert_internal_training_enabled(db, client_id)
+    await svc.assert_ca_for_client(db, current_user, client_id)
+
+    q = (
+        select(TrainingSession, func.count(TrainingStudent.id).label("student_count"))
+        .outerjoin(
+            TrainingStudent,
+            TrainingStudent.training_session_id == TrainingSession.id,
+        )
+        .where(TrainingSession.real_client_id == client_id)
+        .group_by(TrainingSession.id)
+        .order_by(TrainingSession.created_at.desc())
+    )
+    if status:
+        q = q.where(TrainingSession.status == status.upper())
+
+    rows = (await db.execute(q)).all()
+    out: list[TrainingSessionOut] = []
+    for sess, count in rows:
+        item = TrainingSessionOut.model_validate(sess)
+        item.student_count = int(count or 0)
+        out.append(item)
+    return out
+
+
+@router.post(
+    "/client/{client_id}/internal-training/sessions",
+    response_model=TrainingSessionOut,
+    status_code=201,
+)
+async def create_session(
+    client_id: str,
+    payload: TrainingSessionCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    real_client = await svc.assert_internal_training_enabled(db, client_id)
+    await svc.assert_ca_for_client(db, current_user, client_id)
+
+    session = await svc.create_session(
+        db,
+        real_client=real_client,
+        name=payload.name,
+        starts_at=payload.starts_at,
+        ends_at=payload.ends_at,
+        created_by_user=current_user,
+        crop_cosh_id=payload.crop_cosh_id,
+        notes=payload.notes,
+    )
+    await db.commit()
+    return TrainingSessionOut.model_validate(session)
+
+
+@router.get(
+    "/client/{client_id}/internal-training/sessions/{session_id}",
+    response_model=TrainingSessionDetail,
+)
+async def get_session(
+    client_id: str,
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await svc.assert_internal_training_enabled(db, client_id)
+    await svc.assert_ca_for_client(db, current_user, client_id)
+
+    session = (await db.execute(
+        select(TrainingSession).where(
+            TrainingSession.id == session_id,
+            TrainingSession.real_client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    students = (await db.execute(
+        select(TrainingStudent, User.phone)
+        .join(User, User.id == TrainingStudent.user_id)
+        .where(TrainingStudent.training_session_id == session.id)
+        .order_by(TrainingStudent.joined_at.asc())
+    )).all()
+
+    out = TrainingSessionDetail.model_validate(session)
+    out.student_count = len(students)
+    out.students = []
+    for student, phone in students:
+        s = TrainingStudentOut.model_validate(student)
+        s.phone = phone
+        out.students.append(s)
+    return out
+
+
+@router.patch(
+    "/client/{client_id}/internal-training/sessions/{session_id}",
+    response_model=TrainingSessionOut,
+)
+async def patch_session(
+    client_id: str,
+    session_id: str,
+    payload: TrainingSessionPatch,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await svc.assert_internal_training_enabled(db, client_id)
+    await svc.assert_ca_for_client(db, current_user, client_id)
+
+    session = await _get_session_or_404(db, client_id, session_id)
+    patch = payload.model_dump(exclude_unset=True, exclude_none=True)
+    session = await svc.patch_session(db, session, patch)
+    await db.commit()
+    return TrainingSessionOut.model_validate(session)
+
+
+@router.delete(
+    "/client/{client_id}/internal-training/sessions/{session_id}",
+    status_code=204,
+)
+async def delete_session(
+    client_id: str,
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await svc.assert_internal_training_enabled(db, client_id)
+    await svc.assert_ca_for_client(db, current_user, client_id)
+
+    session = await _get_session_or_404(db, client_id, session_id)
+    await svc.delete_session(db, session)
+    await db.commit()
+
+
+@router.post(
+    "/client/{client_id}/internal-training/sessions/{session_id}/start",
+    response_model=TrainingSessionOut,
+)
+async def start_session(
+    client_id: str,
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await svc.assert_internal_training_enabled(db, client_id)
+    await svc.assert_ca_for_client(db, current_user, client_id)
+
+    session = await _get_session_or_404(db, client_id, session_id)
+    session = await svc.start_session(db, session, actor=current_user)
+    await db.commit()
+    return TrainingSessionOut.model_validate(session)
+
+
+@router.post(
+    "/client/{client_id}/internal-training/sessions/{session_id}/end",
+    response_model=TrainingSessionOut,
+)
+async def end_session(
+    client_id: str,
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await svc.assert_internal_training_enabled(db, client_id)
+    await svc.assert_ca_for_client(db, current_user, client_id)
+
+    session = await _get_session_or_404(db, client_id, session_id)
+    session = await svc.end_session(db, session, actor=current_user)
+    await db.commit()
+    return TrainingSessionOut.model_validate(session)
+
+
+# ── CA Portal: trainee CRUD ────────────────────────────────────────────
+
+@router.post(
+    "/client/{client_id}/internal-training/sessions/{session_id}/students",
+    response_model=TrainingStudentOut,
+    status_code=201,
+)
+async def add_student(
+    client_id: str,
+    session_id: str,
+    payload: TrainingStudentCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await svc.assert_internal_training_enabled(db, client_id)
+    await svc.assert_ca_for_client(db, current_user, client_id)
+
+    session = await _get_session_or_404(db, client_id, session_id)
+    student = await svc.add_student(
+        db,
+        session=session,
+        name=payload.name,
+        phone=payload.phone,
+        assigned_roles=payload.assigned_roles,
+    )
+    await db.commit()
+    phone = (await db.execute(
+        select(User.phone).where(User.id == student.user_id)
+    )).scalar_one()
+    out = TrainingStudentOut.model_validate(student)
+    out.phone = phone
+    return out
+
+
+@router.patch(
+    "/client/{client_id}/internal-training/sessions/{session_id}/students/{student_id}",
+    response_model=TrainingStudentOut,
+)
+async def patch_student(
+    client_id: str,
+    session_id: str,
+    student_id: str,
+    payload: TrainingStudentPatch,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await svc.assert_internal_training_enabled(db, client_id)
+    await svc.assert_ca_for_client(db, current_user, client_id)
+
+    session = await _get_session_or_404(db, client_id, session_id)
+    student = (await db.execute(
+        select(TrainingStudent).where(
+            TrainingStudent.id == student_id,
+            TrainingStudent.training_session_id == session_id,
+        )
+    )).scalar_one_or_none()
+    if student is None:
+        raise HTTPException(status_code=404, detail="Trainee not found")
+
+    patch = payload.model_dump(exclude_unset=True, exclude_none=True)
+    student = await svc.patch_student(db, student, session, patch)
+    await db.commit()
+    phone = (await db.execute(
+        select(User.phone).where(User.id == student.user_id)
+    )).scalar_one()
+    out = TrainingStudentOut.model_validate(student)
+    out.phone = phone
+    return out
+
+
+@router.delete(
+    "/client/{client_id}/internal-training/sessions/{session_id}/students/{student_id}",
+    status_code=204,
+)
+async def remove_student(
+    client_id: str,
+    session_id: str,
+    student_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await svc.assert_internal_training_enabled(db, client_id)
+    await svc.assert_ca_for_client(db, current_user, client_id)
+
+    session = await _get_session_or_404(db, client_id, session_id)
+    student = (await db.execute(
+        select(TrainingStudent).where(
+            TrainingStudent.id == student_id,
+            TrainingStudent.training_session_id == session_id,
+        )
+    )).scalar_one_or_none()
+    if student is None:
+        raise HTTPException(status_code=404, detail="Trainee not found")
+
+    await svc.remove_student(db, student, session)
+    await db.commit()
+
+
+# ── SA Portal: cross-client oversight ──────────────────────────────────
+
+@router.get(
+    "/admin/internal-training/sessions",
+    response_model=list[TrainingSessionSAOut],
+)
+async def sa_list_sessions(
+    status: Annotated[str | None, Query()] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """SA-only: list Internal Training sessions across all Clients.
+    Visibility unrestricted by CA scope — SA sees everything."""
+    _require_sa(current_user)
+
+    q = (
+        select(
+            TrainingSession,
+            Client.full_name.label("real_client_name"),
+            func.count(TrainingStudent.id).label("student_count"),
+        )
+        .join(Client, Client.id == TrainingSession.real_client_id)
+        .outerjoin(
+            TrainingStudent,
+            TrainingStudent.training_session_id == TrainingSession.id,
+        )
+        .group_by(TrainingSession.id, Client.full_name)
+        .order_by(TrainingSession.created_at.desc())
+    )
+    if status:
+        q = q.where(TrainingSession.status == status.upper())
+
+    out: list[TrainingSessionSAOut] = []
+    for sess, cname, count in (await db.execute(q)).all():
+        out.append(TrainingSessionSAOut(
+            id=sess.id,
+            real_client_id=sess.real_client_id,
+            real_client_name=cname or "",
+            name=sess.name,
+            status=sess.status,
+            starts_at=sess.starts_at,
+            ends_at=sess.ends_at,
+            student_count=int(count or 0),
+            created_by_user_id=sess.created_by_user_id,
+        ))
+    return out
+
+
+# ── Helpers ────────────────────────────────────────────────────────────
+
+async def _get_session_or_404(
+    db: AsyncSession, client_id: str, session_id: str,
+) -> TrainingSession:
+    session = (await db.execute(
+        select(TrainingSession).where(
+            TrainingSession.id == session_id,
+            TrainingSession.real_client_id == client_id,
+        )
+    )).scalar_one_or_none()
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return session
+
+
+def _require_sa(user: User) -> None:
+    from app.config import settings
+    if not (bool(settings.sa_email) and user.email == settings.sa_email):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "sa_required",
+                "message": "This endpoint is SA-only.",
+            },
+        )
