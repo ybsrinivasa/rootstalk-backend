@@ -356,9 +356,10 @@ async def add_student(
     - phone provided + matches existing user → link (is_existing_user=True)
     - phone provided + no match → create new User with that phone
     """
+    # 2026-12-16 per YB: adding new participants is disallowed once a
+    # session commences. CA must create a new session for latecomers.
     _assert_session_in_status(
-        session, {TrainingSessionStatus.DRAFT, TrainingSessionStatus.ACTIVE},
-        "add trainee to",
+        session, {TrainingSessionStatus.DRAFT}, "add trainee to",
     )
 
     # Validate roles (schema already did, but defence-in-depth)
