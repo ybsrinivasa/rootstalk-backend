@@ -1242,6 +1242,10 @@ async def get_portal_branding(short_name: str, db: AsyncSession = Depends(get_db
         # (see (portal)/layout.tsx refresh effect).
         "soil_nutrient_module_enabled": bool(client.soil_nutrient_module_enabled),
         "has_soil_testing_lab": bool(client.has_soil_testing_lab),
+        # 2026-12-16 — Internal Training (spec v0.3) feature gate. CA
+        # Portal sidebar hides the /internal-training entry when False.
+        # SA toggles the flag from the SA Portal Client-detail panel.
+        "internal_training_enabled": bool(client.internal_training_enabled),
         # 2026-11-22 — Feature Access state for paid add-ons (Messaging,
         # Subscription Touchpoints). CP sidebar hides the CAMPAIGNS
         # nav when _enabled=False. `_expires_at` powers the "Expiring
