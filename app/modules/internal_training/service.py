@@ -18,7 +18,7 @@ Guard rails:
 from __future__ import annotations
 
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import HTTPException
@@ -324,7 +324,17 @@ async def start_session(
 
     session.workspace_client_id = workspace.id
     session.status = TrainingSessionStatus.ACTIVE.value
-    session.starts_at = utcnow()  # anchor to actual start time
+
+    # 2026-12-16 — anchor the clock at the ACTUAL start time, but
+    # preserve the CA's intended duration by shifting ends_at too.
+    # If the CA scheduled a 1-day session for 10:00 but actually
+    # started at 18:00, ends_at should also shift forward by 8h.
+    # Also re-cap at 3 days (defensive against very long schedules
+    # or clock skew).
+    original_duration = session.ends_at - session.starts_at
+    new_starts = utcnow()
+    session.starts_at = new_starts
+    session.ends_at = new_starts + min(original_duration, timedelta(days=3))
     await db.flush()
     return session
 
