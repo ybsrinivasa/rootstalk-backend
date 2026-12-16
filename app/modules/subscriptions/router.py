@@ -1465,8 +1465,15 @@ async def discover_crops(
     from app.modules.advisory.models import PackageLocation, PackageStatus
     from app.modules.clients.models import Client, PaymentModel
     from app.modules.coaching.service import get_coaching_student_for_user
+    from app.modules.internal_training.service import get_training_real_client_id
     from app.modules.sync.models import CoshCoreItem
     from sqlalchemy import and_
+
+    # 2026-12-16 — Internal Training trainees see only their training
+    # session's real Client in discovery. Scopes crops/packages to that
+    # one Client's catalogue. Checked BEFORE coaching since a user
+    # can't realistically be both (but training wins if somehow).
+    training_real_client_id = await get_training_real_client_id(db, current_user.id)
 
     # Coaching Sandbox — crop LIST is restricted to the student's
     # OWN workspace crops (the ones they've authored). Reference
@@ -1476,13 +1483,16 @@ async def discover_crops(
     # advisory" button. Real users get None → normal filter chain
     # unchanged.
     coaching_student = await get_coaching_student_for_user(db, current_user.id)
-    if coaching_student is not None:
+    if training_real_client_id is not None:
+        client_filter = Client.id == training_real_client_id
+    elif coaching_student is not None:
         client_filter = Client.id == coaching_student.workspace_client_id
     else:
         client_filter = and_(
             Client.payment_model == PaymentModel.FARMER_PAYS,
             Client.is_training.is_(False),
             Client.is_coaching.is_(False),
+            Client.is_internal_training.is_(False),
         )
 
     result = await db.execute(
@@ -1561,11 +1571,19 @@ async def discover_crops_and_companies(
     from app.modules.coaching.service import (
         get_coaching_student_for_user, get_coaching_visible_client_ids,
     )
+    from app.modules.internal_training.service import get_training_real_client_id
     from sqlalchemy import and_
     coaching_student = await get_coaching_student_for_user(db, current_user.id)
     coaching_visible_ids = await get_coaching_visible_client_ids(db, current_user.id)
+    # 2026-12-16 — Internal Training trainees see only their real Client
+    # in both crops and companies lists. No cross-client browsing.
+    training_real_client_id = await get_training_real_client_id(db, current_user.id)
 
-    if coaching_student is not None:
+    if training_real_client_id is not None:
+        single = Client.id == training_real_client_id
+        crops_client_filter = single
+        companies_client_filter = single
+    elif coaching_student is not None:
         crops_client_filter = Client.id == coaching_student.workspace_client_id
         companies_client_filter = Client.id.in_(coaching_visible_ids)
     else:
@@ -1574,6 +1592,7 @@ async def discover_crops_and_companies(
             Client.hidden_from_discovery.is_(False),
             Client.is_training.is_(False),
             Client.is_coaching.is_(False),
+            Client.is_internal_training.is_(False),
         )
         crops_client_filter = real_filter
         companies_client_filter = real_filter
@@ -1727,7 +1746,10 @@ async def discover_companies(
     from app.modules.advisory.models import PackageLocation, PackageStatus
     from app.modules.clients.models import Client, ClientStatus, PaymentModel
     from app.modules.coaching.service import get_coaching_student_for_user
+    from app.modules.internal_training.service import get_training_real_client_id
     from sqlalchemy import and_
+
+    training_real_client_id = await get_training_real_client_id(db, current_user.id)
 
     # Coaching Sandbox — since /discover/crops returns only
     # workspace crops, this endpoint (companies-per-crop) is
@@ -1737,7 +1759,11 @@ async def discover_companies(
     # is browsable via the Companies picker card, not the crop
     # path). Real users see the normal filter chain unchanged.
     coaching_student = await get_coaching_student_for_user(db, current_user.id)
-    if coaching_student is not None:
+    if training_real_client_id is not None:
+        # Internal Training trainee — show only the real Client.
+        pkg_client_filter = Client.id == training_real_client_id
+        detail_client_filter = Client.id == training_real_client_id
+    elif coaching_student is not None:
         pkg_client_filter = Client.id == coaching_student.workspace_client_id
         detail_client_filter = Client.id == coaching_student.workspace_client_id
     else:
@@ -1745,10 +1771,12 @@ async def discover_companies(
             Client.payment_model == PaymentModel.FARMER_PAYS,
             Client.is_training.is_(False),
             Client.is_coaching.is_(False),
+            Client.is_internal_training.is_(False),
         )
         detail_client_filter = and_(
             Client.is_training.is_(False),
             Client.is_coaching.is_(False),
+            Client.is_internal_training.is_(False),
         )
 
     result = await db.execute(

@@ -125,6 +125,51 @@ async def is_active_internal_training_temp_phone(
     return row is not None
 
 
+async def get_training_student_for_user(
+    db: AsyncSession, user_id: str,
+) -> Optional["TrainingStudent"]:
+    """Return the TrainingStudent row if `user_id` is a trainee in a
+    DRAFT or ACTIVE training session; None otherwise. Mirrors
+    coaching_service.get_coaching_student_for_user. Used by discover
+    endpoints to scope browsing to the trainee's own real Client."""
+    row = (await db.execute(
+        select(TrainingStudent)
+        .join(TrainingSession, TrainingSession.id == TrainingStudent.training_session_id)
+        .where(
+            TrainingStudent.user_id == user_id,
+            TrainingSession.status.in_([
+                TrainingSessionStatus.DRAFT.value,
+                TrainingSessionStatus.ACTIVE.value,
+            ]),
+        )
+        .order_by(TrainingSession.created_at.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    return row
+
+
+async def get_training_real_client_id(
+    db: AsyncSession, user_id: str,
+) -> Optional[str]:
+    """Return the real_client_id of the training session a user is in,
+    or None. Used by discover endpoints to scope packages / crops /
+    companies to the client the trainee is being trained on."""
+    row = (await db.execute(
+        select(TrainingSession.real_client_id)
+        .join(TrainingStudent, TrainingStudent.training_session_id == TrainingSession.id)
+        .where(
+            TrainingStudent.user_id == user_id,
+            TrainingSession.status.in_([
+                TrainingSessionStatus.DRAFT.value,
+                TrainingSessionStatus.ACTIVE.value,
+            ]),
+        )
+        .order_by(TrainingSession.created_at.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    return row
+
+
 async def load_training_context(
     db: AsyncSession, user: User,
 ) -> Optional[dict]:
