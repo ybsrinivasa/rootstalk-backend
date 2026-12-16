@@ -631,7 +631,21 @@ async def _resolve_promoter_locked_client(db: AsyncSession, user: User) -> Clien
     one Client at a time. This helper enforces that invariant on every
     F-P-side read so the rest of the flow can derive `client_id`
     server-side instead of trusting the frontend.
+
+    2026-12-16 — Internal Training short-circuit: when the caller is
+    a trainee in an ACTIVE session, the training workspace Client IS
+    the locked Client. Returns it early so every promoter-facing
+    endpoint (kitty, farmers, crops, packages, initiate) treats the
+    workspace as the F-P binding without real ClientPromoter rows.
     """
+    from app.modules.internal_training.service import is_in_active_training_session
+    training_sess = await is_in_active_training_session(db, user.id)
+    if training_sess is not None and training_sess.workspace_client_id:
+        workspace = (await db.execute(
+            select(Client).where(Client.id == training_sess.workspace_client_id)
+        )).scalar_one()
+        return workspace
+
     from app.modules.clients.models import ClientPromoter, ClientStatus
     rows = (await db.execute(
         select(ClientPromoter, Client)
@@ -709,6 +723,22 @@ async def my_kitty(
     )
     from app.modules.subscriptions.models import EnterpriseLicense
     client = await _resolve_promoter_locked_client(db, current_user)
+
+    # 2026-12-16 — Internal Training workspaces get unlimited kitty.
+    # The workspace Client has no real PromoterAllocation rows; the
+    # training push-assign path bypasses quota consumption anyway.
+    # Showing unlimited here unblocks the PWA's "assign advisory"
+    # flow so the trainee-facilitator can proceed past the kitty gate.
+    if client.is_internal_training:
+        return {
+            "client_id": client.id,
+            "client_short_name": client.short_name,
+            "client_display_name": client.display_name or client.full_name,
+            "units_balance": ENTERPRISE_UNLIMITED_BALANCE,
+            "unlimited": True,
+            "enterprise_to_date": None,
+        }
+
     balance = await get_promoter_balance(db, client.id, current_user.id)
     unlimited = balance == ENTERPRISE_UNLIMITED_BALANCE and await is_enterprise_licensed(db, client.id)
     enterprise_to_date = None
