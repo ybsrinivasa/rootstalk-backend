@@ -11344,6 +11344,15 @@ async def _promoted_farmers(db, promoter_user_id: str, lang: str = "en"):
             # 2026-11-16 — Per-training-crop auto-remove clock. NULL on
             # non-training subs. PWA renders a countdown pill when set.
             "auto_remove_at": sub.auto_remove_at,
+            # 2026-12-16 — advisory_only_mode snapshot. Facilitator's
+            # per-subscription advisory page uses this to decide between
+            # the single-day endpoint (/promoter/assignments/{sid}/today)
+            # and the overlapping-timeline cluster endpoint
+            # (/promoter/assignments/{sid}/cluster). Mirror of the farmer
+            # PWA's two-step. Non-training subs also benefit — any
+            # advisory-only subscription previously showed only one
+            # timeline on the facilitator side.
+            "advisory_only_mode": bool(sub.advisory_only_mode),
         })
     return out
 
