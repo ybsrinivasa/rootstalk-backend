@@ -2417,9 +2417,42 @@ async def initiate_assignment(
         guard_coaching_workspace_onboarding,
         guard_coaching_assignment_target,
     )
+    from app.modules.internal_training.service import (
+        is_in_active_training_session, push_assign_package,
+    )
     from app.services.promoter_pool import (
         consume_for_assignment, get_promoter_balance,
     )
+
+    # ── Internal Training short-circuit (2026-12-16 per YB) ─────────
+    # When the actor is a trainee in an ACTIVE training session, the
+    # standard promoter-assign flow is replaced by the training push-
+    # assign path: free (no quota consumption), subscription lands on
+    # the workspace Client, status=ACTIVE immediately. No farmer-
+    # approval dance. Keeps the "My Farmers → Assign Advisory" muscle
+    # memory identical to real production for the trainee, but routes
+    # the data correctly.
+    training_sess = await is_in_active_training_session(db, current_user.id)
+    if training_sess is not None and training_sess.workspace_client_id:
+        farmer = await get_user_by_phone(db, request.farmer_phone)
+        if not farmer:
+            raise HTTPException(
+                status_code=404,
+                detail="Trainee not found. The farmer must be a participant in this training session.",
+            )
+        sub = await push_assign_package(
+            db,
+            session=training_sess,
+            actor=current_user,
+            trainee_user_id=farmer.id,
+            package_id=request.package_id,
+        )
+        await db.commit()
+        return {
+            "subscription_id": sub.id,
+            "assignment_id": None,
+            "status": "Active (training)",
+        }
 
     # ── Resolve client_id (server-derived for F-P, request-supplied
     #    for Dealer-Promoters). ─────────────────────────────────────
