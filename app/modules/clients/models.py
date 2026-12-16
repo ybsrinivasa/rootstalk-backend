@@ -262,6 +262,24 @@ class Client(Base):
         String(36), ForeignKey("coaching_sessions.id", ondelete="RESTRICT"),
         nullable=True,
     )
+    # 2026-12-16 — Internal Training (spec v0.3). Two independent fields:
+    # `internal_training_enabled` is the SA-toggled feature flag on a REAL
+    # Client (gates whether the active CA can create training sessions).
+    # `is_internal_training` identifies a per-session workspace Client
+    # created at session start; `parent_training_session_id` points at the
+    # owning TrainingSession. Workspace Clients are hidden from
+    # v_real_clients so every real-client read path auto-isolates. See
+    # alembic i8f3b1d64j0z_internal_training.
+    internal_training_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false", default=False,
+    )
+    is_internal_training: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false", default=False,
+    )
+    parent_training_session_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("training_sessions.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
     # 2026-07-05 — QR Product Authentication: the Cosh
     # `input_manufacturers` cosh_id this client corresponds to. Set
     # by the SA at approval or via the edit modal — deterministic
