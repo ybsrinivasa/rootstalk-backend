@@ -137,14 +137,32 @@ async def get_session(
         .order_by(TrainingStudent.joined_at.asc())
     )).all()
 
-    out = TrainingSessionDetail.model_validate(session)
-    out.student_count = len(students)
-    out.students = []
+    # 2026-12-16 — DON'T use model_validate(session) here. The
+    # TrainingSessionDetail schema has a `students` field, and Pydantic's
+    # from_attributes walker would try to access session.students (the
+    # ORM relationship) which triggers a lazy-load inside async context
+    # → MissingGreenlet → 500. Build the DTO by hand instead.
+    students_out: list[TrainingStudentOut] = []
     for student, phone in students:
         s = TrainingStudentOut.model_validate(student)
         s.phone = phone
-        out.students.append(s)
-    return out
+        students_out.append(s)
+
+    return TrainingSessionDetail(
+        id=session.id,
+        real_client_id=session.real_client_id,
+        workspace_client_id=session.workspace_client_id,
+        name=session.name,
+        crop_cosh_id=session.crop_cosh_id,
+        starts_at=session.starts_at,
+        ends_at=session.ends_at,
+        status=session.status,
+        created_by_user_id=session.created_by_user_id,
+        created_at=session.created_at,
+        notes=session.notes,
+        student_count=len(students_out),
+        students=students_out,
+    )
 
 
 @router.patch(
