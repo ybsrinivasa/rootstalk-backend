@@ -4569,11 +4569,21 @@ async def _generate_reference_for_sub(db: AsyncSession, client_id: str) -> str:
     year = two_digit_year()
     prefix = reference_prefix(code, year)
 
+    # 2026-12-17 — include_deleted=True so soft-deleted subs are still
+    # considered when picking the next sequence. Without this, the
+    # generator thinks the number is free, then the INSERT collides
+    # with the DB-level unique constraint on subscriptions.reference_number
+    # (which doesn't filter on deleted_at). Hit in training re-invite:
+    # Raghu removed farmer, re-invited, reference generator returned
+    # TR-26-000001 again because the soft-deleted sub was hidden from
+    # the listener-filtered SELECT. Reference numbers must not be
+    # reused for audit integrity even after soft-delete anyway.
     last = (await db.execute(
         select(Subscription.reference_number)
         .where(Subscription.reference_number.like(f"{prefix}%"))
         .order_by(Subscription.reference_number.desc())
         .limit(1)
+        .execution_options(include_deleted=True)
     )).scalar_one_or_none()
     if last:
         prev_seq = parse_sequence(last)
