@@ -652,11 +652,20 @@ async def claim_role(
     # users still hit the exclusion below.
     from app.modules.coaching.service import get_coaching_student_for_user
     coaching_student = await get_coaching_student_for_user(db, current_user.id)
+    # 2026-12-17 — Internal Training bypass. Same rationale as the
+    # coaching bypass: trainees practise cross-role scenarios inside
+    # an isolated workspace. No real order-routing conflict since
+    # every order starts and ends on the workspace Client.
+    from app.modules.internal_training.service import (
+        is_in_active_training_session,
+    )
+    training_sess = await is_in_active_training_session(db, current_user.id)
+    in_training = training_sess is not None
     CONFLICT = {
         RoleType.DEALER: RoleType.FACILITATOR,
         RoleType.FACILITATOR: RoleType.DEALER,
     }
-    if role_type in CONFLICT and coaching_student is None:
+    if role_type in CONFLICT and coaching_student is None and not in_training:
         conflicting = CONFLICT[role_type]
         has_conflict_role = (await db.execute(
             select(UserRole).where(
