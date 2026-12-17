@@ -4547,44 +4547,29 @@ async def create_payment_order(
     """Create a RazorPay order so the farmer can pay to activate their
     subscription. Amount is the snapshotted `sub.subscription_fee_paise`
     when set (Advisory-Only Mode clients — flat ₹99); else falls back
-    to the global default (₹199 in prod, ₹1 in test)."""
+    to the global default (₹199 in prod, ₹1 in test).
+
+    2026-12-17 — Internal Training: real Razorpay path, forced to ₹1
+    (100 paise) so trainees experience the full checkout UX end-to-end
+    with minimal real-money exposure. Per YB: trainees must NOT be
+    allowed to skip the payment step — they walk the production flow.
+    """
     from app.services.payment_service import create_subscription_order
     sub = await _get_subscription(db, subscription_id, current_user.id)
     if sub.status == SubscriptionStatus.ACTIVE:
         raise HTTPException(status_code=400, detail="Subscription is already active")
 
-    # 2026-12-17 — Internal Training short-circuit. Training workspace
-    # subscriptions must NOT hit Razorpay — the trainee is synthetic,
-    # no real money should move. Mirrors production side-effects
-    # (status=ACTIVE, subscription_date, BL-15 reference_number) so the
-    # resulting sub is indistinguishable from a real one downstream.
-    # Rule crystallised 2026-12-16: short-circuit ONLY real-money + real-
-    # world side-effects; the rest of the flow goes through unchanged.
     from app.modules.clients.models import Client as _Client
     client = (await db.execute(
         select(_Client).where(_Client.id == sub.client_id)
     )).scalar_one_or_none()
+    amount_override = sub.subscription_fee_paise
     if client is not None and client.is_internal_training:
-        res = validate_sub_transition(
-            sub.status, SubscriptionStatus.ACTIVE.value, BL11_FARMER,
-        )
-        if not res.allowed:
-            _raise_sub_transition(res)
-        sub.status = SubscriptionStatus.ACTIVE
-        sub.subscription_date = datetime.now(timezone.utc)
-        if not sub.reference_number:
-            sub.reference_number = await _generate_reference_for_sub(db, sub.client_id)
-        await db.commit()
-        return {
-            "bypass": True,
-            "bypass_reason": "internal_training",
-            "status": sub.status,
-            "reference_number": sub.reference_number,
-        }
+        amount_override = 100  # ₹1 in paise
 
     order = create_subscription_order(
         receipt=subscription_id[:20],
-        amount_paise_override=sub.subscription_fee_paise,
+        amount_paise_override=amount_override,
     )
     return order
 
