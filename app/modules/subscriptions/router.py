@@ -684,8 +684,33 @@ async def _resolve_promoter_at_client(
     their locked binding naturally fail this check (no ACTIVE
     ClientPromoter at the wrong client), so the same endpoint can
     safely serve both roles when client_id is supplied.
+
+    2026-12-17 — Internal Training short-circuit. A trainee-facilitator
+    reaches the legacy Promoter Training flow (via
+    /promoter/training/available-clients, bridged at
+    training_router.py:499) with `client_id = session.real_client_id`.
+    Their ClientPromoter row lives on the workspace Client, not on the
+    real parent, so the strict query above 403s. Treat the trainee's
+    workspace binding as the effective binding at the real parent;
+    return the workspace Client so downstream `resolve_package_client_id`
+    maps back to the parent for actual Package reads.
     """
     from app.modules.clients.models import ClientPromoter, ClientStatus
+    from app.modules.internal_training.service import (
+        is_in_active_training_session,
+    )
+    training_sess = await is_in_active_training_session(db, user.id)
+    if (
+        training_sess is not None
+        and training_sess.real_client_id == client_id
+        and training_sess.workspace_client_id
+    ):
+        workspace = (await db.execute(
+            select(Client).where(Client.id == training_sess.workspace_client_id)
+        )).scalar_one_or_none()
+        if workspace is not None:
+            return workspace
+
     row = (await db.execute(
         select(ClientPromoter, Client)
         .join(Client, Client.id == ClientPromoter.client_id)
