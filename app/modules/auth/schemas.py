@@ -86,6 +86,13 @@ class UserOut(BaseModel):
     # every PWA/portal screen. WITHOUT this being declared on the
     # schema Pydantic strips it from the response.
     coaching_context: Optional[dict] = None
+    # 2026-12-17 — Internal Training (spec v0.3) context. Non-null when
+    # the user is a trainee in an ACTIVE session. Drives the amber
+    # banner + role-switcher lock. Previously the loader populated this
+    # in /auth/me but UserOut didn't declare it, so FastAPI silently
+    # stripped it — PWA never got it, banner never showed, Expert role
+    # was never locked. Burned for ~3 debug cycles 2026-12-17.
+    training_context: Optional[dict] = None
     # 2026-09-09 — Farmer privacy: when True, dealers viewing this
     # farmer's ledger see anonymised "Purchased From Another Dealer"
     # rows. Default False. Farmer toggles it on their PWA profile.
