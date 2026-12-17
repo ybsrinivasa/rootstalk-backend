@@ -131,11 +131,24 @@ async def get_session(
         raise HTTPException(status_code=404, detail="Session not found")
 
     students = (await db.execute(
-        select(TrainingStudent, User.phone)
+        select(TrainingStudent, User.phone, User.state_cosh_id, User.district_cosh_id)
         .join(User, User.id == TrainingStudent.user_id)
         .where(TrainingStudent.training_session_id == session.id)
         .order_by(TrainingStudent.joined_at.asc())
     )).all()
+
+    # 2026-12-17 — Resolve state + district names in a single batched
+    # call so the CA Portal shows readable labels instead of cosh_ids.
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    location_ids: set[str] = set()
+    for _student, _phone, s_id, d_id in students:
+        if s_id:
+            location_ids.add(s_id)
+        if d_id:
+            location_ids.add(d_id)
+    name_by_cosh_id = await resolve_names_by_cosh_id(
+        db, location_ids, current_user.language_code or "en",
+    ) if location_ids else {}
 
     # 2026-12-16 — DON'T use model_validate(session) here. The
     # TrainingSessionDetail schema has a `students` field, and Pydantic's
@@ -143,9 +156,13 @@ async def get_session(
     # ORM relationship) which triggers a lazy-load inside async context
     # → MissingGreenlet → 500. Build the DTO by hand instead.
     students_out: list[TrainingStudentOut] = []
-    for student, phone in students:
+    for student, phone, s_id, d_id in students:
         s = TrainingStudentOut.model_validate(student)
         s.phone = phone
+        s.state_cosh_id = s_id
+        s.district_cosh_id = d_id
+        s.state_name = name_by_cosh_id.get(s_id) if s_id else None
+        s.district_name = name_by_cosh_id.get(d_id) if d_id else None
         students_out.append(s)
 
     return TrainingSessionDetail(
@@ -266,13 +283,25 @@ async def add_student(
         name=payload.name,
         phone=payload.phone,
         assigned_roles=payload.assigned_roles,
+        state_cosh_id=payload.state_cosh_id,
+        district_cosh_id=payload.district_cosh_id,
     )
     await db.commit()
-    phone = (await db.execute(
-        select(User.phone).where(User.id == student.user_id)
-    )).scalar_one()
+    user_row = (await db.execute(
+        select(User.phone, User.state_cosh_id, User.district_cosh_id)
+        .where(User.id == student.user_id)
+    )).one()
     out = TrainingStudentOut.model_validate(student)
-    out.phone = phone
+    out.phone = user_row.phone
+    out.state_cosh_id = user_row.state_cosh_id
+    out.district_cosh_id = user_row.district_cosh_id
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    ids = {i for i in (user_row.state_cosh_id, user_row.district_cosh_id) if i}
+    names = await resolve_names_by_cosh_id(
+        db, ids, current_user.language_code or "en",
+    ) if ids else {}
+    out.state_name = names.get(user_row.state_cosh_id) if user_row.state_cosh_id else None
+    out.district_name = names.get(user_row.district_cosh_id) if user_row.district_cosh_id else None
     return out
 
 
@@ -304,11 +333,21 @@ async def patch_student(
     patch = payload.model_dump(exclude_unset=True, exclude_none=True)
     student = await svc.patch_student(db, student, session, patch)
     await db.commit()
-    phone = (await db.execute(
-        select(User.phone).where(User.id == student.user_id)
-    )).scalar_one()
+    user_row = (await db.execute(
+        select(User.phone, User.state_cosh_id, User.district_cosh_id)
+        .where(User.id == student.user_id)
+    )).one()
     out = TrainingStudentOut.model_validate(student)
-    out.phone = phone
+    out.phone = user_row.phone
+    out.state_cosh_id = user_row.state_cosh_id
+    out.district_cosh_id = user_row.district_cosh_id
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    ids = {i for i in (user_row.state_cosh_id, user_row.district_cosh_id) if i}
+    names = await resolve_names_by_cosh_id(
+        db, ids, current_user.language_code or "en",
+    ) if ids else {}
+    out.state_name = names.get(user_row.state_cosh_id) if user_row.state_cosh_id else None
+    out.district_name = names.get(user_row.district_cosh_id) if user_row.district_cosh_id else None
     return out
 
 

@@ -57,6 +57,15 @@ class TrainingStudentOut(BaseModel):
     assigned_roles: list[str]
     is_existing_user: bool
     joined_at: datetime
+    # 2026-12-17 — Trainee location. Required at add-time (CA sets it
+    # so the PWA advisory / cluster lookup works from the first tap).
+    # Stored on users.state_cosh_id / users.district_cosh_id — same
+    # columns a real farmer uses. Names are resolved by the session
+    # detail handler via resolve_names_by_cosh_id.
+    state_cosh_id: str | None = None
+    district_cosh_id: str | None = None
+    state_name: str | None = None
+    district_name: str | None = None
 
 
 class TrainingSessionOut(BaseModel):
@@ -86,10 +95,16 @@ class TrainingStudentCreate(BaseModel):
     """Add a trainee to a session. `phone` is optional — if omitted,
     the handler auto-generates a +913XXXXXXXXX spare-range phone. If
     provided + matches an existing user, that user is linked with
-    `is_existing_user=true` (facilitator-as-trainee case)."""
+    `is_existing_user=true` (facilitator-as-trainee case).
+
+    `state_cosh_id` + `district_cosh_id` are REQUIRED — CA sets the
+    trainee's location at add-time so PWA advisory works out of the
+    box (no profile-setup detour on the trainee's device)."""
     name: str = Field(..., min_length=1, max_length=255)
     phone: str | None = Field(None, min_length=10, max_length=15)
     assigned_roles: list[str] = Field(default_factory=list)
+    state_cosh_id: str = Field(..., min_length=1, max_length=100)
+    district_cosh_id: str = Field(..., min_length=1, max_length=100)
 
     @field_validator("assigned_roles")
     @classmethod

@@ -503,6 +503,8 @@ async def add_student(
     name: str,
     phone: Optional[str],
     assigned_roles: list[str],
+    state_cosh_id: str,
+    district_cosh_id: str,
 ) -> TrainingStudent:
     """Add a trainee. Three paths:
     - phone omitted → auto-generate +913XXXXXXXXX, create new User
@@ -536,12 +538,24 @@ async def add_student(
         )).scalar_one_or_none()
         if user is not None:
             is_existing = True
+            # Existing production user: don't overwrite their real
+            # state/district. The CA-supplied location was for the
+            # synthetic trainee case; a real user already has their
+            # own.
         else:
-            user = await _create_trainee_user(db, name=name, phone=phone_norm)
+            user = await _create_trainee_user(
+                db, name=name, phone=phone_norm,
+                state_cosh_id=state_cosh_id,
+                district_cosh_id=district_cosh_id,
+            )
     else:
         # Auto-generate a +913xxx spare-range phone for a brand-new trainee
         phone_norm = await _generate_training_phone(db)
-        user = await _create_trainee_user(db, name=name, phone=phone_norm)
+        user = await _create_trainee_user(
+            db, name=name, phone=phone_norm,
+            state_cosh_id=state_cosh_id,
+            district_cosh_id=district_cosh_id,
+        )
 
     # Dupe check within this session
     existing = (await db.execute(
@@ -840,12 +854,21 @@ async def _generate_training_phone(db: AsyncSession) -> str:
 
 async def _create_trainee_user(
     db: AsyncSession, *, name: str, phone: str,
+    state_cosh_id: Optional[str] = None,
+    district_cosh_id: Optional[str] = None,
 ) -> User:
-    """Create a new User row for a trainee. No password (OTP-only)."""
+    """Create a new User row for a trainee. No password (OTP-only).
+
+    state/district are set here so PWA advisory works from the first
+    tap — CA picks location at add-trainee time instead of making the
+    trainee set it via Profile.
+    """
     user = User(
         id=new_uuid(),
         name=name.strip(),
         phone=phone,
+        state_cosh_id=state_cosh_id,
+        district_cosh_id=district_cosh_id,
     )
     db.add(user)
     await db.flush()
