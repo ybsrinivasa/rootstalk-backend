@@ -1901,6 +1901,28 @@ async def create_subscription(
     from app.modules.clients.models import PaymentModel as _PaymentModel
     from app.modules.coaching.service import get_coaching_student_for_user
 
+    # 2026-12-17 — Internal Training swap. /farmer/discover/companies
+    # surfaces the REAL Client for trainees (so they see familiar
+    # branding), but the real Client may be COMPANY_PAYS (Test Org is).
+    # Redirect the subscription to the workspace Client, which is
+    # FARMER_PAYS + ₹1 fee + hidden from v_real_clients. Mirrors the
+    # "workspace Client is the fake Client" rule from internal
+    # training spec. Trainee walks the real production flow; only the
+    # row's client_id lands on the workspace so Test Org's real farmer
+    # lists stay clean.
+    from app.modules.internal_training.service import (
+        is_in_active_training_session,
+    )
+    training_session = await is_in_active_training_session(
+        db, current_user.id,
+    )
+    if (
+        training_session is not None
+        and training_session.workspace_client_id
+        and request.client_id == training_session.real_client_id
+    ):
+        request.client_id = training_session.workspace_client_id
+
     client = (await db.execute(
         select(Client).where(Client.id == request.client_id)
     )).scalar_one_or_none()
