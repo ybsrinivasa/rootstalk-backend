@@ -798,6 +798,22 @@ async def invite_farmer_to_training(
         )
 
     now = datetime.now(timezone.utc)
+
+    # 2026-12-17 — Advisory-Only Mode snapshot. The FTS training child
+    # Client doesn't carry the parent's advisory_only_mode /
+    # dealer_list_enabled / in_app_orders_enabled / subscription_fee_paise
+    # / input_alert_lead_days flags (training_router.py:339 never copied
+    # them), so snapshotting off the child would always land farmers in
+    # Regular Mode. Source from the PARENT instead — same five fields
+    # /farmer/subscriptions + /promoter/assignments/initiate snapshot.
+    # Without this, a farmer invited into a Training Session on an
+    # Advisory-Only parent sees brand-locked practices + no Nearby
+    # Dealers tile + the wrong alert lead time — none of which match
+    # what their real post-training experience will look like.
+    parent_for_snapshot = (await db.execute(
+        select(Client).where(Client.id == child.parent_client_id)
+    )).scalar_one_or_none()
+
     sub = Subscription(
         farmer_user_id=farmer.id,
         client_id=training_client_id,
@@ -812,6 +828,15 @@ async def invite_farmer_to_training(
         subscription_type=SubscriptionType.ASSIGNED,
         status=SubscriptionStatus.ACTIVE,
         subscription_date=now,
+        advisory_only_mode=bool(parent_for_snapshot and parent_for_snapshot.advisory_only_mode),
+        dealer_list_enabled=bool(parent_for_snapshot and parent_for_snapshot.dealer_list_enabled),
+        subscription_fee_paise=(parent_for_snapshot.subscription_fee_paise if parent_for_snapshot else None),
+        input_alert_lead_days=(parent_for_snapshot.input_alert_lead_days if parent_for_snapshot else None),
+        in_app_orders_enabled=(
+            bool(parent_for_snapshot.in_app_orders_enabled)
+            if (parent_for_snapshot and parent_for_snapshot.in_app_orders_enabled is not None)
+            else None
+        ),
     )
     db.add(sub)
     await db.flush()
