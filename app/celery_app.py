@@ -264,6 +264,16 @@ celery_app.conf.beat_schedule = {
         "task": "app.tasks.otp_conversion_monitor.check_otp_conversion",
         "schedule": crontab(minute="*/15"),
     },
+    # 2026-12-17 — Internal Training (spec v0.3) nightly sweep at
+    # 21:30 UTC = 03:00 IST (low-traffic window). Finds ACTIVE
+    # sessions past ends_at (or 3-day cap), flips to ENDED, deletes
+    # the workspace Client (CASCADE wipes subs/payments/orders/
+    # advisories/feedback), deactivates +913xxx trainee accounts.
+    # See app/tasks/internal_training_expiry.py.
+    "internal-training-expiry-sweep": {
+        "task": "app.tasks.internal_training_expiry.sweep_expired_training_sessions",
+        "schedule": crontab(hour=21, minute=30),
+    },
 }
 
 celery_app.conf.timezone = "UTC"
