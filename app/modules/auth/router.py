@@ -739,13 +739,26 @@ async def confirm_facilitator_declaration(
         )
     )).scalar_one_or_none() is not None
     if not has_role:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "facilitator_role_not_claimed",
-                "message": "Register as a Facilitator first.",
-            },
+        # 2026-12-17 — Internal Training lazy-claim. Trainees reach
+        # /facilitator/profile via pwa_roles (their ClientPromoter on
+        # the workspace Client) without having walked /become-facilitator.
+        # Rather than route them back through the claim screen, mint
+        # the UserRole here — the exclusivity bypass already lives in
+        # /auth/me/claim-role for trainees, so there's nothing to gate.
+        from app.modules.internal_training.service import (
+            is_in_active_training_session,
         )
+        if await is_in_active_training_session(db, current_user.id):
+            db.add(UserRole(user_id=current_user.id, role_type=RoleType.FACILITATOR))
+            await db.flush()
+        else:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "facilitator_role_not_claimed",
+                    "message": "Register as a Facilitator first.",
+                },
+            )
     if current_user.facilitator_declared_at is None:
         current_user.facilitator_declared_at = _dt.now(_tz.utc)
         await db.commit()
