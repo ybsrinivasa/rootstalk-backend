@@ -159,6 +159,67 @@ async def get_current_user(
                 },
             )
 
+    # 2026-12-17 — Internal Training force-logout. If the caller is a
+    # trainee whose session has ENDED and this JWT was minted BEFORE
+    # the session's ends_at, 401 so the PWA redirects to login. The
+    # training banner disappears + the trainee is kicked out.
+    # - Synthetic +913xxx trainees can't re-OTP (no SMS gateway for
+    #   that range once session is ENDED) → effectively locked out.
+    # - Real-user trainees OTP-login again, mint a fresh token with
+    #   iat > ends_at, and resume their normal production access.
+    # Pass through if the trainee is currently in an ACTIVE session
+    # (banner / context handle the live UX). Pre-deploy tokens without
+    # `iat` are also force-logged-out — safer default given this is a
+    # training-scoped gate that only touches users with a
+    # TrainingStudent row.
+    from app.modules.internal_training.models import (
+        TrainingSession as _TS, TrainingSessionStatus as _TSS,
+        TrainingStudent as _TStu,
+    )
+    _in_active = (await db.execute(
+        select(_TS.id)
+        .join(_TStu, _TStu.training_session_id == _TS.id)
+        .where(
+            _TStu.user_id == user.id,
+            _TS.status == _TSS.ACTIVE.value,
+        )
+        .limit(1)
+    )).scalar_one_or_none()
+    if _in_active is None:
+        _last_ended = (await db.execute(
+            select(_TS)
+            .join(_TStu, _TStu.training_session_id == _TS.id)
+            .where(
+                _TStu.user_id == user.id,
+                _TS.status == _TSS.ENDED.value,
+            )
+            .order_by(_TS.ends_at.desc())
+            .limit(1)
+        )).scalar_one_or_none()
+        if _last_ended is not None and _last_ended.ends_at is not None:
+            from datetime import datetime as _dt, timezone as _tz
+            _iat_raw = payload.get("iat")
+            if _iat_raw is None:
+                _token_iat = None
+            elif isinstance(_iat_raw, (int, float)):
+                _token_iat = _dt.fromtimestamp(_iat_raw, tz=_tz.utc)
+            else:
+                _token_iat = _iat_raw
+            ends_at = _last_ended.ends_at
+            if ends_at.tzinfo is None:
+                ends_at = ends_at.replace(tzinfo=_tz.utc)
+            if _token_iat is None or _token_iat < ends_at:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail={
+                        "code": "training_session_ended",
+                        "message": (
+                            "Your training session has ended. Please sign "
+                            "in again."
+                        ),
+                    },
+                )
+
     return user
 
 

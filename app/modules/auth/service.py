@@ -38,8 +38,14 @@ def verify_password(plain: str, hashed: str) -> bool:
 
 def create_access_token(data: dict) -> str:
     payload = data.copy()
-    expire = datetime.now(timezone.utc) + timedelta(minutes=settings.access_token_expire_minutes)
-    payload["exp"] = expire
+    now = datetime.now(timezone.utc)
+    # 2026-12-17 — iat lets the Internal Training force-logout gate
+    # compare "when was this token minted" vs "when did the training
+    # session end." Tokens minted BEFORE end-of-session get 401'd on
+    # the next authenticated request; a fresh OTP-login mints a token
+    # with iat > ends_at and passes through.
+    payload["iat"] = now
+    payload["exp"] = now + timedelta(minutes=settings.access_token_expire_minutes)
     return jwt.encode(payload, settings.secret_key, algorithm=settings.algorithm)
 
 
