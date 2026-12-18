@@ -187,14 +187,36 @@ def verify_webhook_signature(payload_bytes: bytes, signature_header: str) -> boo
     bytes using the webhook secret; we compute the same and
     constant-time compare. Per Razorpay docs the signature header
     is `X-Razorpay-Signature`."""
+    import logging as _logging
+    _log = _logging.getLogger(__name__)
     if not signature_header:
+        _log.warning("razorpay webhook: no signature header")
         return False
     secret = settings.razorpay_active_webhook_secret
     if not secret:
+        _log.warning("razorpay webhook: no webhook secret configured")
         return False
     expected = hmac.new(
         secret.encode("utf-8"),
         payload_bytes,
         hashlib.sha256,
     ).hexdigest()
-    return hmac.compare_digest(expected, signature_header)
+    ok = hmac.compare_digest(expected, signature_header)
+    if not ok:
+        # 2026-12-18 — Diagnostic for the mismatch mystery (SMS GNF
+        # incident). Logs prefixes only (6+6 chars) + lengths — no
+        # secret leak. Pull via `docker logs rootstalk_api | grep
+        # 'webhook sig MISMATCH'` after the next real Razorpay
+        # webhook retry to see which side is drifting.
+        _log.warning(
+            "razorpay webhook sig MISMATCH "
+            f"recv_prefix={signature_header[:6]!r} "
+            f"recv_tail={signature_header[-6:]!r} "
+            f"recv_len={len(signature_header)} "
+            f"calc_prefix={expected[:6]!r} "
+            f"calc_tail={expected[-6:]!r} "
+            f"calc_len={len(expected)} "
+            f"secret_len={len(secret)} "
+            f"payload_len={len(payload_bytes)}"
+        )
+    return ok

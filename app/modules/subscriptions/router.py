@@ -4628,6 +4628,12 @@ async def create_payment_order(
         receipt=subscription_id[:20],
         amount_paise_override=amount_override,
     )
+    # 2026-12-18 — Persist order_id so /payment/reconcile can later
+    # look up Razorpay without the PWA having to remember it. Covers
+    # the "Razorpay checkout handler callback never fires" failure
+    # mode that stuck 3 farmers in the SMS GNF training today.
+    sub.razorpay_order_id = order["razorpay_order_id"]
+    await db.commit()
     return order
 
 
@@ -4668,6 +4674,159 @@ async def verify_payment(
         sub.reference_number = await _generate_reference_for_sub(db, sub.client_id)
     await db.commit()
     return {"status": sub.status, "reference_number": sub.reference_number}
+
+
+@router.post("/farmer/subscriptions/{subscription_id}/payment/reconcile")
+async def reconcile_payment(
+    subscription_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Client-triggered reconciliation for a WAITLISTED sub that may
+    have already been paid on Razorpay's side.
+
+    Why it exists (2026-12-18): Razorpay's checkout handler callback
+    and its server-to-server webhook can both fail silently for
+    reasons outside our control (farmer closed the sheet before
+    handler fired, network blip, webhook secret drift). Prior to
+    this endpoint, those failures left farmers stuck with their
+    ₹1/₹99/₹199 captured by Razorpay and the PWA unhelpfully
+    re-showing the Payment screen. Three SMS GNF trainees hit this
+    on 2026-12-18.
+
+    Two Razorpay sources this endpoint checks:
+      1. The Order (Pay Myself): stored on `sub.razorpay_order_id`
+         at /payment/create-order time. If any attached payment is
+         `captured` with matching amount → activate.
+      2. PENDING SubscriptionPaymentRequest(s) (Share QR): fetch each
+         `plink_...` — if `status=paid` + `amount_paid` matches →
+         update the payment-request row + activate sub.
+
+    Idempotent: already-ACTIVE subs return their current state
+    unchanged. No side-effect when Razorpay has nothing captured —
+    the PWA keeps showing the Payment screen so the farmer can try
+    a different option.
+
+    Returns:
+      { "status": "ACTIVE"|"WAITLISTED",
+        "reference_number": str|None,
+        "via": "already_active"|"pay_myself_order"|"share_qr_plink"|"no_payment_found"
+      }
+    """
+    from app.services.payment_service import _client as _rp_client
+    sub = await _get_subscription(db, subscription_id, current_user.id)
+    if sub.status == SubscriptionStatus.ACTIVE:
+        return {
+            "status": sub.status.value if hasattr(sub.status, "value") else sub.status,
+            "reference_number": sub.reference_number,
+            "via": "already_active",
+        }
+
+    # Amount source: snapshotted fee on the sub, else global default.
+    from app.config import settings as _s
+    expected_amount = sub.subscription_fee_paise or _s.subscription_amount_paise
+
+    activated_via: str | None = None
+    rp = _rp_client()
+
+    # ── Path 1: Pay-Myself Order reconciliation ────────────────────
+    if sub.razorpay_order_id:
+        try:
+            order = rp.order.fetch(sub.razorpay_order_id)
+            payments = rp.order.payments(sub.razorpay_order_id)
+            for p in (payments or {}).get("items", []) or []:
+                if (
+                    p.get("status") == "captured"
+                    and int(p.get("amount", 0)) == int(expected_amount)
+                ):
+                    sub.razorpay_payment_id = p.get("id")
+                    activated_via = "pay_myself_order"
+                    break
+        except Exception as e:
+            # Don't fail the reconcile on a transient Razorpay error —
+            # fall through to Share-QR check. Log for observability.
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                f"reconcile: Razorpay order fetch failed for sub {sub.id} "
+                f"order {sub.razorpay_order_id}: {e}"
+            )
+
+    # ── Path 2: Share-QR Payment-Link reconciliation ───────────────
+    if activated_via is None:
+        pending_prs = (await db.execute(
+            select(SubscriptionPaymentRequest).where(
+                SubscriptionPaymentRequest.subscription_id == sub.id,
+                SubscriptionPaymentRequest.status == "PENDING",
+                SubscriptionPaymentRequest.razorpay_payment_link_id.is_not(None),
+            )
+        )).scalars().all()
+        for pr in pending_prs:
+            try:
+                plink = rp.payment_link.fetch(pr.razorpay_payment_link_id)
+                if (
+                    plink.get("status") == "paid"
+                    and int(plink.get("amount_paid", 0)) == int(expected_amount)
+                ):
+                    pr.status = "PAID"
+                    payments = plink.get("payments") or []
+                    if payments:
+                        first_payment = payments[0]
+                        pr.razorpay_payment_id = first_payment.get("payment_id")
+                        pr.paid_by_vpa = first_payment.get("vpa") or first_payment.get("method_details", {}).get("vpa")
+                    activated_via = "share_qr_plink"
+                    break
+            except Exception as e:
+                import logging as _logging
+                _logging.getLogger(__name__).warning(
+                    f"reconcile: Razorpay payment_link fetch failed for sub {sub.id} "
+                    f"plink {pr.razorpay_payment_link_id}: {e}"
+                )
+
+    if activated_via is None:
+        # No payment captured yet — PWA shows Payment screen unchanged.
+        return {
+            "status": sub.status.value if hasattr(sub.status, "value") else sub.status,
+            "reference_number": sub.reference_number,
+            "via": "no_payment_found",
+        }
+
+    # ── Activation (mirrors /payment/verify + webhook side-effects) ──
+    res = validate_sub_transition(
+        sub.status, SubscriptionStatus.ACTIVE.value, BL11_FARMER,
+    )
+    if not res.allowed:
+        # Should never fire for WAITLISTED → ACTIVE, but be defensive.
+        _raise_sub_transition(res)
+    sub.status = SubscriptionStatus.ACTIVE
+    sub.subscription_date = datetime.now(timezone.utc)
+    if not sub.reference_number:
+        sub.reference_number = await _generate_reference_for_sub(db, sub.client_id)
+    await db.commit()
+
+    # Mirror webhook's farmer FCM so the farmer gets the same "Subscription
+    # active" nudge they'd have gotten on the happy path.
+    try:
+        from app.services.fcm_service import send_fcm
+        if current_user.fcm_token:
+            await send_fcm(
+                token=current_user.fcm_token,
+                title="Subscription active",
+                body="Your payment went through. Open the app to see your crop advisory.",
+                data={
+                    "type": "SUBSCRIPTION_ACTIVATED",
+                    "subscription_id": sub.id,
+                    "reference_number": sub.reference_number or "",
+                    "click_action": f"/advisory/{sub.id}",
+                },
+            )
+    except Exception:
+        pass
+
+    return {
+        "status": sub.status.value if hasattr(sub.status, "value") else sub.status,
+        "reference_number": sub.reference_number,
+        "via": activated_via,
+    }
 
 
 # ── Staging-only: skip-Razorpay activation ────────────────────────────────────
