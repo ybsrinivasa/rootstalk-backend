@@ -5121,9 +5121,24 @@ async def razorpay_webhook(
         return {"ok": True, "ignored": f"already {pr.status}"}
 
     if event == "payment_link.paid":
-        # Defence: amount sanity check.
+        # Defence: amount sanity check against the Subscription's
+        # snapshotted `subscription_fee_paise` (Advisory-Only ₹99,
+        # training ₹1, etc.), with fallback to the global default
+        # (₹199) only when the sub carries no override. Prior code
+        # hard-coded the global default, which 400'd every
+        # non-standard Share-QR webhook (SMS Grow ₹99, internal
+        # training ₹1) — a hidden second bug stacked behind the
+        # 2026-12-15 webhook-secret drift. Mirrors the create-side
+        # logic at line 4169.
+        sub = (await db.execute(
+            select(Subscription).where(Subscription.id == pr.subscription_id)
+        )).scalar_one_or_none()
         link_amount = int(entity.get("amount", 0))
-        expected = _s.subscription_amount_paise
+        expected = (
+            sub.subscription_fee_paise
+            if (sub and sub.subscription_fee_paise)
+            else _s.subscription_amount_paise
+        )
         if link_amount != expected:
             raise HTTPException(
                 status_code=400,
@@ -5139,9 +5154,6 @@ async def razorpay_webhook(
         # Cards / netbanking won't have it; leave NULL in that case.
         pr.paid_by_vpa = payment_entity.get("vpa")
 
-        sub = (await db.execute(
-            select(Subscription).where(Subscription.id == pr.subscription_id)
-        )).scalar_one_or_none()
         if sub:
             res = validate_sub_transition(
                 sub.status, SubscriptionStatus.ACTIVE.value, BL11_DEALER,
