@@ -204,6 +204,15 @@ class Subscription(Base):
     in_app_orders_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=True,
     )
+    # 2026-12-18 — Razorpay order id for the Pay-Myself flow. Written at
+    # /payment/create-order; read by /payment/reconcile to fetch Razorpay
+    # directly when the checkout handler-callback drops (network blip,
+    # browser close) so the sub can still activate silently. Required for
+    # the resilience fix after the 2026-12-18 SMS GNF training incident
+    # where 3 farmers lost their activation to handler-callback failure.
+    razorpay_order_id: Mapped[str] = mapped_column(
+        String(64), nullable=True,
+    )
     # CA Admin test-data cleanup (2026-06-28). NULL = active; non-NULL
     # = soft-deleted at that time. Read paths automatically filter
     # `deleted_at IS NULL` via the session-level event listener in
