@@ -1721,6 +1721,218 @@ async def remove_crop(
     await db.commit()
 
 
+# ── Portal: Per-crop subscription markup (CA) ──────────────────────────────────
+#
+# 2026-12-19 — Step 2 of two-tier pricing. The CA sets an additional
+# per-crop charge on top of the SA-set platform base; the sum = what
+# the farmer pays at self-subscribe time. Markup rows are per
+# (client, crop). ASSIGNED subs (pool / promoter / FTS / training-
+# push) ignore this table — they always use base-only pricing.
+
+async def _assert_ca_or_cm_edit(
+    db: AsyncSession, user: User, client_id: str,
+) -> None:
+    """CA-only gate used for Setup → Pricing edits. Mirrors the
+    _assert_ca pattern in training_router.py:61. SA bypasses; CM(EDIT)
+    allowed per project convention; FM intentionally NOT included —
+    pricing is a CA decision, not an FM one."""
+    if bool(settings.sa_email) and user.email == settings.sa_email:
+        return
+    from app.modules.platform.models import StatusEnum as _StatusEnum
+    role_row = (await db.execute(
+        select(ClientUser.role).where(
+            ClientUser.client_id == client_id,
+            ClientUser.user_id == user.id,
+            ClientUser.status == _StatusEnum.ACTIVE,
+            ClientUser.role == ClientUserRole.CA,
+        ).limit(1)
+    )).scalar_one_or_none()
+    if role_row is not None:
+        return
+    cm_edit = (await db.execute(
+        select(CMClientAssignment.id).where(
+            CMClientAssignment.cm_user_id == user.id,
+            CMClientAssignment.client_id == client_id,
+            CMClientAssignment.status == _StatusEnum.ACTIVE,
+            CMClientAssignment.rights == CMRights.EDIT,
+        ).limit(1)
+    )).scalar_one_or_none()
+    if cm_edit is not None:
+        return
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "code": "ca_or_cm_edit_required",
+            "message": (
+                "Only the Client's CA (or a CM with EDIT rights) can "
+                "edit per-crop subscription pricing."
+            ),
+        },
+    )
+
+
+@router.get("/client/{client_id}/crop-pricing")
+async def list_client_crop_pricing(
+    client_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return every (crop, markup) pair for this client. Read is open
+    to any authenticated client-portal user — the Setup → Crops surface
+    and the farmer subscribe preview both need it. Crops without a
+    pricing row are implicit `markup_paise = 0` (default)."""
+    from app.modules.clients.models import ClientCropPricing
+    rows = (await db.execute(
+        select(ClientCropPricing).where(
+            ClientCropPricing.client_id == client_id,
+        )
+    )).scalars().all()
+    return [
+        {
+            "crop_cosh_id": r.crop_cosh_id,
+            "markup_paise": r.markup_paise,
+            "updated_at": r.updated_at,
+            "updated_by_user_id": r.updated_by_user_id,
+        }
+        for r in rows
+    ]
+
+
+@router.put("/client/{client_id}/crops/{crop_cosh_id}/markup")
+async def set_client_crop_markup(
+    client_id: str,
+    crop_cosh_id: str,
+    data: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Upsert the markup for a (client, crop). CA-only. Validates
+    markup is a non-negative integer bounded by a safety ceiling —
+    not a business guardrail (those belong in SA Portal controls
+    the product team may add later), just a sanity bound to stop
+    a stray UI bug from writing ₹10 crore.
+
+    Also refuses if the crop isn't on the client's belt. Prevents
+    orphaned pricing rows for crops the client has never set up.
+
+    Non-retroactive: existing Subscriptions are frozen by snapshotting
+    (step 3 of the rollout). Only NEW subs created after this write
+    see the new markup.
+
+    Writes one row to client_crop_pricing_history on every call.
+    """
+    await _assert_ca_or_cm_edit(db, current_user, client_id)
+
+    markup = data.get("markup_paise")
+    if not isinstance(markup, int) or markup < 0 or markup > 10_000_000:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_markup",
+                "message": (
+                    "markup_paise must be an integer in [0, 10000000] "
+                    "paise (₹0 to ₹1,00,000)."
+                ),
+            },
+        )
+
+    # Guard: crop must actually be on the client's belt. Avoid orphaned
+    # pricing rows for crops the CA has never set up.
+    on_belt = (await db.execute(
+        select(ClientCrop.id).where(
+            ClientCrop.client_id == client_id,
+            ClientCrop.crop_cosh_id == crop_cosh_id,
+            ClientCrop.removed_at.is_(None),
+        ).limit(1)
+    )).scalar_one_or_none()
+    if on_belt is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "crop_not_on_belt",
+                "message": (
+                    "Add this crop to your Setup → Crops list before "
+                    "setting a subscription markup for it."
+                ),
+            },
+        )
+
+    from app.modules.clients.models import (
+        ClientCropPricing, ClientCropPricingHistory,
+    )
+    row = (await db.execute(
+        select(ClientCropPricing).where(
+            ClientCropPricing.client_id == client_id,
+            ClientCropPricing.crop_cosh_id == crop_cosh_id,
+        )
+    )).scalar_one_or_none()
+    if row is None:
+        row = ClientCropPricing(
+            client_id=client_id,
+            crop_cosh_id=crop_cosh_id,
+            markup_paise=markup,
+            updated_by_user_id=current_user.id,
+        )
+        db.add(row)
+    else:
+        row.markup_paise = markup
+        row.updated_by_user_id = current_user.id
+
+    db.add(ClientCropPricingHistory(
+        client_id=client_id,
+        crop_cosh_id=crop_cosh_id,
+        markup_paise=markup,
+        changed_by_user_id=current_user.id,
+    ))
+    await db.commit()
+    return {
+        "crop_cosh_id": row.crop_cosh_id,
+        "markup_paise": row.markup_paise,
+        "updated_at": row.updated_at,
+        "updated_by_user_id": row.updated_by_user_id,
+    }
+
+
+@router.get("/client/{client_id}/crops/{crop_cosh_id}/markup/history")
+async def list_client_crop_markup_history(
+    client_id: str,
+    crop_cosh_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """CA-only audit of markup changes for one crop. Shown inline on
+    the Setup → Crops edit surface so the CA can see when / who /
+    from what the current value evolved from."""
+    await _assert_ca_or_cm_edit(db, current_user, client_id)
+
+    from app.modules.clients.models import ClientCropPricingHistory
+    rows = (await db.execute(
+        select(ClientCropPricingHistory).where(
+            ClientCropPricingHistory.client_id == client_id,
+            ClientCropPricingHistory.crop_cosh_id == crop_cosh_id,
+        ).order_by(ClientCropPricingHistory.changed_at.desc())
+    )).scalars().all()
+    user_ids = {r.changed_by_user_id for r in rows if r.changed_by_user_id}
+    name_by_id: dict[str, tuple[str | None, str | None]] = {}
+    if user_ids:
+        user_rows = (await db.execute(
+            select(User.id, User.name, User.email).where(User.id.in_(user_ids))
+        )).all()
+        for uid, name, email in user_rows:
+            name_by_id[uid] = (name, email)
+    return [
+        {
+            "id": r.id,
+            "markup_paise": r.markup_paise,
+            "changed_at": r.changed_at,
+            "changed_by_user_id": r.changed_by_user_id,
+            "changed_by_name": name_by_id.get(r.changed_by_user_id, (None, None))[0],
+            "changed_by_email": name_by_id.get(r.changed_by_user_id, (None, None))[1],
+        }
+        for r in rows
+    ]
+
+
 # ── Portal: Users ──────────────────────────────────────────────────────────────
 
 @router.get("/client/{client_id}/users", response_model=list[PortalUserOut])

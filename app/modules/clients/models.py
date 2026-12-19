@@ -597,6 +597,71 @@ class ClientUserPrivilegeModel(Base):
     )
 
 
+class ClientCropPricing(Base):
+    """CA-controlled per-crop markup over the SA-set platform base fee.
+
+    2026-12-19 — Step 2 of two-tier pricing. The Subscription fee a
+    farmer pays at self-subscribe time is:
+
+      base (platform_settings.base_subscription_fee_paise)
+        + markup (this.markup_paise for the sub's (client_id, crop_cosh_id))
+
+    Scope limitation (critical): markup applies to SELF-subscription
+    only. ASSIGNED subs (promoter push-assigned, pool-funded, FTS
+    invite-farmer, training push-assign) read base only and never
+    consult this table.
+
+    Non-retroactive: CA edits here never mutate existing subs' fees —
+    the subscribe handler snapshots base + markup onto the sub row at
+    create time (snapshotting pattern established 2026-09-16 for
+    Advisory-Only Mode fields).
+
+    Lifecycle: one row per (client_id, crop_cosh_id), upserted by the
+    CA. Row survives ClientCrop soft-delete + re-add (markup intent
+    persists across the CA toggling the crop on and off the belt).
+
+    Audit trail: every write appends to ClientCropPricingHistory so
+    finance can reconstruct the markup on any past date (farmer
+    dispute resolution, reconciliation statements).
+    """
+    __tablename__ = "client_crop_pricing"
+    __table_args__ = (
+        UniqueConstraint("client_id", "crop_cosh_id", name="uq_ccp_client_crop"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    client_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("clients.id", ondelete="CASCADE"), nullable=False,
+    )
+    crop_cosh_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    markup_paise: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0", default=0,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False,
+    )
+    updated_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+
+
+class ClientCropPricingHistory(Base):
+    """Append-only audit of every ClientCropPricing change. Mirrors
+    PlatformSettingHistory shape for symmetry."""
+    __tablename__ = "client_crop_pricing_history"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    client_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    crop_cosh_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    markup_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False,
+    )
+    changed_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+
+
 class ClientPromoter(Base):
     """Links a Dealer or Facilitator user to a client.
 
