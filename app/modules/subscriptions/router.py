@@ -1896,6 +1896,85 @@ async def discover_companies(
 
 # ── Self-Subscription ─────────────────────────────────────────────────────────
 
+@router.get("/farmer/subscribe-price")
+async def preview_self_subscribe_price(
+    client_id: str,
+    crop_cosh_id: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Preview the exact fee a farmer will pay for a self-subscription
+    on (client, crop). Mirrors the resolution the subscribe handler
+    does at create time:
+      - base from platform_settings
+      - markup from client_crop_pricing for (client, crop)
+      - workspace overrides: Internal Training → ₹1; Coaching → ₹0
+      - workspace swap: if trainee requests real client, use workspace
+    So the UI can show the same number that will land on Razorpay.
+
+    Returns:
+      {
+        "base_paise": <int>,
+        "markup_paise": <int>,
+        "total_paise": <int>,
+        "total_rupees": <int>   # for i18n templates that interpolate ₹{amount}
+      }
+
+    Open to any authenticated farmer. Used by the PWA subscribe flow
+    at the Confirm + Payment screens and by the My Subscriptions
+    resume path.
+    """
+    from app.services.self_subscribe_pricing import resolve_self_subscribe_price
+    from app.modules.internal_training.service import is_in_active_training_session
+    from app.modules.coaching.service import get_coaching_student_for_user
+
+    # Mirror the subscribe handler's workspace-swap (trainee browsing
+    # the real Client's catalogue actually subscribes to the workspace).
+    effective_client_id = client_id
+    training_session = await is_in_active_training_session(db, current_user.id)
+    if (
+        training_session is not None
+        and training_session.workspace_client_id
+        and client_id == training_session.real_client_id
+    ):
+        effective_client_id = training_session.workspace_client_id
+
+    client = (await db.execute(
+        select(Client).where(Client.id == effective_client_id)
+    )).scalar_one_or_none()
+    if client is None:
+        raise HTTPException(status_code=404, detail="Client not found")
+
+    coaching_student = await get_coaching_student_for_user(db, current_user.id)
+    is_own_coaching_workspace = (
+        coaching_student is not None
+        and coaching_student.workspace_client_id == client.id
+    )
+
+    price = await resolve_self_subscribe_price(db, effective_client_id, crop_cosh_id)
+    base_paise = price.base_paise
+    markup_paise = price.markup_paise
+
+    # Workspace overrides (mirror /farmer/subscriptions logic exactly).
+    if client.is_internal_training:
+        base_paise = 100  # ₹1 training override
+        markup_paise = 0
+    elif is_own_coaching_workspace:
+        base_paise = 0
+        markup_paise = 0
+
+    total_paise = base_paise + markup_paise
+    return {
+        "base_paise": base_paise,
+        "markup_paise": markup_paise,
+        "total_paise": total_paise,
+        # Rounded int rupees for the i18n `{amount}` templates that
+        # don't expect decimals; callers who need fractional precision
+        # should format total_paise themselves.
+        "total_rupees": total_paise // 100,
+    }
+
+
 class SubscribeRequest(BaseModel):
     package_id: str
     client_id: str

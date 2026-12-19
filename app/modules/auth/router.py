@@ -915,12 +915,39 @@ async def get_me(request: Request, current_user: User = Depends(get_current_user
         # the hardcoded "Rs. 199". Server is the source of truth;
         # PWA reads these on /auth/me load and feeds them into the
         # subscribe + ask-expert i18n templates.
-        "subscription_amount_inr": settings.subscription_amount_paise // 100,
+        # 2026-12-19 — subscription_amount_inr now reads from the
+        # two-tier pricing singleton (platform_settings.base_subscription_
+        # fee_paise). This is only the GENERIC fallback for PWA
+        # screens that don't have a (client, crop) context; the real
+        # subscribe flow should call /farmer/subscribe-price to get
+        # the exact base+markup for the selected crop + any workspace
+        # overrides. Falls back to the env default if the singleton
+        # is missing (shouldn't happen — seeded by migration
+        # k0h5d3f86l2b).
+        "subscription_amount_inr": (
+            await _resolve_pwa_me_base_inr(db) or settings.subscription_amount_paise // 100
+        ),
         "query_amount_inr": settings.query_amount_paise // 100,
         "coaching_context": coaching_context,
         "training_context": training_context,
         "share_cross_dealer_purchases": bool(current_user.share_cross_dealer_purchases),
     }
+
+
+async def _resolve_pwa_me_base_inr(db) -> int:
+    """Resolve platform_settings.base_subscription_fee_paise → rupees
+    (int). Returns 0 if the singleton is missing; caller treats 0 as
+    "fall back to env default". Cheap single point-read on an indexed
+    PK."""
+    from app.modules.platform.models import PlatformSetting
+    row = (await db.execute(
+        select(PlatformSetting.base_subscription_fee_paise).where(
+            PlatformSetting.id == "singleton"
+        )
+    )).scalar_one_or_none()
+    if row is None:
+        return 0
+    return int(row) // 100
 
 
 async def _is_dealer_profile_complete(db, user_id: str) -> bool:
