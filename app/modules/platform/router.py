@@ -490,6 +490,133 @@ async def override_user_password(
     return {"detail": "Password updated"}
 
 
+# ── Platform Settings (SA) ─────────────────────────────────────────────────────
+#
+# 2026-12-19 — First brick of the two-tier pricing rollout. Reads are
+# open (any authenticated user can see the current base — needed by the
+# subscribe flow to resolve amount at create time), writes are SA-only.
+# Every write appends to platform_settings_history for audit.
+
+@router.get("/platform-settings")
+async def get_platform_settings(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return the current SA-controlled global settings. Open to all
+    authenticated users — the subscribe + CA Portal flows read this
+    to resolve prices."""
+    from app.modules.platform.models import PlatformSetting
+    row = (await db.execute(
+        select(PlatformSetting).where(PlatformSetting.id == "singleton")
+    )).scalar_one_or_none()
+    if row is None:
+        # Shouldn't happen — the migration seeds it — but defensive so
+        # a missing row surfaces a clean error instead of a 500.
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "platform_settings_missing",
+                    "message": "Platform settings row not initialised. Contact SA."},
+        )
+    return {
+        "base_subscription_fee_paise": row.base_subscription_fee_paise,
+        "updated_at": row.updated_at,
+        "updated_by_user_id": row.updated_by_user_id,
+    }
+
+
+@router.patch("/platform-settings")
+async def update_platform_settings(
+    data: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """SA-only edit of the global base subscription fee. Validates:
+      - positive integer paise (1..100000 → ₹0.01 to ₹1000)
+      - row exists (seeded by migration)
+    Writes to platform_settings AND appends to platform_settings_history
+    in a single transaction so audit stays consistent."""
+    from app.config import settings
+    from app.modules.platform.models import (
+        PlatformSetting, PlatformSettingHistory,
+    )
+    if current_user.email != settings.sa_email:
+        raise HTTPException(status_code=403, detail="Super Admin access required")
+
+    new_base = data.get("base_subscription_fee_paise")
+    if not isinstance(new_base, int) or new_base < 1 or new_base > 100000:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_base_fee",
+                "message": (
+                    "base_subscription_fee_paise must be an integer in "
+                    "[1, 100000] paise (₹0.01 to ₹1000)."
+                ),
+            },
+        )
+
+    row = (await db.execute(
+        select(PlatformSetting).where(PlatformSetting.id == "singleton")
+    )).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Platform settings row not initialised.",
+        )
+
+    row.base_subscription_fee_paise = new_base
+    row.updated_by_user_id = current_user.id
+    db.add(PlatformSettingHistory(
+        base_subscription_fee_paise=new_base,
+        changed_by_user_id=current_user.id,
+    ))
+    await db.commit()
+    return {
+        "base_subscription_fee_paise": row.base_subscription_fee_paise,
+        "updated_at": row.updated_at,
+        "updated_by_user_id": row.updated_by_user_id,
+    }
+
+
+@router.get("/platform-settings/history")
+async def list_platform_settings_history(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """SA-only audit trail of every base-price change. Chronological,
+    newest first. Shown on the SA Portal settings page so the admin can
+    see when + who changed what."""
+    from app.config import settings
+    from app.modules.platform.models import PlatformSettingHistory
+    if current_user.email != settings.sa_email:
+        raise HTTPException(status_code=403, detail="Super Admin access required")
+
+    rows = (await db.execute(
+        select(PlatformSettingHistory).order_by(PlatformSettingHistory.changed_at.desc())
+    )).scalars().all()
+    # Resolve the changed-by user names so the UI can show e.g.
+    # "YB (yb@eywa.farm)" instead of an opaque uuid.
+    user_ids = {r.changed_by_user_id for r in rows if r.changed_by_user_id}
+    name_by_id: dict[str, tuple[str | None, str | None]] = {}
+    if user_ids:
+        user_rows = (await db.execute(
+            select(User.id, User.name, User.email).where(User.id.in_(user_ids))
+        )).all()
+        for uid, name, email in user_rows:
+            name_by_id[uid] = (name, email)
+    return [
+        {
+            "id": r.id,
+            "base_subscription_fee_paise": r.base_subscription_fee_paise,
+            "changed_at": r.changed_at,
+            "changed_by_user_id": r.changed_by_user_id,
+            "changed_by_name": name_by_id.get(r.changed_by_user_id, (None, None))[0],
+            "changed_by_email": name_by_id.get(r.changed_by_user_id, (None, None))[1],
+        }
+        for r in rows
+    ]
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 async def _get_neytiri_user(db: AsyncSession, user_id: str) -> User:

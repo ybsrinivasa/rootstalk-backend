@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from sqlalchemy import (
     String, Text, Boolean, DateTime, ForeignKey,
-    Enum as SAEnum, DECIMAL, UniqueConstraint
+    Enum as SAEnum, DECIMAL, UniqueConstraint, Integer
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
@@ -129,6 +129,53 @@ class Session(Base):
     token_hash: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PlatformSetting(Base):
+    """SA-controlled global configuration.
+
+    2026-12-19 — Introduced for the two-tier subscription pricing roll-
+    out: `base_subscription_fee_paise` is the SA-set floor applied to
+    every farmer self-subscription across every client. CA-level
+    per-crop markup (client_crop_pricing table) stacks on top.
+
+    Singleton table: enforced by a BOOLEAN CHECK on id='singleton' (one
+    row ever). Keeps the SA Portal UX trivial — no row picker, just
+    "edit the one setting."
+
+    Snapshotting rule (same as Client.subscription_fee_paise today):
+    changes here affect NEW subs only. Existing subs carry the value
+    frozen at their own create time on
+    `subscriptions.base_subscription_fee_paise`.
+    """
+    __tablename__ = "platform_settings"
+
+    id: Mapped[str] = mapped_column(String(16), primary_key=True)
+    base_subscription_fee_paise: Mapped[int] = mapped_column(
+        Integer, nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow,
+    )
+    updated_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+
+
+class PlatformSettingHistory(Base):
+    """Audit trail for every PlatformSetting change. Written on every
+    PATCH so finance / support can reconstruct "what was the base price
+    on 2027-03-15?" if a farmer disputes an amount. Append-only."""
+    __tablename__ = "platform_settings_history"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    base_subscription_fee_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False,
+    )
+    changed_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
 
 
 class EnabledLanguage(Base):
