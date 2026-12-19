@@ -37,6 +37,194 @@ from app.services.settlement_aggregates import (
 router = APIRouter(tags=["Settlements"])
 
 
+# ── Notifications (step 5) ─────────────────────────────────────────────────────
+#
+# 2026-12-19 — FCM + email on each state transition. Best-effort:
+# wrapped in try/except, called AFTER the state-changing commit so
+# notification failures never roll back a transition. Reuses the
+# existing FCM pipeline (fcm_service.send_fcm) + SMTP helper
+# (_send_email in clients.service).
+
+import logging as _logging
+_notif_logger = _logging.getLogger("settlement_notif")
+
+
+def _format_rupees(paise: int | None) -> str:
+    if not paise:
+        return "₹0"
+    rupees = paise / 100
+    # Indian number formatting (lakh/crore grouping) is nice but adds
+    # complexity for a notification. Use plain ₹X,XXX.YY for now.
+    return f"₹{rupees:,.2f}"
+
+
+def _month_label(year: int, month: int) -> str:
+    """'2026-11' → 'November 2026'. Simple human label for the subject."""
+    from calendar import month_name
+    return f"{month_name[month]} {year}"
+
+
+async def _notify_ca_payment_initiated(
+    db: AsyncSession, row: MonthlySettlement,
+) -> None:
+    """Fire FCM to every ACTIVE CA of this client + email to each CA's
+    email address. Body states the amount + method + reference so the
+    CA can match it against their bank statement before acknowledging.
+    """
+    try:
+        from app.services.fcm_service import send_fcm
+        from app.modules.clients.service import _send_email
+
+        # Find all ACTIVE CA users for this client. There can be
+        # multiple — each gets a notification. We also pull their
+        # fcm_token + email in one query.
+        ca_rows = (await db.execute(
+            select(User.id, User.name, User.email, User.phone, User.fcm_token).
+            join(ClientUser, ClientUser.user_id == User.id).
+            where(
+                ClientUser.client_id == row.client_id,
+                ClientUser.status == StatusEnum.ACTIVE,
+                ClientUser.role == ClientUserRole.CA,
+            )
+        )).all()
+        if not ca_rows:
+            _notif_logger.warning(
+                f"no active CA for client {row.client_id}; settlement {row.id} "
+                f"payment-initiated notification skipped."
+            )
+            return
+
+        label = _month_label(row.year, row.month)
+        amount_str = _format_rupees(row.amount_paid_paise)
+        gross_str = _format_rupees(row.gross_markup_paise_snapshot)
+        fcm_title = f"Payment initiated — {label}"
+        fcm_body = (
+            f"eywafarm has sent {amount_str} toward your {label} settlement "
+            f"({row.sub_count_snapshot} subscriptions, gross markup {gross_str}). "
+            f"Open the CA Portal to acknowledge once it reflects in your account."
+        )
+        email_subject = f"[RootsTalk] {label} settlement — payment initiated"
+        email_html = f"""<body style="font-family:sans-serif">
+  <p>eywafarm has initiated payment for your {label} settlement.</p>
+  <table style="background:#f8fafc;border-radius:8px;padding:12px;margin:12px 0">
+    <tr><td><strong>Subscriptions:</strong></td><td>{row.sub_count_snapshot}</td></tr>
+    <tr><td><strong>Gross markup:</strong></td><td>{gross_str}</td></tr>
+    <tr><td><strong>Amount paid:</strong></td><td><strong>{amount_str}</strong></td></tr>
+    <tr><td><strong>Method:</strong></td><td>{row.payment_method or '-'}</td></tr>
+    <tr><td><strong>Reference:</strong></td><td>{row.payment_reference or '-'}</td></tr>
+  </table>
+  <p>Please acknowledge receipt on the CA Portal once the credit reflects in your bank account.</p>
+  <p style="color:#666;font-size:12px">Settlement id: {row.id}</p>
+</body>"""
+        email_plain = (
+            f"eywafarm has initiated payment for your {label} settlement.\n\n"
+            f"  Subscriptions: {row.sub_count_snapshot}\n"
+            f"  Gross markup:  {gross_str}\n"
+            f"  Amount paid:   {amount_str}\n"
+            f"  Method:        {row.payment_method or '-'}\n"
+            f"  Reference:     {row.payment_reference or '-'}\n\n"
+            f"Please acknowledge receipt on the CA Portal once the credit reflects.\n"
+            f"Settlement id: {row.id}"
+        )
+
+        for ca in ca_rows:
+            fcm_data = {
+                "type": "SETTLEMENT_PAYMENT_INITIATED",
+                "settlement_id": row.id,
+                "client_id": row.client_id,
+                "click_action": f"/settlements/{row.id}",
+            }
+            if ca.fcm_token:
+                try:
+                    await send_fcm(token=ca.fcm_token, title=fcm_title,
+                                   body=fcm_body, data=fcm_data)
+                except Exception as e:
+                    _notif_logger.warning(
+                        f"FCM to CA {ca.id} failed for settlement {row.id}: {e}"
+                    )
+            if ca.email:
+                try:
+                    _send_email(ca.email, email_subject, email_html, email_plain)
+                except Exception as e:
+                    _notif_logger.warning(
+                        f"email to CA {ca.email} failed for settlement {row.id}: {e}"
+                    )
+    except Exception as e:
+        _notif_logger.warning(
+            f"CA notification failed for settlement {row.id}: {e}"
+        )
+
+
+async def _notify_sa_acknowledged(
+    db: AsyncSession, row: MonthlySettlement,
+) -> None:
+    """Email eywafarm admins when a CA acknowledges a settlement.
+    Recipients: settings.sa_email + any extras from
+    settings.settlement_ack_notify_emails. Falls back to a safe
+    default list if neither is configured."""
+    try:
+        from app.modules.clients.service import _send_email
+
+        recipients: list[str] = []
+        if settings.sa_email:
+            recipients.append(settings.sa_email)
+        # Optional extras — env-driven. If settings doesn't define
+        # this attribute (i.e., we haven't added it yet), fall back.
+        extras_raw = getattr(settings, "settlement_ack_notify_emails", "")
+        extras = [e.strip() for e in (extras_raw or "").split(",") if e.strip()]
+        for e in extras:
+            if e not in recipients:
+                recipients.append(e)
+        # Pragmatic default: if no extras configured and sa_email is
+        # the only recipient, also loop in the SA co-admin mentioned
+        # in the OTP-monitor memory. Keeps settlement ops visibility
+        # consistent with other ops notifications.
+        if not extras and "muniraj@tene-ag.com" not in recipients:
+            recipients.append("muniraj@tene-ag.com")
+
+        # Fetch client name for a cleaner subject line.
+        client_name = (await db.execute(
+            select(Client.full_name).where(Client.id == row.client_id)
+        )).scalar_one_or_none() or row.client_id
+
+        label = _month_label(row.year, row.month)
+        amount_str = _format_rupees(row.amount_paid_paise)
+        subject = f"[RootsTalk] {client_name} acknowledged {label} settlement"
+        html = f"""<body style="font-family:sans-serif">
+  <p><strong>{client_name}</strong> has acknowledged receipt of their {label} settlement.</p>
+  <table style="background:#f8fafc;border-radius:8px;padding:12px;margin:12px 0">
+    <tr><td><strong>Amount paid:</strong></td><td>{amount_str}</td></tr>
+    <tr><td><strong>Method:</strong></td><td>{row.payment_method or '-'}</td></tr>
+    <tr><td><strong>Reference:</strong></td><td>{row.payment_reference or '-'}</td></tr>
+    <tr><td><strong>Acknowledged at:</strong></td><td>{row.acknowledged_at}</td></tr>
+  </table>
+  {f'<p><em>CA note:</em> {row.ca_notes}</p>' if row.ca_notes else ''}
+  <p style="color:#666;font-size:12px">Settlement id: {row.id}</p>
+</body>"""
+        plain = (
+            f"{client_name} acknowledged receipt of their {label} settlement.\n\n"
+            f"  Amount paid: {amount_str}\n"
+            f"  Method:      {row.payment_method or '-'}\n"
+            f"  Reference:   {row.payment_reference or '-'}\n"
+            f"  Ack at:      {row.acknowledged_at}\n"
+        )
+        if row.ca_notes:
+            plain += f"\nCA note: {row.ca_notes}\n"
+        plain += f"\nSettlement id: {row.id}"
+
+        for to in recipients:
+            try:
+                _send_email(to, subject, html, plain)
+            except Exception as e:
+                _notif_logger.warning(
+                    f"SA ack email to {to} failed for settlement {row.id}: {e}"
+                )
+    except Exception as e:
+        _notif_logger.warning(
+            f"SA notification failed for settlement {row.id}: {e}"
+        )
+
+
 # ── Auth helpers ───────────────────────────────────────────────────────────────
 
 def _require_sa(current_user: User):
@@ -268,9 +456,10 @@ async def sa_create_or_initiate_settlement(
         row.sa_notes = sa_notes
     await db.commit()
 
-    # Step 5 hook: fire FCM + email to the client's CA. Stubbed here
-    # so the write path stays idempotent even if notifications 500.
-    # TODO(step-5): wire real send.
+    # Step 5 (2026-12-19): fire FCM + email to every ACTIVE CA of the
+    # client. Best-effort — notification failures never undo the commit
+    # above. Helper wraps its own try/except so nothing escapes.
+    await _notify_ca_payment_initiated(db, row)
 
     return _serialise_settlement_row(row, extras={"totals": {
         "sub_count": totals.sub_count,
@@ -412,7 +601,10 @@ async def ca_acknowledge_settlement(
         row.ca_notes = ca_notes
     await db.commit()
 
-    # Step 5 hook: fire FCM + email to eywafarm (SA) so they can close
-    # the ledger. TODO(step-5): wire real send.
+    # Step 5 (2026-12-19): email eywafarm admins so they can close the
+    # ledger entry on their side. Best-effort — failures logged, not
+    # raised. FCM is skipped for SA — SA doesn't typically have the
+    # PWA installed; email is sufficient.
+    await _notify_sa_acknowledged(db, row)
 
     return _serialise_settlement_row(row)

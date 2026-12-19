@@ -104,6 +104,13 @@ class Settings(BaseSettings):
     sa_email: str
     sa_password: str
 
+    # 2026-12-19 — Extra recipients CC'd on the "CA acknowledged a
+    # settlement" email, comma-separated. sa_email is always included
+    # — this is for additional eywafarm ops addresses (muniraj,
+    # accounting, etc.). Falls back to 'muniraj@tene-ag.com' when
+    # unset so the SA co-admin stays informed by default.
+    settlement_ack_notify_emails: str = ""
+
     # Account deletion grace window (days). Production defaults to 30
     # — the farmer has that long to change their mind and get their
     # account restored by signing back in with the same phone number.
