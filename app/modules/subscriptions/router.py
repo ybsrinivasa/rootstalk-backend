@@ -2018,9 +2018,37 @@ async def create_subscription(
     )
 
     # Advisory-Only Mode snapshot (2026-09-16): capture the Client's
-    # current flags + fee at subscribe time so the sub is immune to
-    # later Client-side toggles. See docs/AdvisoryOnly_v1_scoping.md.
+    # current flags at subscribe time so the sub is immune to later
+    # Client-side toggles. See docs/AdvisoryOnly_v1_scoping.md.
     _client_for_snapshot = await db.get(Client, request.client_id)
+
+    # Two-tier pricing (2026-12-19). SELF subs resolve the fee as
+    # `platform_settings.base + client_crop_pricing[client, crop].markup`.
+    # Subscription row captures (base, markup) separately AND their
+    # sum in subscription_fee_paise — downstream payment code (create-
+    # order, verify, webhook, reconcile) reads subscription_fee_paise
+    # unchanged. Settlement reports read base + markup separately.
+    #
+    # Workspace overrides stack ON TOP: Internal Training workspaces
+    # force ₹1 (trainee walks real Razorpay with minimal exposure);
+    # Coaching workspaces are free (no payment path exists). These
+    # overrides blank markup — a training / coaching workspace sub
+    # must never contribute to a client's monthly markup settlement.
+    from app.services.self_subscribe_pricing import resolve_self_subscribe_price
+    pkg_for_pricing = await db.get(Package, request.package_id)
+    pkg_crop_cosh_id = pkg_for_pricing.crop_cosh_id if pkg_for_pricing else None
+    _price = await resolve_self_subscribe_price(
+        db, request.client_id, pkg_crop_cosh_id,
+    )
+    base_paise = _price.base_paise
+    markup_paise = _price.markup_paise
+    if _client_for_snapshot and _client_for_snapshot.is_internal_training:
+        base_paise = 100  # ₹1 training override
+        markup_paise = 0
+    elif is_own_coaching_workspace:
+        base_paise = 0  # Coaching is free — no Razorpay path
+        markup_paise = 0
+
     sub = Subscription(
         farmer_user_id=current_user.id,
         client_id=request.client_id,
@@ -2030,7 +2058,9 @@ async def create_subscription(
         status=initial_status,
         advisory_only_mode=bool(_client_for_snapshot and _client_for_snapshot.advisory_only_mode),
         dealer_list_enabled=bool(_client_for_snapshot and _client_for_snapshot.dealer_list_enabled),
-        subscription_fee_paise=(_client_for_snapshot.subscription_fee_paise if _client_for_snapshot else None),
+        subscription_fee_paise=base_paise + markup_paise,
+        base_subscription_fee_paise=base_paise,
+        markup_paise=markup_paise,
         input_alert_lead_days=(_client_for_snapshot.input_alert_lead_days if _client_for_snapshot else None),
         in_app_orders_enabled=(bool(_client_for_snapshot.in_app_orders_enabled) if (_client_for_snapshot and _client_for_snapshot.in_app_orders_enabled is not None) else None),
     )
@@ -2665,6 +2695,14 @@ async def initiate_assignment(
     # lives only on the PromoterAssignment row.
     # Advisory-Only Mode snapshot (see farmer subscribe path above).
     _client_for_snapshot = await db.get(Client, effective_client_id)
+    # Two-tier pricing (2026-12-19): ASSIGNED subs snapshot the base
+    # from platform_settings for settlement-report consistency, but
+    # markup is always 0 — markup is a SELF-sub-only concept. The
+    # amount actually consumed from the Client's pool stays on
+    # subscription_fee_paise via Client.subscription_fee_paise (as
+    # today), not on base+markup.
+    from app.services.self_subscribe_pricing import resolve_base_only_price
+    _ap = await resolve_base_only_price(db)
     sub = Subscription(
         farmer_user_id=farmer.id,
         client_id=effective_client_id,
@@ -2681,6 +2719,8 @@ async def initiate_assignment(
         advisory_only_mode=bool(_client_for_snapshot and _client_for_snapshot.advisory_only_mode),
         dealer_list_enabled=bool(_client_for_snapshot and _client_for_snapshot.dealer_list_enabled),
         subscription_fee_paise=(_client_for_snapshot.subscription_fee_paise if _client_for_snapshot else None),
+        base_subscription_fee_paise=_ap.base_paise,
+        markup_paise=0,
         input_alert_lead_days=(_client_for_snapshot.input_alert_lead_days if _client_for_snapshot else None),
         in_app_orders_enabled=(bool(_client_for_snapshot.in_app_orders_enabled) if (_client_for_snapshot and _client_for_snapshot.in_app_orders_enabled is not None) else None),
     )

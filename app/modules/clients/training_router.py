@@ -814,6 +814,15 @@ async def invite_farmer_to_training(
         select(Client).where(Client.id == child.parent_client_id)
     )).scalar_one_or_none()
 
+    # Two-tier pricing (2026-12-19): FTS training-invite subs are
+    # ASSIGNED → markup = 0 always. Base snapshotted from platform
+    # settings for reporting consistency. Amount actually charged
+    # stays as today (parent client's Client.subscription_fee_paise
+    # fallback — none for FTS trainee; no Razorpay path either since
+    # training subs auto-ACTIVE).
+    from app.services.self_subscribe_pricing import resolve_base_only_price
+    _ap = await resolve_base_only_price(db)
+
     sub = Subscription(
         farmer_user_id=farmer.id,
         client_id=training_client_id,
@@ -831,6 +840,8 @@ async def invite_farmer_to_training(
         advisory_only_mode=bool(parent_for_snapshot and parent_for_snapshot.advisory_only_mode),
         dealer_list_enabled=bool(parent_for_snapshot and parent_for_snapshot.dealer_list_enabled),
         subscription_fee_paise=(parent_for_snapshot.subscription_fee_paise if parent_for_snapshot else None),
+        base_subscription_fee_paise=_ap.base_paise,
+        markup_paise=0,
         input_alert_lead_days=(parent_for_snapshot.input_alert_lead_days if parent_for_snapshot else None),
         in_app_orders_enabled=(
             bool(parent_for_snapshot.in_app_orders_enabled)

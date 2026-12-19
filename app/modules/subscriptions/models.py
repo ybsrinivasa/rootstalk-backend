@@ -213,6 +213,23 @@ class Subscription(Base):
     razorpay_order_id: Mapped[str] = mapped_column(
         String(64), nullable=True,
     )
+    # 2026-12-19 — Two-tier pricing snapshot. For SELF subs, these two
+    # add up to `subscription_fee_paise`:
+    #   base_subscription_fee_paise = platform_settings.base at create
+    #   markup_paise = client_crop_pricing lookup for (client, crop) at
+    #                  create; 0 when the CA hasn't set a markup
+    # For ASSIGNED subs (promoter / pool / FTS / training-push) markup
+    # is always 0; base captures the platform base at create time for
+    # reporting consistency. Settlement reports filter on
+    # subscription_type='SELF' to compute what we owe the client.
+    # NULL on legacy rows (migrated before step 3 shipped) — treat
+    # those as pre-two-tier-era and skip from settlement math.
+    base_subscription_fee_paise: Mapped[int] = mapped_column(
+        Integer, nullable=True,
+    )
+    markup_paise: Mapped[int] = mapped_column(
+        Integer, nullable=True,
+    )
     # CA Admin test-data cleanup (2026-06-28). NULL = active; non-NULL
     # = soft-deleted at that time. Read paths automatically filter
     # `deleted_at IS NULL` via the session-level event listener in

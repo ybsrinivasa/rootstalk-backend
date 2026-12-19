@@ -748,6 +748,16 @@ async def push_assign_package(
         select(Client).where(Client.id == session.workspace_client_id)
     )).scalar_one()
 
+    # Two-tier pricing (2026-12-19): Internal Training push-assign is
+    # ASSIGNED → markup=0 always. Base snapshotted for reporting
+    # consistency only; amount actually paid stays as workspace's
+    # training ₹1 fee (which is the Razorpay path's "subscription_fee_paise"
+    # — Internal Training uses the real Razorpay sheet). Markup should
+    # NOT contribute to any client settlement — training workspaces are
+    # ephemeral, isolated from real Client reporting via v_real_clients.
+    from app.services.self_subscribe_pricing import resolve_base_only_price
+    _ap = await resolve_base_only_price(db)
+
     sub = Subscription(
         id=new_uuid(),
         farmer_user_id=trainee_user_id,
@@ -760,6 +770,8 @@ async def push_assign_package(
         advisory_only_mode=bool(workspace.advisory_only_mode),
         dealer_list_enabled=bool(workspace.dealer_list_enabled),
         subscription_fee_paise=workspace.subscription_fee_paise,
+        base_subscription_fee_paise=_ap.base_paise,
+        markup_paise=0,
         input_alert_lead_days=workspace.input_alert_lead_days,
         in_app_orders_enabled=(
             bool(workspace.in_app_orders_enabled)
