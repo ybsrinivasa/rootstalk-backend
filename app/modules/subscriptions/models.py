@@ -74,6 +74,23 @@ class AssignmentStatus(str, enum.Enum):
     AUTO_REMOVED = "AUTO_REMOVED"
 
 
+class MonthlySettlementStatus(str, enum.Enum):
+    """2026-12-19 — Lifecycle of the per-(client, month) markup
+    settlement. See project_two_tier_pricing_direction_2026_12_18.md.
+
+    Transitions (one-way, append-only):
+      PENDING          — row doesn't exist yet OR month still open.
+      PAYMENT_INITIATED — SA marked transfer sent, filled in actual
+                          amount + bank reference. Fires FCM+email to
+                          CA to prompt acknowledgement.
+      ACKNOWLEDGED      — CA confirmed receipt. Row locks — no further
+                          edits from either side.
+    """
+    PENDING = "PENDING"
+    PAYMENT_INITIATED = "PAYMENT_INITIATED"
+    ACKNOWLEDGED = "ACKNOWLEDGED"
+
+
 class AlertType(str, enum.Enum):
     START_DATE = "START_DATE"
     INPUT = "INPUT"
@@ -524,4 +541,91 @@ class NpkDosagePurchase(Base):
             "practice_id", "farmer_user_id", "trade_name_cosh_id",
             name="uq_npk_dosage_purchase_brand_per_practice",
         ),
+    )
+
+
+class MonthlySettlement(Base):
+    """2026-12-19 — Step 4 of the two-tier pricing rollout. One row per
+    (client, year, month) representing the markup eywafarm owes the
+    client for farmer self-subscriptions that activated during that
+    month. See project_two_tier_pricing_direction_2026_12_18.md.
+
+    Row lifecycle: a row doesn't exist until the SA initiates payment
+    (lazy creation). CA Portal reads a live aggregation off the
+    Subscriptions table for months with no row — "here's what you'll
+    be paid when we settle." SA Portal sees the same live aggregation
+    pre-settlement + the row shape once it's filed.
+
+    Attribution rule: subscription_date (when payment was captured by
+    Razorpay) falls in the (year, month) bucket; subscription_type =
+    'SELF'; status IN (ACTIVE) — WAITLISTED never counts (no money
+    captured). Soft-deleted subs excluded via the usual listener. We
+    EXPLICITLY do NOT retroactively adjust past settled months when a
+    farmer later UNSUBSCRIBES — a farmer paying in November and
+    cancelling in January is Nov's income, not reversed Jan income.
+
+    Scope exclusions (hardcoded on the aggregate query, not the row):
+    - Coaching workspace subs (Client.is_coaching = True)
+    - Internal Training workspace subs (Client.is_internal_training = True)
+    - Legacy training child subs (Client.is_training = True)
+
+    Snapshot philosophy: sub_count + gross_markup_paise are captured
+    at PAYMENT_INITIATED time, never re-queried live. This freezes the
+    row against post-close subscription activity (e.g., a Dec-dated
+    sub snapshotting into Nov's bucket somehow, a soft-delete race).
+    """
+    __tablename__ = "monthly_settlements"
+    __table_args__ = (
+        UniqueConstraint("client_id", "year", "month", name="uq_settlement_client_month"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    client_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("clients.id", ondelete="CASCADE"), nullable=False,
+    )
+    # Calendar year + month (1..12), IST. Simpler than a date column
+    # and lets us avoid timezone-at-query-time surprises.
+    year: Mapped[int] = mapped_column(Integer, nullable=False)
+    month: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False,
+        default=MonthlySettlementStatus.PENDING.value,
+        server_default=MonthlySettlementStatus.PENDING.value,
+    )
+
+    # Frozen at PAYMENT_INITIATED. Source of truth for what we paid;
+    # live aggregates for display pre-settlement are computed separately.
+    sub_count_snapshot: Mapped[int] = mapped_column(Integer, nullable=True)
+    gross_markup_paise_snapshot: Mapped[int] = mapped_column(Integer, nullable=True)
+
+    # Actual amount transferred (post-tax / platform cut / bank
+    # charges). SA-entered at PAYMENT_INITIATED time; lower than
+    # gross_markup_paise_snapshot by design.
+    amount_paid_paise: Mapped[int] = mapped_column(Integer, nullable=True)
+    # Freeform: NEFT / RTGS / UPI / IMPS / "cheque no. 00123" — SA's
+    # own reference convention.
+    payment_method: Mapped[str] = mapped_column(String(32), nullable=True)
+    # Bank transaction ID / UPI reference / cheque number — whatever
+    # the client needs to match the credit in their bank statement.
+    payment_reference: Mapped[str] = mapped_column(String(128), nullable=True)
+
+    payment_initiated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=True,
+    )
+    payment_initiated_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+    acknowledged_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=True,
+    )
+    acknowledged_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+
+    sa_notes: Mapped[str] = mapped_column(Text, nullable=True)
+    ca_notes: Mapped[str] = mapped_column(Text, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow,
     )
