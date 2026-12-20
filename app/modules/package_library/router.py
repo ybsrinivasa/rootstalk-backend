@@ -557,6 +557,17 @@ def _is_unit_key(key: str) -> bool:
     return key == "UNIT" or key.endswith("_UNIT")
 
 
+# 2026-12-20 — Element keys whose content is ALREADY rendered elsewhere
+# in the row UI (italic prose below for INSTRUCTIONS, "Method: X" chip
+# for APPLICATION_METHOD). Exclude them from values_summary so the chip
+# doesn't restate what the user is already seeing in the same row.
+# INSTRUCTIONS is the duplication YB flagged 2026-12-20 for the
+# CULTURAL_GAP_FILLING rows. APPLICATION_METHOD is the quieter version
+# of the same issue visible in NPK rows ("Ring Application" showed in
+# both the summary chip + the dedicated Method chip).
+_SUMMARY_SKIP_ELEMENT_KEYS = {"INSTRUCTIONS", "APPLICATION_METHOD"}
+
+
 def _summarise_elements(elements: dict, name_by_id: dict[str, str]) -> Optional[str]:
     """Build the humanised 'values_summary' string for a practice.
 
@@ -581,6 +592,8 @@ def _summarise_elements(elements: dict, name_by_id: dict[str, str]) -> Optional[
     unit_tokens: list[str] = []
     for key, entry in (elements or {}).items():
         if not isinstance(entry, dict):
+            continue
+        if key in _SUMMARY_SKIP_ELEMENT_KEYS:
             continue
         raw_value = entry.get("value")
         value = raw_value.strip() if isinstance(raw_value, str) else None
