@@ -164,8 +164,16 @@ async def cp_get_package_library_for_crop(
             # 2026-12-11 — CM-authored SE-facing note; library-only,
             # doesn't travel to the composed Practice.
             "curator_note": p.curator_note,
-            "values_summary": _summarise_elements(
-                p.elements or {}, _cosh_name_by_id,
+            # 2026-12-20 — Skip summary when a flat column already
+            # carries the headline content (see _practice_to_out in
+            # router.py for rationale). Prevents the INPUT-practice
+            # duplication YB flagged — "Carbendazim … 2 · g/L · WP ·
+            # <full instructions> · 50 · Seedling Root Dip" chip on
+            # top of the existing dedicated chips below.
+            "values_summary": (
+                None
+                if (p.common_name_of_input or p.general_information)
+                else _summarise_elements(p.elements or {}, _cosh_name_by_id)
             ),
         }
 

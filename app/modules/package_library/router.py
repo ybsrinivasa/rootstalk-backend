@@ -630,7 +630,19 @@ def _practice_to_out(
         )
         for k, v in (row.elements or {}).items()
     ]
-    values_summary = _summarise_elements(row.elements or {}, name_by_id or {})
+    # 2026-12-20 — values_summary is specifically a backup label for
+    # practices where the flat columns (common_name_of_input /
+    # general_information) are both empty — typically NON_INPUT /
+    # SPACING / SOWING_METHOD. For INPUT practices the UI already
+    # shows `AI:` / `Dose:` / `Method:` chips PLUS the common-name
+    # headline; a summary re-concatenating those (plus the full
+    # INSTRUCTIONS prose from the elements map) is noise, not signal.
+    # For prose practices general_information IS the content. Skip
+    # the summary in both cases.
+    if row.common_name_of_input or row.general_information:
+        values_summary = None
+    else:
+        values_summary = _summarise_elements(row.elements or {}, name_by_id or {})
     return PracticeOut(
         id=row.id,
         crop_cosh_id=row.crop_cosh_id,
