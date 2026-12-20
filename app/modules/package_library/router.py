@@ -534,7 +534,93 @@ async def _resolve_cosh_names_for_elements(
     return await resolve_names_by_cosh_id(db, cosh_ids, "en")
 
 
-def _practice_to_out(row: PackageCropPractice) -> PracticeOut:
+def _collect_cosh_ids_from_elements(elements: dict) -> set[str]:
+    """Every cosh_ref + unit_cosh_id appearing anywhere in an elements
+    JSONB. Used to batch-resolve names in one DB roundtrip before
+    building a practice's values_summary."""
+    ids: set[str] = set()
+    for v in (elements or {}).values():
+        if not isinstance(v, dict):
+            continue
+        for key in ("cosh_ref", "unit_cosh_id"):
+            cid = v.get(key)
+            if cid and isinstance(cid, str):
+                ids.add(cid)
+    return ids
+
+
+def _summarise_elements(elements: dict, name_by_id: dict[str, str]) -> Optional[str]:
+    """Build the humanised 'values_summary' string for a practice.
+
+    Rules (2026-12-20):
+    - Iterate elements in insertion order (matches authoring order).
+    - For each element, prefer `value` when set (free-text / number).
+      Else resolve `cosh_ref` to its name via `name_by_id`. Else skip.
+    - `unit_cosh_id` is appended as a second token after the value,
+      separated by " · " — so SPACING DISTANCE=60 + DISTANCE_UNIT=
+      cm renders as "60 · cm" (also DISTANCE_UNIT itself is skipped
+      since the value key is None and we already emitted the unit as
+      a second token).
+    - BLANK BOX sentinel entries (any cosh_ref/unit whose resolved
+      name is the literal "BLANK BOX") are skipped entirely — they
+      represent "no value" in Cosh and were YB's original gripe.
+    - Resolved names that start with an uppercase enum-like token
+      (DISTANCE_UNIT, etc.) are kept as-is; cleanup is a UX polish
+      pass, not a correctness concern.
+    - Returns None when no elements produce a non-empty token (so the
+      PWA / portal renderers can skip the chip entirely).
+    """
+    tokens: list[str] = []
+    seen_as_unit: set[str] = set()
+    for _key, entry in (elements or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        raw_value = entry.get("value")
+        value = raw_value.strip() if isinstance(raw_value, str) else None
+        cosh_ref = entry.get("cosh_ref")
+        unit_id = entry.get("unit_cosh_id")
+
+        # Primary token: value if present, else resolved cosh_ref name.
+        if value:
+            primary: Optional[str] = value
+        elif cosh_ref:
+            resolved = name_by_id.get(cosh_ref)
+            if resolved and resolved.strip().upper() != "BLANK BOX":
+                primary = resolved.strip()
+            else:
+                primary = None
+        else:
+            primary = None
+
+        unit_token: Optional[str] = None
+        if unit_id:
+            resolved_unit = name_by_id.get(unit_id)
+            if resolved_unit and resolved_unit.strip().upper() != "BLANK BOX":
+                unit_token = resolved_unit.strip()
+                seen_as_unit.add(unit_id)
+
+        if primary and unit_token:
+            tokens.append(f"{primary} · {unit_token}")
+        elif primary:
+            tokens.append(primary)
+        elif unit_token:
+            tokens.append(unit_token)
+
+    # De-dupe adjacent identical tokens (paranoia — same unit appearing
+    # twice if the authoring data is sloppy; don't let that double-up).
+    deduped: list[str] = []
+    for t in tokens:
+        if not deduped or deduped[-1] != t:
+            deduped.append(t)
+    if not deduped:
+        return None
+    return " · ".join(deduped)
+
+
+def _practice_to_out(
+    row: PackageCropPractice,
+    name_by_id: Optional[dict[str, str]] = None,
+) -> PracticeOut:
     elements_list = [
         ElementOut(
             element_type=k,
@@ -544,6 +630,7 @@ def _practice_to_out(row: PackageCropPractice) -> PracticeOut:
         )
         for k, v in (row.elements or {}).items()
     ]
+    values_summary = _summarise_elements(row.elements or {}, name_by_id or {})
     return PracticeOut(
         id=row.id,
         crop_cosh_id=row.crop_cosh_id,
@@ -566,10 +653,27 @@ def _practice_to_out(row: PackageCropPractice) -> PracticeOut:
         instructions=row.instructions,
         curator_note=row.curator_note,
         elements=elements_list,
+        values_summary=values_summary,
         created_by=row.created_by,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
+
+
+async def _resolve_cosh_names_for_practices(
+    db: AsyncSession, rows: list[PackageCropPractice], lang: str = "en",
+) -> dict[str, str]:
+    """One batch lookup for every cosh_ref / unit_cosh_id referenced
+    anywhere in the input practices' elements JSONBs. Returns
+    `{cosh_id: resolved_name}` for callers to pass into
+    `_practice_to_out`."""
+    all_ids: set[str] = set()
+    for r in rows:
+        all_ids |= _collect_cosh_ids_from_elements(r.elements or {})
+    if not all_ids:
+        return {}
+    from app.services.i18n_cosh import resolve_names_by_cosh_id
+    return await resolve_names_by_cosh_id(db, all_ids, lang)
 
 
 @router.get(
@@ -596,7 +700,8 @@ async def list_practices(
         PackageCropPractice.created_at,
     )
     rows = (await db.execute(q)).scalars().all()
-    return [_practice_to_out(r) for r in rows]
+    name_by_id = await _resolve_cosh_names_for_practices(db, rows)
+    return [_practice_to_out(r, name_by_id=name_by_id) for r in rows]
 
 
 @router.get(
@@ -613,7 +718,8 @@ async def get_practice(
     row = await db.get(PackageCropPractice, practice_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Practice not found")
-    return _practice_to_out(row)
+    name_by_id = await _resolve_cosh_names_for_practices(db, [row])
+    return _practice_to_out(row, name_by_id=name_by_id)
 
 
 @router.get("/sa/package-practices-label-claim-chips")
@@ -686,7 +792,7 @@ async def create_practice(
     db.add(row)
     await db.commit()
     await db.refresh(row)
-    return _practice_to_out(row)
+    return _practice_to_out(row, name_by_id=await _resolve_cosh_names_for_practices(db, [row]))
 
 
 @router.patch(
@@ -727,7 +833,7 @@ async def update_practice(
         _apply_derived_columns(row, row.elements or {}, row.l0, cosh_names)
     await db.commit()
     await db.refresh(row)
-    return _practice_to_out(row)
+    return _practice_to_out(row, name_by_id=await _resolve_cosh_names_for_practices(db, [row]))
 
 
 @router.delete(
@@ -769,7 +875,7 @@ async def publish_practice(
         row.status = PackagePracticeStatus.ACTIVE
         await db.commit()
         await db.refresh(row)
-    return _practice_to_out(row)
+    return _practice_to_out(row, name_by_id=await _resolve_cosh_names_for_practices(db, [row]))
 
 
 @router.post(
@@ -792,4 +898,4 @@ async def unpublish_practice(
         row.status = PackagePracticeStatus.DRAFT
         await db.commit()
         await db.refresh(row)
-    return _practice_to_out(row)
+    return _practice_to_out(row, name_by_id=await _resolve_cosh_names_for_practices(db, [row]))

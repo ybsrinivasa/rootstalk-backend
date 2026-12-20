@@ -134,6 +134,21 @@ async def cp_get_package_library_for_crop(
     for c in cat_rows:
         cats_by_parent[c.parent_id].append(c)
 
+    # 2026-12-20 — Pre-resolve every cosh_ref / unit_cosh_id across
+    # the practices so the humanised values_summary ("60 · cm") can
+    # be computed server-side in one DB roundtrip. See
+    # router.py::_summarise_elements for the format spec.
+    from app.modules.package_library.router import (
+        _collect_cosh_ids_from_elements, _summarise_elements,
+    )
+    from app.services.i18n_cosh import resolve_names_by_cosh_id as _resolve
+    _all_cosh_ids: set[str] = set()
+    for p in prac_rows:
+        _all_cosh_ids |= _collect_cosh_ids_from_elements(p.elements or {})
+    _cosh_name_by_id = (
+        await _resolve(db, _all_cosh_ids, "en") if _all_cosh_ids else {}
+    )
+
     def pdict(p: PackageCropPractice) -> dict:
         return {
             "id": p.id,
@@ -149,6 +164,9 @@ async def cp_get_package_library_for_crop(
             # 2026-12-11 — CM-authored SE-facing note; library-only,
             # doesn't travel to the composed Practice.
             "curator_note": p.curator_note,
+            "values_summary": _summarise_elements(
+                p.elements or {}, _cosh_name_by_id,
+            ),
         }
 
     def build(cat: PackageCategory) -> Optional[dict]:

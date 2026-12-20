@@ -181,6 +181,18 @@ class PracticeOut(BaseModel):
 
     elements: list[ElementOut] = Field(default_factory=list)
 
+    # 2026-12-20 — Humanised summary of the elements map, computed
+    # server-side so Cosh unit refs are resolved to their English
+    # names ("cm", "g/acre", etc.). Format: non-blank element values
+    # joined by " · " (e.g. "60 · cm"). BLANK BOX sentinel entries
+    # are skipped. Used by the SA Portal practices list + CA Portal
+    # advisory library picker to show what a practice actually
+    # contains when common_name_of_input + general_information are
+    # both empty (non-input / spacing / sowing-method practices).
+    # None (or empty string) when there's nothing meaningful to
+    # summarise — renderer should skip the chip.
+    values_summary: Optional[str] = None
+
     created_by: Optional[str] = None
     created_at: datetime
     updated_at: datetime
