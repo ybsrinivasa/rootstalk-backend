@@ -549,30 +549,37 @@ def _collect_cosh_ids_from_elements(elements: dict) -> set[str]:
     return ids
 
 
+def _is_unit_key(key: str) -> bool:
+    """Element keys that carry a unit-of-measure (shown AFTER values).
+    2026-12-20 — Matches the Cosh-authored element naming convention:
+    `UNIT` (NPK dosages' shared unit), `DISTANCE_UNIT`, `DOSAGE_UNIT`,
+    `WEIGHT_UNIT`, etc. Anything equal to "UNIT" or ending in "_UNIT"."""
+    return key == "UNIT" or key.endswith("_UNIT")
+
+
 def _summarise_elements(elements: dict, name_by_id: dict[str, str]) -> Optional[str]:
     """Build the humanised 'values_summary' string for a practice.
 
     Rules (2026-12-20):
-    - Iterate elements in insertion order (matches authoring order).
+    - Split elements into two passes: value-bearing elements first,
+      unit elements last — regardless of authoring insertion order.
+      Fixes the NPK case where the modal inserts `UNIT` first and
+      the chip read "g/plant · 220 · 175 · 105 · …" instead of the
+      expected "220 · 175 · 105 · g/plant · …".
+    - Within each pass, preserve insertion order (matches author
+      intent for value sequencing).
     - For each element, prefer `value` when set (free-text / number).
       Else resolve `cosh_ref` to its name via `name_by_id`. Else skip.
-    - `unit_cosh_id` is appended as a second token after the value,
-      separated by " · " — so SPACING DISTANCE=60 + DISTANCE_UNIT=
-      cm renders as "60 · cm" (also DISTANCE_UNIT itself is skipped
-      since the value key is None and we already emitted the unit as
-      a second token).
+    - `unit_cosh_id` on a value element is appended as a second token
+      after the value, separated by " · " (SPACING DISTANCE=60 case).
     - BLANK BOX sentinel entries (any cosh_ref/unit whose resolved
-      name is the literal "BLANK BOX") are skipped entirely — they
-      represent "no value" in Cosh and were YB's original gripe.
-    - Resolved names that start with an uppercase enum-like token
-      (DISTANCE_UNIT, etc.) are kept as-is; cleanup is a UX polish
-      pass, not a correctness concern.
-    - Returns None when no elements produce a non-empty token (so the
-      PWA / portal renderers can skip the chip entirely).
+      name is the literal "BLANK BOX") are skipped — they represent
+      "no value" in Cosh.
+    - Returns None when no elements produce a non-empty token.
     """
-    tokens: list[str] = []
-    seen_as_unit: set[str] = set()
-    for _key, entry in (elements or {}).items():
+    value_tokens: list[str] = []
+    unit_tokens: list[str] = []
+    for key, entry in (elements or {}).items():
         if not isinstance(entry, dict):
             continue
         raw_value = entry.get("value")
@@ -592,24 +599,35 @@ def _summarise_elements(elements: dict, name_by_id: dict[str, str]) -> Optional[
         else:
             primary = None
 
-        unit_token: Optional[str] = None
+        # Per-element unit (e.g. SPACING DISTANCE's inline unit_cosh_id)
+        # is appended to its own token — this isn't the same as a
+        # standalone UNIT element, which goes to the unit bucket below.
+        inline_unit: Optional[str] = None
         if unit_id:
             resolved_unit = name_by_id.get(unit_id)
             if resolved_unit and resolved_unit.strip().upper() != "BLANK BOX":
-                unit_token = resolved_unit.strip()
-                seen_as_unit.add(unit_id)
+                inline_unit = resolved_unit.strip()
 
-        if primary and unit_token:
-            tokens.append(f"{primary} · {unit_token}")
+        if primary and inline_unit:
+            token: Optional[str] = f"{primary} · {inline_unit}"
         elif primary:
-            tokens.append(primary)
-        elif unit_token:
-            tokens.append(unit_token)
+            token = primary
+        elif inline_unit:
+            token = inline_unit
+        else:
+            token = None
 
-    # De-dupe adjacent identical tokens (paranoia — same unit appearing
-    # twice if the authoring data is sloppy; don't let that double-up).
+        if token is None:
+            continue
+        if _is_unit_key(key):
+            unit_tokens.append(token)
+        else:
+            value_tokens.append(token)
+
+    # Values first, units last. De-dupe adjacent identical tokens
+    # (paranoia — same unit appearing twice if authoring is sloppy).
     deduped: list[str] = []
-    for t in tokens:
+    for t in value_tokens + unit_tokens:
         if not deduped or deduped[-1] != t:
             deduped.append(t)
     if not deduped:
