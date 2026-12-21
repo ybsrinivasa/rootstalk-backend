@@ -41,6 +41,14 @@ from app.modules.package_library.schemas import (
     CategoryCreateIn, CategoryNodeOut, CategoryPatchIn, CategoryTreeOut,
     ElementIn, ElementOut, PracticeCreateIn, PracticeOut, PracticePatchIn,
 )
+# 2026-12-21 — Mandatory-field + cascade-rule enforcement. The CCA/SP/PG
+# Practice routes in advisory/router.py already call this validator;
+# Package Library create/update were shipped without it (chunk 3
+# oversight). Hooking the same validator keeps the modal's red `*` UI
+# marks honest — mandatory elements can no longer slip through on save.
+from app.services.l2_element_validator import (
+    L2ElementValidationError, assert_l2_elements_valid,
+)
 
 
 router = APIRouter(tags=["Package Library"])
@@ -802,6 +810,30 @@ async def sa_package_library_label_claim_chips(
     return {"chips": chips}
 
 
+def _raise_pkg_l2_validation(e: L2ElementValidationError):
+    """Map L2ElementValidationError → 422 with the full error list, so
+    the modal can render every failed rule at once (not one-per-roundtrip).
+    Shape mirrors advisory/router.py::_raise_l2_element_validation
+    exactly — same `detail.errors[].{code,field_name,message,details}`
+    envelope the PracticeFormModal already knows how to expand."""
+    raise HTTPException(
+        status_code=422,
+        detail={
+            "code": e.code,
+            "message": str(e),
+            "errors": [
+                {
+                    "code": err.code,
+                    "field_name": err.field_name,
+                    "message": err.message,
+                    "details": err.details,
+                }
+                for err in e.errors
+            ],
+        },
+    )
+
+
 @router.post(
     "/sa/package-practices", response_model=PracticeOut, status_code=201,
 )
@@ -818,6 +850,19 @@ async def create_practice(
     _require_sa_or_cm(current_user)
     await _assert_category_exists(db, category_id)
     _validate_taxonomy_fields(body.l0, body.l1, body.l2)
+    # 2026-12-21 — Mandatory + cascade enforcement (chunk-3 miss, fixed
+    # today). Same validator CCA/SP/PG already use. Runs BEFORE db.add so
+    # a failed save never leaves a partial row behind.
+    try:
+        await assert_l2_elements_valid(
+            db,
+            l2_type=body.l2,
+            elements=body.elements,
+            is_special_input=body.is_special_input,
+            frequency_days=body.frequency_days,
+        )
+    except L2ElementValidationError as e:
+        _raise_pkg_l2_validation(e)
     elements_json = _elements_to_json(body.elements)
     cosh_names = await _resolve_cosh_names_for_elements(db, elements_json)
     row = PackageCropPractice(
@@ -869,6 +914,28 @@ async def update_practice(
         if k == "elements":
             continue
         setattr(row, k, v)
+    # 2026-12-21 — Mandatory + cascade enforcement on edit (same chunk-3
+    # miss as create). Validate against the POST-merge state so partial
+    # patches (e.g. only `display_order` changed) don't drop through,
+    # but a full-elements re-save that removed a mandatory field fails
+    # BEFORE commit.
+    try:
+        await assert_l2_elements_valid(
+            db,
+            l2_type=row.l2,
+            elements=[
+                {
+                    "element_type": k,
+                    "value": (v or {}).get("value"),
+                    "cosh_ref": (v or {}).get("cosh_ref"),
+                }
+                for k, v in (row.elements or {}).items()
+            ],
+            is_special_input=row.is_special_input,
+            frequency_days=row.frequency_days,
+        )
+    except L2ElementValidationError as e:
+        _raise_pkg_l2_validation(e)
     # Re-derive the flat columns if elements OR L0 moved. Cheap +
     # keeps convenience fields honest after any edit touching them.
     if elements_patch_present or "l0" in patch:
