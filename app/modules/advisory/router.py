@@ -3026,10 +3026,19 @@ async def reorder_practices(
 
     Mirrors `reorder_timelines` (2026-12-11). The portal sends the full
     ordered list of practice ids for the timeline; server persists
-    display_order = index + 1 in one commit. Snapshot-based advisories
-    (LockedTimelineSnapshot) are intentionally NOT rewritten — live
-    subscribers keep their existing order until Republish, matching
-    every other Package Library-propagated change.
+    display_order = index + 1 in one commit.
+
+    Order-only snapshot propagation (2026-12-21, user call): after the
+    master update we walk every VIEWED / BACKFILL snapshot for this
+    timeline's lineage across this client's ACTIVE subs and patch ONLY
+    the `display_order` int inside each snapshot's JSONB
+    `content.practices[*]`. Everything else — content, elements,
+    relations, CQs, brand lock, per-practice image — stays byte-identical.
+    PURCHASE_ACK / PURCHASE_ORDER snapshots are SKIPPED (sacrosanct —
+    farmer's financial commitment, same rule as `timeline_force_push`).
+    No `force_pushed_at` stamp — the PWA's "Recently updated" banner is
+    reserved for safety-critical content changes (brand recall, dosage
+    fix); order is not content.
 
     AND / OR relations are untouched: `relation_id` + `relation_role`
     are not read or written here. The PWA bundles group members at
@@ -3045,6 +3054,10 @@ async def reorder_practices(
     FastAPI matches declaration order, and the literal 'reorder' path
     would otherwise be captured as `practice_id` (user-hit bug on the
     Timeline sibling, 2026-12-11 PM)."""
+    from app.modules.subscriptions.models import Subscription, SubscriptionStatus
+    from app.modules.subscriptions.snapshot_models import LockedTimelineSnapshot
+    from sqlalchemy.orm.attributes import flag_modified
+
     await _assert_can_edit_client_advisory(db, current_user.id, client_id)
     rows = (await db.execute(
         select(Practice).where(Practice.timeline_id == timeline_id)
@@ -3055,6 +3068,50 @@ async def reorder_practices(
         if p is None:
             continue
         p.display_order = idx + 1
+    await db.flush()
+
+    # Order-only snapshot propagation. Match by lineage_id (not by
+    # timeline_id) so snapshots survive Republish's Timeline clone.
+    # Scope to THIS client's subs via Subscription → Package join; same
+    # defensive pattern as `timeline_force_push`.
+    tl = (await db.execute(
+        select(Timeline).where(Timeline.id == timeline_id)
+    )).scalars().first()
+    if tl is not None and rows:
+        new_order_by_id = {p.id: p.display_order for p in rows}
+        snaps = (await db.execute(
+            select(LockedTimelineSnapshot).join(
+                Subscription,
+                Subscription.id == LockedTimelineSnapshot.subscription_id,
+            ).join(
+                Package, Package.id == Subscription.package_id,
+            ).where(
+                Subscription.client_id == client_id,
+                Subscription.status == SubscriptionStatus.ACTIVE,
+                LockedTimelineSnapshot.lineage_id == tl.lineage_id,
+                LockedTimelineSnapshot.lock_trigger.in_(
+                    _OVERRIDABLE_LOCK_TRIGGERS,
+                ),
+            )
+        )).scalars().all()
+        for snap in snaps:
+            content = snap.content or {}
+            snap_practices = content.get("practices") or []
+            dirty = False
+            for entry in snap_practices:
+                pid = entry.get("id")
+                new_order = new_order_by_id.get(pid)
+                if new_order is None:
+                    continue  # practice was deleted post-snapshot; leave
+                if entry.get("display_order") != new_order:
+                    entry["display_order"] = new_order
+                    dirty = True
+            if dirty:
+                # JSONB + mutable dict needs explicit dirty-flag so SA
+                # issues the UPDATE. Without this, in-place edits on
+                # `snap.content` are invisible to the session.
+                flag_modified(snap, "content")
+
     await db.commit()
     for p in rows:
         await db.refresh(p)
