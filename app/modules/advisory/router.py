@@ -3070,15 +3070,22 @@ async def reorder_practices(
         p.display_order = idx + 1
     await db.flush()
 
-    # Order-only snapshot propagation. Match by lineage_id (not by
-    # timeline_id) so snapshots survive Republish's Timeline clone.
+    # Order-only snapshot propagation. Match on Timeline + Practice
+    # LINEAGE, not primary key, because Republish clones both rows with
+    # new ids — snapshots baked against v2 carry v2's Practice ids, not
+    # v4's. Map chain per snapshot entry:
+    #   snap.content.practices[i].id  →  Practice row  →  lineage_id
+    # then look up the current master Practice with the same lineage in
+    # THIS timeline to get the new display_order. Lineage is stable per
+    # project_subscriptions_dont_snapshot_signature_2026_11_03.md +
+    # advisory/models.py:479 ("Practice MUST pass lineage_id=…").
     # Scope to THIS client's subs via Subscription → Package join; same
     # defensive pattern as `timeline_force_push`.
     tl = (await db.execute(
         select(Timeline).where(Timeline.id == timeline_id)
     )).scalars().first()
     if tl is not None and rows:
-        new_order_by_id = {p.id: p.display_order for p in rows}
+        new_order_by_lineage = {p.lineage_id: p.display_order for p in rows}
         snaps = (await db.execute(
             select(LockedTimelineSnapshot).join(
                 Subscription,
@@ -3094,15 +3101,36 @@ async def reorder_practices(
                 ),
             )
         )).scalars().all()
+        # Bulk-resolve snapshot-practice-id → lineage_id via a single
+        # IN-query on Practice. Snapshot practice ids point at historical
+        # Practice rows that still exist (they're the per-republish
+        # clones — advisory never deletes them, only marks their timeline
+        # INACTIVE).
+        snap_practice_ids: set[str] = set()
+        for snap in snaps:
+            for entry in (snap.content or {}).get("practices") or []:
+                pid = entry.get("id")
+                if pid:
+                    snap_practice_ids.add(pid)
+        lineage_by_pid: dict[str, str] = {}
+        if snap_practice_ids:
+            pr_rows = (await db.execute(
+                select(Practice.id, Practice.lineage_id)
+                .where(Practice.id.in_(snap_practice_ids))
+            )).all()
+            lineage_by_pid = {pid: lineage for pid, lineage in pr_rows}
         for snap in snaps:
             content = snap.content or {}
             snap_practices = content.get("practices") or []
             dirty = False
             for entry in snap_practices:
-                pid = entry.get("id")
-                new_order = new_order_by_id.get(pid)
+                entry_id = entry.get("id")
+                lineage = lineage_by_pid.get(entry_id)
+                if lineage is None:
+                    continue  # practice row vanished; skip
+                new_order = new_order_by_lineage.get(lineage)
                 if new_order is None:
-                    continue  # practice was deleted post-snapshot; leave
+                    continue  # no current master practice with this lineage
                 if entry.get("display_order") != new_order:
                     entry["display_order"] = new_order
                     dirty = True
