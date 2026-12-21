@@ -235,17 +235,28 @@ def _call_claude(
 ) -> tuple[dict, int, int]:
     """Blocking Anthropic call. Returns (parsed_json, input_tokens, output_tokens).
 
-    Raises on API error or JSON parse failure. Uses 8192 max_tokens —
-    a Crop Story with ~6 stages × ~8 practices should fit comfortably;
-    extremely large library inputs may need bumping."""
+    Raises on API error, truncated response, or JSON parse failure.
+    2026-12-21: bumped max_tokens 8192 → 16384 after first prod run hit
+    the cap mid-string (6 critical problems + full Tomato library).
+    If a run still hits max_tokens the curator has to reduce inputs
+    (fewer critical problems) — surfaced as a clear error, not a
+    cryptic JSON parse failure."""
     import anthropic
     client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
     response = client.messages.create(
         model=model,
-        max_tokens=8192,
+        max_tokens=16384,
         system=system_prompt,
         messages=[{"role": "user", "content": user_prompt}],
     )
+    stop_reason = getattr(response, "stop_reason", None)
+    if stop_reason == "max_tokens":
+        raise ValueError(
+            "claude_output_truncated: Response hit the max_tokens cap "
+            "(16384). Reduce the Critical Problems list or split the "
+            "generation; the model couldn't finish the JSON."
+        )
+
     # Collect concatenated text parts.
     text_parts = [
         getattr(block, "text", "") for block in response.content
@@ -262,10 +273,13 @@ def _call_claude(
         parsed = json.loads(raw)
     except json.JSONDecodeError as e:
         logger.error(
-            "crop_story: claude returned invalid JSON (first 500 chars): %s",
-            raw[:500],
+            "crop_story: claude returned invalid JSON (stop_reason=%s, "
+            "first 500 chars): %s",
+            stop_reason, raw[:500],
         )
-        raise ValueError(f"claude_invalid_json: {e}") from e
+        raise ValueError(
+            f"claude_invalid_json: {e} (stop_reason={stop_reason})"
+        ) from e
     usage = getattr(response, "usage", None)
     input_tokens = getattr(usage, "input_tokens", 0) if usage else 0
     output_tokens = getattr(usage, "output_tokens", 0) if usage else 0
