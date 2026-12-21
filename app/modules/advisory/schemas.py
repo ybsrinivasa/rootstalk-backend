@@ -221,6 +221,31 @@ class TimelineReorderIn(BaseModel):
     timeline_ids: list[str]
 
 
+class PracticeReorderIn(BaseModel):
+    """Batch reorder for practices within a timeline. Client sends the
+    full ordered list of practice ids for the timeline; server persists
+    display_order = index + 1. Mirrors TimelineReorderIn.
+
+    AND / OR groupings are untouched — `relation_id` + `relation_role`
+    stay as-is, and the PWA's `groupTimelinePractices` collapses group
+    members at min(display_order) of its members. So free reorder in the
+    portal still produces a sensible bundled render on the farmer side.
+    """
+    practice_ids: list[str]
+
+
+class PracticeOrderOut(BaseModel):
+    """Thin reorder response — the full Practice payload (with elements
+    + resolved labels) is heavy, and the frontend already holds it.
+    Callers patch `display_order` back onto their local records by id
+    and re-sort."""
+    id: str
+    display_order: int
+
+    class Config:
+        from_attributes = True
+
+
 class TimelineOut(BaseModel):
     id: str
     package_id: str

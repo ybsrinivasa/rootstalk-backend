@@ -25,6 +25,7 @@ from app.modules.advisory.schemas import (
     PackageVariableSet,
     TimelineCreate, TimelineUpdate, TimelineOut, TimelineReorderIn,
     PracticeCreate, PracticeOut, PracticeWithElementsOut,
+    PracticeReorderIn, PracticeOrderOut,
     RelationCreate, ConditionalQuestionCreate, PracticeConditionalCreate, CQReplace,
     PGRecommendationCreate, PGRecommendationOut, PGRecommendationUpdate,
     PGTimelineCreate, PGTimelineOut, PGTimelineUpdate, PGPracticeCreate,
@@ -3009,6 +3010,56 @@ async def list_practices(
     return await _attach_elements_with_labels(
         db, practices, client_id=client_id,
     )
+
+
+@router.put(
+    "/client/{client_id}/timelines/{timeline_id}/practices/reorder",
+    response_model=list[PracticeOrderOut],
+)
+async def reorder_practices(
+    client_id: str, timeline_id: str,
+    body: PracticeReorderIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Drag-and-drop reorder for practices within a timeline (2026-12-21).
+
+    Mirrors `reorder_timelines` (2026-12-11). The portal sends the full
+    ordered list of practice ids for the timeline; server persists
+    display_order = index + 1 in one commit. Snapshot-based advisories
+    (LockedTimelineSnapshot) are intentionally NOT rewritten — live
+    subscribers keep their existing order until Republish, matching
+    every other Package Library-propagated change.
+
+    AND / OR relations are untouched: `relation_id` + `relation_role`
+    are not read or written here. The PWA bundles group members at
+    `min(display_order)` of the group (`groupTimelinePractices` in
+    rootstalk-pwa/app/advisory/[subscriptionId]/page.tsx:771), so free
+    reorder in the portal still produces a coherent bundled render for
+    the farmer.
+
+    Unknown ids or ids that don't belong to this timeline are silently
+    skipped — same stale-client-safe behaviour as reorder_timelines.
+
+    MUST be registered before PUT `/practices/{practice_id}` below —
+    FastAPI matches declaration order, and the literal 'reorder' path
+    would otherwise be captured as `practice_id` (user-hit bug on the
+    Timeline sibling, 2026-12-11 PM)."""
+    await _assert_can_edit_client_advisory(db, current_user.id, client_id)
+    rows = (await db.execute(
+        select(Practice).where(Practice.timeline_id == timeline_id)
+    )).scalars().all()
+    by_id = {p.id: p for p in rows}
+    for idx, pid in enumerate(body.practice_ids):
+        p = by_id.get(pid)
+        if p is None:
+            continue
+        p.display_order = idx + 1
+    await db.commit()
+    for p in rows:
+        await db.refresh(p)
+    rows.sort(key=lambda p: p.display_order)
+    return rows
 
 
 @router.post("/client/{client_id}/timelines/{timeline_id}/practices", response_model=PracticeOut, status_code=201)
