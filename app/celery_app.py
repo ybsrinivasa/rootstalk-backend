@@ -26,6 +26,7 @@ import app.modules.translations.models  # noqa: F401
 import app.modules.qr.models  # noqa: F401
 import app.modules.coaching.models  # noqa: F401
 import app.modules.credit.models  # noqa: F401
+import app.modules.crop_story.models  # noqa: F401
 
 celery_app = Celery(
     "rootstalk",
@@ -57,6 +58,7 @@ celery_app = Celery(
         "app.tasks.campaign_schedule",
         "app.tasks.touchpoint_firing",
         "app.tasks.touchpoint_dispatch",
+        "app.tasks.crop_story",
     ],
 )
 
