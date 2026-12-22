@@ -92,11 +92,50 @@ async def _delete_ended_workspaces(db) -> tuple[int, int]:
             )
         )).scalars().all()
 
-        # 2. Delete the workspace Client — FK CASCADE wipes downstream.
-        # ClientPromoter.client_id FK has no CASCADE, so we have to
-        # delete those rows explicitly first — otherwise the Client
-        # DELETE fails on FK violation. 2026-12-16 addition.
+        # 2. Delete workspace-tagged rows. The ship docstring assumed
+        # all client_id FKs CASCADE but most are NO ACTION — so the
+        # Client DELETE would otherwise fail on the first table that
+        # has a row. 2026-12-22: audit of pg_constraint on staging
+        # found 30+ NO-ACTION FKs into clients; walk the ones that
+        # internal-training walkthroughs can plausibly populate and
+        # delete explicitly before the Client row. Cascading children
+        # of each (e.g. LockedTimelineSnapshot via subscription_id)
+        # wipe themselves via their OWN cascading FKs.
         workspace_id = session.workspace_client_id
+        from sqlalchemy import text as _sql_text
+        # Order matters only across directly-chained parent/child
+        # tables (e.g. subscriptions before payment_pools). Most of
+        # these are peers; safe in any order among peers.
+        wipe_sql = [
+            "DELETE FROM subscriptions WHERE client_id = :cid",
+            "DELETE FROM subscription_pools WHERE client_id = :cid",
+            "DELETE FROM orders WHERE client_id = :cid",
+            "DELETE FROM queries WHERE client_id = :cid",
+            "DELETE FROM triggered_cha_entries WHERE client_id = :cid",
+            "DELETE FROM pg_recommendations WHERE client_id = :cid",
+            "DELETE FROM sp_recommendations WHERE client_id = :cid",
+            "DELETE FROM standard_responses WHERE client_id = :cid",
+            "DELETE FROM packages WHERE client_id = :cid",
+            "DELETE FROM parameters WHERE client_id = :cid",
+            "DELETE FROM variables WHERE client_id = :cid",
+            "DELETE FROM cm_client_assignments WHERE client_id = :cid",
+            "DELETE FROM crop_expert_assignments WHERE client_id = :cid",
+            "DELETE FROM client_user_privileges WHERE client_id = :cid",
+            "DELETE FROM client_users WHERE client_id = :cid",
+            "DELETE FROM client_crops WHERE client_id = :cid",
+            "DELETE FROM client_locations WHERE client_id = :cid",
+            "DELETE FROM client_organisation_types WHERE client_id = :cid",
+            "DELETE FROM client_farm_pundits WHERE client_id = :cid",
+            "DELETE FROM pundit_invitations WHERE client_id = :cid",
+            "DELETE FROM seed_orders_full WHERE client_id = :cid",
+            "DELETE FROM seed_varieties WHERE client_id = :cid",
+            "DELETE FROM product_qr_codes WHERE client_id = :cid",
+            "DELETE FROM rm_cases WHERE client_id = :cid",
+            "DELETE FROM manufacturer_brand_portfolios WHERE client_id = :cid",
+            "DELETE FROM dealer_relationships WHERE manufacturer_client_id = :cid",
+        ]
+        for stmt in wipe_sql:
+            await db.execute(_sql_text(stmt), {"cid": workspace_id})
         await db.execute(
             delete(ClientPromoter).where(ClientPromoter.client_id == workspace_id)
         )
