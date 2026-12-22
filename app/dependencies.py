@@ -187,8 +187,14 @@ async def get_current_user(
         .limit(1)
     )).scalar_one_or_none()
     if _in_active is None:
-        _last_ended = (await db.execute(
-            select(_TS)
+        # Fetch both the Session AND the TrainingStudent so we can
+        # distinguish synthetic +913xxx trainees (is_existing_user=
+        # false) from real-user trainees (is_existing_user=true).
+        # Design per ship memo 2026-12-17: real users can re-OTP
+        # after session end and resume production access; synthetic
+        # trainees have NO production life and must stay locked out.
+        _last_ended_row = (await db.execute(
+            select(_TS, _TStu.is_existing_user)
             .join(_TStu, _TStu.training_session_id == _TS.id)
             .where(
                 _TStu.user_id == user.id,
@@ -196,30 +202,49 @@ async def get_current_user(
             )
             .order_by(_TS.ends_at.desc())
             .limit(1)
-        )).scalar_one_or_none()
-        if _last_ended is not None and _last_ended.ends_at is not None:
-            from datetime import datetime as _dt, timezone as _tz
-            _iat_raw = payload.get("iat")
-            if _iat_raw is None:
-                _token_iat = None
-            elif isinstance(_iat_raw, (int, float)):
-                _token_iat = _dt.fromtimestamp(_iat_raw, tz=_tz.utc)
-            else:
-                _token_iat = _iat_raw
-            ends_at = _last_ended.ends_at
-            if ends_at.tzinfo is None:
-                ends_at = ends_at.replace(tzinfo=_tz.utc)
-            if _token_iat is None or _token_iat < ends_at:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail={
-                        "code": "training_session_ended",
-                        "message": (
-                            "Your training session has ended. Please sign "
-                            "in again."
-                        ),
-                    },
-                )
+        )).first()
+        if _last_ended_row is not None:
+            _last_ended, _is_existing_user = _last_ended_row
+            if _last_ended.ends_at is not None:
+                from datetime import datetime as _dt, timezone as _tz
+                # 2026-12-22 — synthetic trainee hard-gate (YB-reported
+                # bug: Sriram +913999294241 re-OTP'd at 2026-12-18
+                # 15:58 while session was stuck ACTIVE due to broken
+                # sweep → new token.iat > session.ends_at → old iat-
+                # based gate let him through forever. Synthetic
+                # trainees get 401 regardless of iat).
+                if not _is_existing_user:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail={
+                            "code": "training_session_ended",
+                            "message": (
+                                "Your training session has ended. "
+                                "Please sign in again."
+                            ),
+                        },
+                    )
+                _iat_raw = payload.get("iat")
+                if _iat_raw is None:
+                    _token_iat = None
+                elif isinstance(_iat_raw, (int, float)):
+                    _token_iat = _dt.fromtimestamp(_iat_raw, tz=_tz.utc)
+                else:
+                    _token_iat = _iat_raw
+                ends_at = _last_ended.ends_at
+                if ends_at.tzinfo is None:
+                    ends_at = ends_at.replace(tzinfo=_tz.utc)
+                if _token_iat is None or _token_iat < ends_at:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail={
+                            "code": "training_session_ended",
+                            "message": (
+                                "Your training session has ended. "
+                                "Please sign in again."
+                            ),
+                        },
+                    )
 
     return user
 
