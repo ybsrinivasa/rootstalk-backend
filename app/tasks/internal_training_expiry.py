@@ -106,12 +106,84 @@ async def _delete_ended_workspaces(db) -> tuple[int, int]:
         workspace_id = session.workspace_client_id
         from sqlalchemy import text as _sql_text
 
-        # (a) Sub-children — anything referencing workspace subs' ids.
-        #     Subquery avoids needing to pre-load the sub-id list.
-        sub_filter = (
-            "subscription_id IN "
+        # (a0) Grandchildren — delete deepest first so parent-child
+        # NO-ACTION FKs don't block mid-wipe. Prod audit 2026-12-22
+        # found 33+ non-cascading FKs across these chains. Patterns:
+        #   queries → query_media / query_remarks / query_responses
+        #   orders → order_items → qr_scans / missing_brand_reports
+        #   orders → batch_payments / packing_lists
+        #   seed_orders → packing_lists / qr_scans (via seed_orders_full)
+        #   packages → timelines → practices / relations / cond_qs / order_items
+        #   parameters / variables → *_translations / package_variables
+        workspace_subs_subq = (
             "(SELECT id FROM subscriptions WHERE client_id = :cid)"
         )
+        workspace_orders_subq = (
+            "(SELECT id FROM orders WHERE client_id = :cid "
+            f"OR subscription_id IN {workspace_subs_subq})"
+        )
+        workspace_order_items_subq = (
+            f"(SELECT id FROM order_items WHERE order_id IN {workspace_orders_subq})"
+        )
+        workspace_queries_subq = (
+            f"(SELECT id FROM queries WHERE subscription_id IN {workspace_subs_subq})"
+        )
+        workspace_packages_subq = (
+            "(SELECT id FROM packages WHERE client_id = :cid)"
+        )
+        workspace_timelines_subq = (
+            f"(SELECT id FROM timelines WHERE package_id IN {workspace_packages_subq})"
+        )
+        workspace_seed_orders_full_subq = (
+            "(SELECT id FROM seed_orders_full WHERE subscription_id IN "
+            f"{workspace_subs_subq})"
+        )
+        workspace_seed_orders_subq = (
+            "(SELECT id FROM seed_orders WHERE subscription_id IN "
+            f"{workspace_subs_subq})"
+        )
+        workspace_parameters_subq = (
+            "(SELECT id FROM parameters WHERE client_id = :cid)"
+        )
+        workspace_variables_subq = (
+            "(SELECT id FROM variables WHERE client_id = :cid)"
+        )
+
+        grandchild_wipe = [
+            # queries children
+            f"DELETE FROM query_media WHERE query_id IN {workspace_queries_subq}",
+            f"DELETE FROM query_remarks WHERE query_id IN {workspace_queries_subq}",
+            f"DELETE FROM query_responses WHERE query_id IN {workspace_queries_subq}",
+            # order_items children
+            f"DELETE FROM qr_scans WHERE order_item_id IN {workspace_order_items_subq}",
+            f"DELETE FROM missing_brand_reports WHERE order_item_id IN {workspace_order_items_subq}",
+            # order children (batch_payments + packing_lists)
+            f"DELETE FROM batch_payments WHERE order_id IN {workspace_orders_subq}",
+            f"DELETE FROM packing_lists WHERE order_id IN {workspace_orders_subq}",
+            f"DELETE FROM packing_lists WHERE seed_order_id IN {workspace_seed_orders_subq}",
+            # seed_orders_full → qr_scans (via fk_qr_scans_seed_order_id)
+            f"DELETE FROM qr_scans WHERE seed_order_id IN {workspace_seed_orders_full_subq}",
+            # timeline descendants
+            f"DELETE FROM practices WHERE timeline_id IN {workspace_timelines_subq}",
+            f"DELETE FROM relations WHERE timeline_id IN {workspace_timelines_subq}",
+            f"DELETE FROM conditional_questions WHERE timeline_id IN {workspace_timelines_subq}",
+            f"DELETE FROM order_items WHERE timeline_id IN {workspace_timelines_subq}",
+            # package descendants
+            f"DELETE FROM package_variables WHERE package_id IN {workspace_packages_subq}",
+            f"DELETE FROM package_variables WHERE parameter_id IN {workspace_parameters_subq}",
+            f"DELETE FROM package_variables WHERE variable_id IN {workspace_variables_subq}",
+            f"DELETE FROM package_authors WHERE package_id IN {workspace_packages_subq}",
+            f"DELETE FROM package_locations WHERE package_id IN {workspace_packages_subq}",
+            f"DELETE FROM variety_pop_assignments WHERE package_id IN {workspace_packages_subq}",
+            # parameter / variable translations
+            f"DELETE FROM parameter_translations WHERE parameter_id IN {workspace_parameters_subq}",
+            f"DELETE FROM variable_translations WHERE variable_id IN {workspace_variables_subq}",
+        ]
+        for stmt in grandchild_wipe:
+            await db.execute(_sql_text(stmt), {"cid": workspace_id})
+
+        # (a) Sub-children — now safe to delete, grandchildren are gone.
+        sub_filter = f"subscription_id IN {workspace_subs_subq}"
         sub_children = [
             "practice_acknowledgements", "conditional_answers",
             "diagnosis_sessions", "farm_pundit_preferences",
@@ -127,14 +199,12 @@ async def _delete_ended_workspaces(db) -> tuple[int, int]:
                 {"cid": workspace_id},
             )
 
-        # (b) Order-children — order_items via workspace orders.
-        order_filter = (
-            "order_id IN "
-            "(SELECT id FROM orders WHERE client_id = :cid)"
-        )
+        # (b) Remaining order_items (if any orders have no subscription_id
+        # linkage but direct client_id).
         await db.execute(
-            _sql_text(f"DELETE FROM order_items WHERE {order_filter}"),
-            {"cid": workspace_id},
+            _sql_text(
+                f"DELETE FROM order_items WHERE order_id IN {workspace_orders_subq}"
+            ), {"cid": workspace_id},
         )
 
         # (c) + (d) Parent rows directly tagged to client.
