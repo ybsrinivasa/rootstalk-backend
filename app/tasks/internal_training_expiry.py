@@ -92,50 +92,127 @@ async def _delete_ended_workspaces(db) -> tuple[int, int]:
             )
         )).scalars().all()
 
-        # 2. Delete workspace-tagged rows. The ship docstring assumed
-        # all client_id FKs CASCADE but most are NO ACTION — so the
-        # Client DELETE would otherwise fail on the first table that
-        # has a row. 2026-12-22: audit of pg_constraint on staging
-        # found 30+ NO-ACTION FKs into clients; walk the ones that
-        # internal-training walkthroughs can plausibly populate and
-        # delete explicitly before the Client row. Cascading children
-        # of each (e.g. LockedTimelineSnapshot via subscription_id)
-        # wipe themselves via their OWN cascading FKs.
+        # 2. Multi-layer explicit wipe. The ship docstring assumed
+        # CASCADE but pg_constraint audit on staging 2026-12-22 found
+        # 30+ NO-ACTION FKs into clients AND 20+ more NO-ACTION FKs
+        # into subscriptions. Walk bottom-up:
+        #   (a) sub-children (practice_ack, queries, orders, etc.)
+        #   (b) order-children
+        #   (c) package-children
+        #   (d) parent rows (subscriptions, orders, packages)
+        #   (e) client-level peers (parameters, client_crops, etc.)
+        #   (f) ClientPromoter + Client
+        # All idempotent; peers delete in any order among themselves.
         workspace_id = session.workspace_client_id
         from sqlalchemy import text as _sql_text
-        # Order matters only across directly-chained parent/child
-        # tables (e.g. subscriptions before payment_pools). Most of
-        # these are peers; safe in any order among peers.
-        wipe_sql = [
-            "DELETE FROM subscriptions WHERE client_id = :cid",
-            "DELETE FROM subscription_pools WHERE client_id = :cid",
-            "DELETE FROM orders WHERE client_id = :cid",
-            "DELETE FROM queries WHERE client_id = :cid",
-            "DELETE FROM triggered_cha_entries WHERE client_id = :cid",
-            "DELETE FROM pg_recommendations WHERE client_id = :cid",
-            "DELETE FROM sp_recommendations WHERE client_id = :cid",
-            "DELETE FROM standard_responses WHERE client_id = :cid",
-            "DELETE FROM packages WHERE client_id = :cid",
-            "DELETE FROM parameters WHERE client_id = :cid",
-            "DELETE FROM variables WHERE client_id = :cid",
-            "DELETE FROM cm_client_assignments WHERE client_id = :cid",
-            "DELETE FROM crop_expert_assignments WHERE client_id = :cid",
-            "DELETE FROM client_user_privileges WHERE client_id = :cid",
-            "DELETE FROM client_users WHERE client_id = :cid",
-            "DELETE FROM client_crops WHERE client_id = :cid",
-            "DELETE FROM client_locations WHERE client_id = :cid",
-            "DELETE FROM client_organisation_types WHERE client_id = :cid",
-            "DELETE FROM client_farm_pundits WHERE client_id = :cid",
-            "DELETE FROM pundit_invitations WHERE client_id = :cid",
-            "DELETE FROM seed_orders_full WHERE client_id = :cid",
-            "DELETE FROM seed_varieties WHERE client_id = :cid",
-            "DELETE FROM product_qr_codes WHERE client_id = :cid",
-            "DELETE FROM rm_cases WHERE client_id = :cid",
-            "DELETE FROM manufacturer_brand_portfolios WHERE client_id = :cid",
-            "DELETE FROM dealer_relationships WHERE manufacturer_client_id = :cid",
+
+        # (a) Sub-children — anything referencing workspace subs' ids.
+        #     Subquery avoids needing to pre-load the sub-id list.
+        sub_filter = (
+            "subscription_id IN "
+            "(SELECT id FROM subscriptions WHERE client_id = :cid)"
+        )
+        sub_children = [
+            "practice_acknowledgements", "conditional_answers",
+            "diagnosis_sessions", "farm_pundit_preferences",
+            "seed_orders_full", "seed_orders", "queries",
+            "triggered_cha_entries", "alerts", "alert_recipients",
+            "promoter_assignments", "subscription_waitlist",
+            "subscription_payment_requests",
+            "farmer_subscriptions_history",
         ]
-        for stmt in wipe_sql:
-            await db.execute(_sql_text(stmt), {"cid": workspace_id})
+        for tbl in sub_children:
+            await db.execute(
+                _sql_text(f"DELETE FROM {tbl} WHERE {sub_filter}"),
+                {"cid": workspace_id},
+            )
+
+        # (b) Order-children — order_items via workspace orders.
+        order_filter = (
+            "order_id IN "
+            "(SELECT id FROM orders WHERE client_id = :cid)"
+        )
+        await db.execute(
+            _sql_text(f"DELETE FROM order_items WHERE {order_filter}"),
+            {"cid": workspace_id},
+        )
+
+        # (c) + (d) Parent rows directly tagged to client.
+        client_tagged = [
+            "orders",              # must precede subscriptions? no, both use client_id
+            "subscriptions",       # now child-free
+            "subscription_pools",
+            "triggered_cha_entries",
+            "queries",
+            "pg_recommendations",
+            "sp_recommendations",
+            "standard_responses",
+            "package_authors",
+            "package_locations",
+            "package_variables",
+            "variety_pop_assignments",
+            # timelines → package; delete timelines before packages
+            "timelines",
+            "packages",
+            "parameters",
+            "variables",
+            "cm_client_assignments",
+            "crop_expert_assignments",
+            "client_user_privileges",
+            "client_users",
+            "client_crops",
+            "client_locations",
+            "client_organisation_types",
+            "client_farm_pundits",
+            "pundit_invitations",
+            "seed_varieties",
+            "product_qr_codes",
+            "rm_cases",
+            "manufacturer_brand_portfolios",
+        ]
+        # Wrap each DELETE in the appropriate column predicate. Most
+        # use client_id but a few use variants (handled inline).
+        for tbl in client_tagged:
+            if tbl == "timelines":
+                # Timelines are scoped via packages; delete those
+                # whose package belongs to the workspace client.
+                await db.execute(
+                    _sql_text(
+                        "DELETE FROM timelines WHERE package_id IN "
+                        "(SELECT id FROM packages WHERE client_id = :cid)"
+                    ), {"cid": workspace_id},
+                )
+                continue
+            if tbl in {"package_authors", "package_locations", "package_variables"}:
+                await db.execute(
+                    _sql_text(
+                        f"DELETE FROM {tbl} WHERE package_id IN "
+                        "(SELECT id FROM packages WHERE client_id = :cid)"
+                    ), {"cid": workspace_id},
+                )
+                continue
+            if tbl == "variety_pop_assignments":
+                await db.execute(
+                    _sql_text(
+                        f"DELETE FROM {tbl} WHERE package_id IN "
+                        "(SELECT id FROM packages WHERE client_id = :cid)"
+                    ), {"cid": workspace_id},
+                )
+                continue
+            await db.execute(
+                _sql_text(f"DELETE FROM {tbl} WHERE client_id = :cid"),
+                {"cid": workspace_id},
+            )
+
+        # dealer_relationships uses manufacturer_client_id column.
+        await db.execute(
+            _sql_text(
+                "DELETE FROM dealer_relationships "
+                "WHERE manufacturer_client_id = :cid"
+            ), {"cid": workspace_id},
+        )
+
+        # (f) Finally ClientPromoter + Client.
         await db.execute(
             delete(ClientPromoter).where(ClientPromoter.client_id == workspace_id)
         )
