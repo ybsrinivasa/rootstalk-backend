@@ -7,8 +7,9 @@ doesn't trip over infra plumbing.
 """
 import uuid
 from datetime import datetime, timezone
+from typing import Optional
 
-from sqlalchemy import DateTime, String
+from sqlalchemy import BigInteger, DateTime, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -20,6 +21,50 @@ def _utcnow() -> datetime:
 
 def _new_uuid() -> str:
     return str(uuid.uuid4())
+
+
+class BackupHealthRun(Base):
+    """Append-only log of backup-cron attempts. Shell script on prod
+    inserts a STARTED row at launch, UPDATEs it to SUCCESS / FAILED at
+    completion. A Celery beat task (`app/tasks/backup_health_monitor`)
+    runs 30 min after the backup window, reads the latest row per
+    `source`, and alerts (FCM + email) if:
+      - no row exists for > 25 h (backup didn't run), OR
+      - latest row is status='STARTED' and > 30 min old (script died), OR
+      - latest row is status='FAILED', OR
+      - latest row is status='SUCCESS' but completed_at < now - 25 h
+        (stale — cron misfired yesterday and today's run hasn't landed).
+
+    Multiple independent backup pipelines can co-exist via distinct
+    `source` values (e.g. `prod_pg_dump_daily`, `s3_assets_weekly`, …).
+    """
+    __tablename__ = "backup_health_runs"
+    __table_args__ = (
+        Index("ix_backup_health_source_started", "source", "started_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    source: Mapped[str] = mapped_column(String(50), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False,
+    )
+    completed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True,
+    )
+    # STARTED | SUCCESS | FAILED. Plain string (not PG enum) so we can
+    # add states without an ALTER TYPE.
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    file_name: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    file_size_bytes: Mapped[Optional[int]] = mapped_column(
+        BigInteger, nullable=True,
+    )
+    duration_seconds: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True,
+    )
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False,
+    )
 
 
 class OperationalAlertLog(Base):

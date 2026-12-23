@@ -60,6 +60,7 @@ celery_app = Celery(
         "app.tasks.touchpoint_firing",
         "app.tasks.touchpoint_dispatch",
         "app.tasks.crop_story",
+        "app.tasks.backup_health_monitor",
     ],
 )
 
@@ -276,6 +277,16 @@ celery_app.conf.beat_schedule = {
     "internal-training-expiry-sweep": {
         "task": "app.tasks.internal_training_expiry.sweep_expired_training_sessions",
         "schedule": crontab(hour=21, minute=30),
+    },
+    # 2026-12-23 — Backup health monitor. Runs daily at 21:00 UTC
+    # (02:30 IST) — 30 min AFTER the 20:00 UTC (01:30 IST) prod
+    # pg_dump cron, giving the backup time to land + stamp its
+    # SUCCESS row. Alerts on missing / stuck / failed / stale rows
+    # via the same FCM + email fan-out used by the OTP monitor.
+    # See app/tasks/backup_health_monitor.py.
+    "backup-health-monitor": {
+        "task": "app.tasks.backup_health_monitor.check_backup_health",
+        "schedule": crontab(hour=21, minute=0),
     },
 }
 
