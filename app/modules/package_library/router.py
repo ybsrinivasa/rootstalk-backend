@@ -38,8 +38,10 @@ from app.modules.package_library.models import (
     PackageCategory, PackageCropPractice, PackagePracticeStatus,
 )
 from app.modules.package_library.schemas import (
-    CategoryCreateIn, CategoryNodeOut, CategoryPatchIn, CategoryTreeOut,
+    CategoryCreateIn, CategoryNodeOut, CategoryPatchIn,
+    CategoryReorderIn, CategoryTreeOut,
     ElementIn, ElementOut, PracticeCreateIn, PracticeOut, PracticePatchIn,
+    PracticeReorderIn,
 )
 # 2026-12-21 — Mandatory-field + cascade-rule enforcement. The CCA/SP/PG
 # Practice routes in advisory/router.py already call this validator;
@@ -327,6 +329,65 @@ async def create_category(
         created_at=node.created_at,
         updated_at=node.updated_at,
     )
+
+
+@router.put(
+    "/sa/package-categories/reorder",
+    response_model=list[CategoryNodeOut],
+)
+async def reorder_categories(
+    body: CategoryReorderIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Drag-and-drop sibling reorder for Package Library categories
+    (2026-12-23 YB). SA-only — taxonomy writes stay SA-scoped. Within-
+    parent only; reparenting is still unsupported (see CategoryPatchIn
+    docstring).
+
+    Body supplies the full ordered list of category ids for ONE parent
+    scope (`parent_id=None` for top-level). Persists `display_order =
+    index + 1` for each. Ids not actually belonging to that parent
+    (stale client / race with concurrent delete) are silently skipped.
+
+    MUST be registered before PATCH `/sa/package-categories/{category_id}`
+    — FastAPI matches declaration order, and the literal 'reorder' path
+    would otherwise be captured as `category_id` by the param route."""
+    _require_sa(current_user)
+    rows = (await db.execute(
+        select(PackageCategory).where(
+            PackageCategory.parent_id == body.parent_id
+        )
+    )).scalars().all()
+    by_id = {c.id: c for c in rows}
+    for idx, cid in enumerate(body.category_ids):
+        node = by_id.get(cid)
+        if node is None:
+            continue
+        node.display_order = idx + 1
+    await db.commit()
+    for c in rows:
+        await db.refresh(c)
+    rows.sort(key=lambda c: c.display_order)
+    # Direct-practice count for each (CategoryNodeOut needs it); keep
+    # children empty — the caller re-fetches the tree afterward anyway.
+    out: list[CategoryNodeOut] = []
+    for c in rows:
+        direct = (await db.execute(
+            select(func.count()).select_from(PackageCropPractice)
+            .where(PackageCropPractice.category_id == c.id)
+        )).scalar_one()
+        out.append(CategoryNodeOut(
+            id=c.id,
+            name=c.name,
+            parent_id=c.parent_id,
+            display_order=c.display_order,
+            practice_count=int(direct or 0),
+            children=[],
+            created_at=c.created_at,
+            updated_at=c.updated_at,
+        ))
+    return out
 
 
 @router.patch(
@@ -751,6 +812,60 @@ async def list_practices(
         PackageCropPractice.created_at,
     )
     rows = (await db.execute(q)).scalars().all()
+    name_by_id = await _resolve_cosh_names_for_practices(db, rows)
+    return [_practice_to_out(r, name_by_id=name_by_id) for r in rows]
+
+
+@router.put(
+    "/sa/package-practices/reorder",
+    response_model=list[PracticeOut],
+)
+async def reorder_practices(
+    body: PracticeReorderIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Drag-and-drop reorder for Package Library practices
+    (2026-12-23 YB). Handles both in-place reorder AND cross-category
+    drag: body supplies the destination category + full ordered id list
+    for that category; server sets `display_order = idx + 1` on each
+    AND rewrites `category_id` on any practice currently in a different
+    category (that's the cross-category move case).
+
+    Source-category practices that stay put are untouched — their
+    display_order gets a gap where the moved practice sat, but the
+    renderer sorts by display_order so gaps are invisible. No separate
+    source-side re-index needed.
+
+    SA + CM both allowed (same gate as practice CRUD). Unknown ids are
+    silently skipped; validates target category exists.
+
+    MUST be registered before GET/PATCH `/sa/package-practices/{id}`
+    below — FastAPI matches declaration order."""
+    _require_sa_or_cm(current_user)
+    dest = await db.get(PackageCategory, body.category_id)
+    if dest is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Destination category not found",
+        )
+    rows = (await db.execute(
+        select(PackageCropPractice).where(
+            PackageCropPractice.id.in_(body.practice_ids)
+        )
+    )).scalars().all()
+    by_id = {p.id: p for p in rows}
+    for idx, pid in enumerate(body.practice_ids):
+        p = by_id.get(pid)
+        if p is None:
+            continue
+        if p.category_id != body.category_id:
+            p.category_id = body.category_id
+        p.display_order = idx + 1
+    await db.commit()
+    for p in rows:
+        await db.refresh(p)
+    rows.sort(key=lambda p: p.display_order)
     name_by_id = await _resolve_cosh_names_for_practices(db, rows)
     return [_practice_to_out(r, name_by_id=name_by_id) for r in rows]
 

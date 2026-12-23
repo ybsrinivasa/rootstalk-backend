@@ -55,6 +55,33 @@ class CategoryTreeOut(BaseModel):
     categories: list[CategoryNodeOut]
 
 
+class CategoryReorderIn(BaseModel):
+    """Batch reorder for categories sharing a parent (2026-12-23). The
+    client sends the full ordered id list for one parent-scope; server
+    persists `display_order = index + 1` per row. `parent_id = None`
+    reorders top-level categories.
+
+    No reparenting — a category's parent_id is unchanged. Unknown ids
+    or ids that don't belong to the specified parent are silently
+    skipped (stale-client safe)."""
+    parent_id: Optional[str] = None
+    category_ids: list[str]
+
+
+class PracticeReorderIn(BaseModel):
+    """Batch reorder for Package Library practices in one destination
+    category (2026-12-23). Client sends the full ordered practice id
+    list for the destination category; server persists:
+      - `display_order = index + 1` for each practice in the body
+      - `category_id = destination` for any practice currently in a
+        different category (cross-category move).
+    Source-category practices NOT in the body are left as-is. Their
+    display_order gaps are harmless — list renders sort by display_order.
+    Unknown practice ids are silently skipped."""
+    category_id: str
+    practice_ids: list[str]
+
+
 # ── Practice schemas (Option A redo, 2026-12-10 PM) ──────────────────
 
 class ElementIn(BaseModel):
