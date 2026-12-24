@@ -125,9 +125,27 @@ def create_student_readonly_token(
 
 
 def decode_token(token: str) -> Optional[dict]:
+    """Verify a JWT. During a secret rotation, accepts BOTH the current
+    and the previous signing secret — any token issued before the
+    rotation stays valid until its natural expiry
+    (access_token_expire_minutes = 30 days). Encode path always uses the
+    current `secret_key`; drop `secret_key_old` from env after the TTL
+    has fully elapsed. See `feedback_jwt_dual_secret_rotation_*.md` (if
+    one exists) or the config.py comment on `secret_key_old`."""
     try:
-        return jwt.decode(token, settings.secret_key, algorithms=[settings.algorithm])
+        return jwt.decode(
+            token, settings.secret_key, algorithms=[settings.algorithm],
+        )
     except JWTError:
+        if settings.secret_key_old:
+            try:
+                return jwt.decode(
+                    token,
+                    settings.secret_key_old,
+                    algorithms=[settings.algorithm],
+                )
+            except JWTError:
+                return None
         return None
 
 

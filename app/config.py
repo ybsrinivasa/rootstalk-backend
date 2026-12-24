@@ -13,6 +13,14 @@ class Settings(BaseSettings):
 
     # Security
     secret_key: str
+    # 2026-12-24 — dual-secret rotation support. Set SECRET_KEY_OLD to
+    # the previous value when flipping SECRET_KEY to a new one; the
+    # decoder will try the new secret first and fall back to the old,
+    # so tokens issued before the rotation stay valid until their
+    # natural expiry (access_token_expire_minutes). After the token
+    # TTL has fully elapsed (30 days at current settings), clear this
+    # env var — the fallback is a no-op by then.
+    secret_key_old: str = ""
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 43200  # 30 days — reduces re-login friction for farmers
     refresh_token_expire_days: int = 7
