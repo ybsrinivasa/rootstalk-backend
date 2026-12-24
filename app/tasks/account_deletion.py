@@ -26,8 +26,9 @@ def anonymise_user_row(user: User) -> None:
     deleted — FK references across the system (Subscription, Order,
     Query, FarmerCallLog, PromoterAssignment, etc.) stay valid and
     just resolve to "Deleted User" in joins. Idempotent — running
-    on an already-anonymised row is a no-op (phone would already be
-    the scrambled form, name would already be "Deleted User").
+    on an already-anonymised row is safe (name stays "Deleted User";
+    phone stays as its scrambled form; the new fields below are
+    already None after the first run).
 
     2026-11-17 — Scrambled phone format shortened from
     `deleted_<16hex>` (24 chars) → `del_<10hex>` (14 chars) to fit
@@ -38,7 +39,20 @@ def anonymise_user_row(user: User) -> None:
     staging synchronous-anonymise path (grace=0) hit it on every
     delete. 40 bits of entropy from 10 hex chars = 1-in-a-trillion
     collision per million deleted users, plenty for anonymisation
-    purposes."""
+    purposes.
+
+    2026-12-24 — Expanded scrub list for DPDP alignment, in sync
+    with the newly-published website Privacy Policy (eywa.farm/
+    privacy) which commits to anonymising personally-identifying
+    information within 30 days. Added: fcm_token (persistent device
+    identifier — a deleted user's device must stop receiving pushes),
+    photo_url (farmer's face reference; S3 object deletion is a
+    separate follow-up — this just severs the identity link in the
+    DB), pin_code + state/district/sub_district cosh_ids (geo-PII,
+    consistent with the existing address/GPS scrub), password_hash
+    (residual auth data on legacy / portal-user rows), designation
+    + professional_profile (PII for Subject Expert users — farmers
+    unlikely to have populated but we scrub uniformly for safety)."""
     user.name = "Deleted User"
     user.phone = f"del_{secrets.token_hex(5)}"
     user.email = None
@@ -48,6 +62,16 @@ def anonymise_user_row(user: User) -> None:
     user.locality = None
     user.town = None
     user.current_session_id = None
+    # 2026-12-24 — added for DPDP alignment (see docstring above).
+    user.fcm_token = None
+    user.photo_url = None
+    user.pin_code = None
+    user.state_cosh_id = None
+    user.district_cosh_id = None
+    user.sub_district_cosh_id = None
+    user.password_hash = None
+    user.designation = None
+    user.professional_profile = None
 
 
 @celery_app.task(name="app.tasks.account_deletion.anonymise_deleted_users")
