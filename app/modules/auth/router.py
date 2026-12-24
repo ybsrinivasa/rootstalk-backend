@@ -12,7 +12,7 @@ from app.modules.auth.schemas import (
 from app.modules.auth.service import (
     create_phone_otp, verify_phone_otp, get_or_create_farmer,
     get_user_by_email, verify_password, hash_password, _build_token, get_user_by_id,
-    start_new_session,
+    start_new_session, PhoneOtpCooldownError,
 )
 from app.modules.auth.models import EmailOTP
 from app.modules.clients.service import _send_email
@@ -20,6 +20,7 @@ from app.modules.clients.models import Client, ClientUser, ClientStatus
 from app.modules.platform.models import User, StatusEnum, UserRole, RoleType
 from app.services.sms_service import send_otp_sms
 from app.dependencies import get_current_user
+from app.rate_limiter import limiter
 
 EMAIL_OTP_EXPIRY_MINUTES = 10
 
@@ -150,7 +151,12 @@ async def _check_client_user(db: AsyncSession, user: User, short_name: str) -> C
 # ── PWA: Phone OTP ─────────────────────────────────────────────────────────────
 
 @router.post("/request-otp")
-async def request_otp(request: PhoneOtpRequest, db: AsyncSession = Depends(get_db)):
+@limiter.limit("10/minute")  # per-IP; blocks rapid-fire flood from one source
+async def request_otp(
+    request: Request,
+    body: PhoneOtpRequest,
+    db: AsyncSession = Depends(get_db),
+):
     """Step 1: generate and send OTP to farmer's phone via Draft4SMS."""
     # Coaching Sandbox guard: refuse OTP send if this phone belongs to
     # a coaching student whose session isn't ACTIVE. Prevents students
@@ -160,9 +166,23 @@ async def request_otp(request: PhoneOtpRequest, db: AsyncSession = Depends(get_d
         guard_otp_request_for_coaching_phone,
         is_active_coaching_temp_phone,
     )
-    await guard_otp_request_for_coaching_phone(db, request.phone)
+    await guard_otp_request_for_coaching_phone(db, body.phone)
 
-    otp_code = await create_phone_otp(db, request.phone)
+    # 2026-12-24 — per-phone cooldown lives inside create_phone_otp
+    # (raises PhoneOtpCooldownError if the last OTP for this phone is
+    # younger than PHONE_OTP_MIN_INTERVAL_SECONDS). Maps to 429 with a
+    # friendly "wait N seconds" message so the PWA UX can show a timer.
+    try:
+        otp_code = await create_phone_otp(db, body.phone)
+    except PhoneOtpCooldownError as e:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "otp_cooldown",
+                "message": str(e),
+                "retry_after_seconds": e.remaining_seconds,
+            },
+        )
 
     # 2026-09-12 — Coaching temp-phone path (+913XXXXXXXXX for a
     # student in an ACTIVE session): skip SMS entirely (the +913
@@ -170,8 +190,8 @@ async def request_otp(request: PhoneOtpRequest, db: AsyncSession = Depends(get_d
     # in the response body so the PWA can auto-fill / display it
     # in-app. Prod-safe: the gate is precise (checks CoachingStudent
     # + session status), so no real user's OTP can leak.
-    if await is_active_coaching_temp_phone(db, request.phone):
-        logger.info(f"[COACHING TEMP] OTP for {request.phone}: {otp_code}")
+    if await is_active_coaching_temp_phone(db, body.phone):
+        logger.info(f"[COACHING TEMP] OTP for {body.phone}: {otp_code}")
         return {"detail": "OTP sent.", "dev_otp": otp_code, "coaching_temp": True}
 
     # 2026-12-16 — Internal Training (spec v0.3): same +913 spare-range
@@ -180,20 +200,20 @@ async def request_otp(request: PhoneOtpRequest, db: AsyncSession = Depends(get_d
     from app.modules.internal_training.service import (
         is_active_internal_training_temp_phone,
     )
-    if await is_active_internal_training_temp_phone(db, request.phone):
-        logger.info(f"[TRAINING TEMP] OTP for {request.phone}: {otp_code}")
+    if await is_active_internal_training_temp_phone(db, body.phone):
+        logger.info(f"[TRAINING TEMP] OTP for {body.phone}: {otp_code}")
         return {"detail": "OTP sent.", "dev_otp": otp_code, "training_temp": True}
 
-    if _surface_dev_otp_for_phone(request.phone):
-        logger.info(f"[DEV_OTP_SURFACED] OTP for {request.phone}: {otp_code}")
+    if _surface_dev_otp_for_phone(body.phone):
+        logger.info(f"[DEV_OTP_SURFACED] OTP for {body.phone}: {otp_code}")
         # Still attempt SMS if a gateway key is configured — useful
         # for testing real-phone delivery. Failure is non-fatal here
         # since the caller also gets dev_otp.
         if settings.draft_sms_key:
-            await send_otp_sms(request.phone, otp_code)
+            await send_otp_sms(body.phone, otp_code)
         return {"detail": "OTP sent.", "dev_otp": otp_code}
 
-    sent = await send_otp_sms(request.phone, otp_code)
+    sent = await send_otp_sms(body.phone, otp_code)
     if not sent:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -203,18 +223,23 @@ async def request_otp(request: PhoneOtpRequest, db: AsyncSession = Depends(get_d
 
 
 @router.post("/verify-otp", response_model=TokenResponse)
-async def verify_otp(request: PhoneOtpVerify, db: AsyncSession = Depends(get_db)):
+@limiter.limit("20/minute")  # per-IP; DB-side per-OTP wrong-attempt limit lives in verify_phone_otp
+async def verify_otp(
+    request: Request,
+    body: PhoneOtpVerify,
+    db: AsyncSession = Depends(get_db),
+):
     """Step 2: verify OTP and return JWT. Creates user if first login.
 
     If the account is within the 30-day grace period (deleted_at set),
     auto-restore it on login. Beyond that, get_user_by_phone hides the
     record and a fresh account is created.
     """
-    valid = await verify_phone_otp(db, request.phone, request.otp_code)
+    valid = await verify_phone_otp(db, body.phone, body.otp_code)
     if not valid:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired OTP")
 
-    user = await get_or_create_farmer(db, request.phone)
+    user = await get_or_create_farmer(db, body.phone)
     # Auto-restore if soft-deleted within grace window
     if user.deleted_at:
         user.deleted_at = None

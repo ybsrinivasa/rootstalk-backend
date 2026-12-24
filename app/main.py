@@ -96,6 +96,18 @@ app = FastAPI(
     description="Agricultural business infrastructure — RootsTalk backend API",
 )
 
+# 2026-12-24 — IP-based rate limiter wire-up for abuse-prone endpoints.
+# The Limiter instance lives in app/rate_limiter.py (separate module
+# to avoid circular imports — app/main.py already imports every router,
+# so routers can't import back from here). Each decorated route needs
+# `request: Request` in its signature (FastAPI auto-resolves).
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from app.rate_limiter import limiter
+
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins.split(","),

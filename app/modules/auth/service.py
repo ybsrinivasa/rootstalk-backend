@@ -249,7 +249,42 @@ def generate_otp() -> str:
     return "".join(random.choices(string.digits, k=6))
 
 
+PHONE_OTP_MIN_INTERVAL_SECONDS = 30
+MAX_FAILED_ATTEMPTS = 5
+
+
+class PhoneOtpCooldownError(Exception):
+    """Raised when a phone requests a new OTP before the cooldown window
+    has elapsed. Caller (request_otp endpoint) maps to 429 Too Many
+    Requests. Message carries remaining seconds for the UI to display."""
+    def __init__(self, remaining_seconds: int):
+        self.remaining_seconds = remaining_seconds
+        super().__init__(
+            f"Please wait {remaining_seconds} seconds before requesting "
+            "a new OTP for this phone."
+        )
+
+
 async def create_phone_otp(db: AsyncSession, phone: str) -> str:
+    # 2026-12-24 — per-phone cooldown. Blocks SMS-flood abuse (attacker
+    # repeatedly hitting /request-otp for a target phone burns our SMS
+    # credits + annoys the victim AND invalidates any legitimate OTP
+    # they're mid-flow with — since we delete prior OTPs on each new
+    # request, a flood effectively DoSes the real user). 30 s matches
+    # OTP_EXPIRE_SECONDS so the pattern is "one OTP per TTL window."
+    latest = (await db.execute(
+        select(PhoneOTP).where(PhoneOTP.phone == phone)
+        .order_by(PhoneOTP.created_at.desc()).limit(1)
+    )).scalar_one_or_none()
+    if latest is not None:
+        age_s = (
+            datetime.now(timezone.utc)
+            - latest.created_at.replace(tzinfo=timezone.utc)
+        ).total_seconds()
+        if age_s < PHONE_OTP_MIN_INTERVAL_SECONDS:
+            raise PhoneOtpCooldownError(
+                remaining_seconds=int(PHONE_OTP_MIN_INTERVAL_SECONDS - age_s),
+            )
     await db.execute(delete(PhoneOTP).where(PhoneOTP.phone == phone))
     otp_code = generate_otp()
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=OTP_EXPIRE_SECONDS)
@@ -259,19 +294,32 @@ async def create_phone_otp(db: AsyncSession, phone: str) -> str:
 
 
 async def verify_phone_otp(db: AsyncSession, phone: str, otp_code: str) -> bool:
-    result = await db.execute(
+    # 2026-12-24 — wrong-code attempts increment `failed_attempts` on
+    # the latest non-used OTP for this phone; after MAX_FAILED_ATTEMPTS
+    # the OTP is marked used (invalidated) and further guesses against
+    # it return False instantly. Attacker must re-request a fresh OTP
+    # (rate-limited by slowapi + the per-phone cooldown above), raising
+    # the per-guess cost dramatically.
+    #
+    # Scan is phone-scoped (not code-scoped) so the counter attaches to
+    # the attacker's target OTP regardless of what code they guess.
+    latest = (await db.execute(
         select(PhoneOTP).where(
             PhoneOTP.phone == phone,
-            PhoneOTP.otp_code == otp_code,
             PhoneOTP.used == False,
-        )
-    )
-    otp = result.scalar_one_or_none()
-    if not otp:
+        ).order_by(PhoneOTP.created_at.desc()).limit(1)
+    )).scalar_one_or_none()
+    if latest is None:
         return False
-    if otp.expires_at.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
+    if latest.expires_at.replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
         return False
-    otp.used = True
+    if latest.otp_code != otp_code:
+        latest.failed_attempts = (latest.failed_attempts or 0) + 1
+        if latest.failed_attempts >= MAX_FAILED_ATTEMPTS:
+            latest.used = True
+        await db.commit()
+        return False
+    latest.used = True
     await db.commit()
     return True
 
