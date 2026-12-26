@@ -150,12 +150,18 @@ Your job: split the paragraph into individual practice intents, and for each one
   - "segment_text": the substring of the user's paragraph this intent came from (approximate; for traceability only)
   - "l0", "l1", "l2": the practice taxonomy triple, picked from the list below
   - "raw": a dict of raw strings for the fields you can identify in this intent:
-      - "chemical" (string): the active ingredient / fertiliser salt name (e.g. "DAP", "Imidacloprid", "Mancozeb", "Urea"). Do NOT return brand names here; those go in "brand" below.
+      - "chemical" (string): the PRIMARY INPUT IDENTIFIER for this practice — the thing that would go in the "Common Name" dropdown for its L2. Varies by L2:
+          * For chemical / microbial / botanical pesticides: the active ingredient (e.g. "Imidacloprid", "Mancozeb", "Bacillus subtilis", "Neem oil")
+          * For chemical fertilizers: the fertiliser salt or product name (e.g. "DAP", "Urea", "MOP", "NPK 19-19-19")
+          * For insect traps: the trap type (e.g. "Blue Sticky Trap", "Yellow Sticky Trap", "Pheromone Trap", "Light Trap")
+          * For biocontrol agents: the agent name (e.g. "Trichoderma viride", "Beauveria bassiana")
+          * For irrigation / cultural / sowing practices: null (these L2s typically don't have a Common Name)
+        Do NOT return brand names here; those go in "brand" below.
       - "brand" (string): the commercial product name if mentioned (e.g. "Confidor", "Admire")
       - "manufacturer" (string): the maker if mentioned (e.g. "Bayer", "Syngenta")
-      - "dose_qty" (string): numeric dose quantity ("0.3", "2", "0.5-1")
-      - "dose_unit" (string): the dose unit as written ("ml/L", "g/L", "kg/acre", "ml per plant", etc.)
-      - "application_method" (string): the method as written ("spray", "drench", "fertigation", "broadcast", "foliar spray", etc.)
+      - "dose_qty" (string): numeric dose quantity ("0.3", "2", "0.5-1", "10")
+      - "dose_unit" (string): the dose unit as written ("ml/L", "g/L", "kg/acre", "ml per plant", "traps/acre", etc.)
+      - "application_method" (string): the method as written ("spray", "drench", "fertigation", "broadcast", "foliar spray", "set up", etc.)
       - "frequency_days" (integer): if the practice should be repeated every N days ("every 10 days" → 10, "weekly" → 7, "fortnightly" → 14, "monthly" → 30)
       - "instructions" (string): a cleaned-up 1-2 sentence form of the user's intent; preserve her meaning; fix obvious grammar/spelling only
 
@@ -269,7 +275,7 @@ async def _fetch_l2_option_lists(
 
 _RESOLVE_SYSTEM_PROMPT = """You are helping resolve raw user-typed strings into exact option IDs from a vocabulary. For each practice item given, match the raw string for each field against the provided options list for that field, and return the matching option's `cosh_id` — or null if there's no clear semantic match.
 
-Semantic matching: "DAP" matches "Di-Ammonium Phosphate" (they are synonyms). "spray" matches "Foliar Spray" (they are the same concept). "ml/L" matches "ml/litre". Handle common typos ("chloratraniprole" → "Chlorantraniliprole"). Be CONFIDENT about synonyms you know (DAP, MOP, Urea, common Indian pesticide names). Return null ONLY when you have NO clear semantic match — do NOT guess.
+Semantic matching: "DAP" matches "Di-Ammonium Phosphate" (synonyms). "spray" matches "Foliar Spray" (same concept). "ml/L" matches "ml/litre". "fertigation" matches "Apply Through Drip Irrigation". "Blue Sticky Trap" matches "Blue Sticky Trap" even if the Cosh entry is pluralised or has small spelling variants. Handle common typos ("chloratraniprole" → "Chlorantraniliprole"). Be CONFIDENT about synonyms you know (DAP, MOP, Urea, common Indian pesticide names, trap types, biocontrol agents). Return null ONLY when you have NO clear semantic match — do NOT guess.
 
 Return ONLY valid JSON of this shape:
 
