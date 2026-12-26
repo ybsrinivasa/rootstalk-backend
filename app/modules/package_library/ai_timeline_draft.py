@@ -148,7 +148,16 @@ _SEGMENT_SYSTEM_PROMPT_TEMPLATE = """You are helping a Content Manager author a 
 
 Your job: split the paragraph into individual practice intents, and for each one return:
   - "segment_text": the substring of the user's paragraph this intent came from (approximate; for traceability only)
-  - "l0", "l1", "l2": the practice taxonomy triple, picked from the list below
+  - "l0", "l1", "l2": the practice taxonomy triple, picked from the list below. STRONG PREFERENCE: try hard to classify every actionable practice. Non-chemical actions have taxonomy slots too:
+      * Scouting / monitoring / observation / general advice → INSTRUCTION / GENERAL / GENERAL_INSTRUCTIONS (catch-all)
+      * Cultural practices (pruning, staking, thinning, earthing-up, top-dressing, nipping, etc.) → NON_INPUT / CULTURAL / CULTURAL_*
+      * Irrigation (drip, sprinkler, furrow, flood, basin) → NON_INPUT / IRRIGATION / WATER_*
+      * Sowing / planting (line, broadcasting, dibbling, transplanting, raised beds, etc.) → NON_INPUT / SOWING_METHOD / SOWING_*
+      * Seed treatment (hot water, sun drying, soaking, etc.) → NON_INPUT / SEED_TREATMENT / SEED_TREATMENT_*
+      * Weed management → NON_INPUT / WEED_MANAGEMENT / WEED_MANUAL
+      * Harvesting, post-harvest handling → NON_INPUT / HARVESTING or POST_HARVEST / ...
+      * Spacing, planting system → NON_INPUT / SPACING or PLANTING_SYSTEM / ...
+    Use `unparsed` ONLY when the segment is genuinely non-actionable (weather commentary, pleasantries, broken text).
   - "raw": a dict of raw strings for the fields you can identify in this intent:
       - "chemical" (string): the PRIMARY INPUT IDENTIFIER for this practice — the thing that would go in the "Common Name" dropdown for its L2. Varies by L2:
           * For chemical / microbial / botanical pesticides: the active ingredient (e.g. "Imidacloprid", "Mancozeb", "Bacillus subtilis", "Neem oil")
@@ -163,7 +172,7 @@ Your job: split the paragraph into individual practice intents, and for each one
       - "dose_unit" (string): the dose unit as written ("ml/L", "g/L", "kg/acre", "ml per plant", "traps/acre", etc.)
       - "application_method" (string): the method as written ("spray", "drench", "fertigation", "broadcast", "foliar spray", "set up", etc.)
       - "frequency_days" (integer): if the practice should be repeated every N days ("every 10 days" → 10, "weekly" → 7, "fortnightly" → 14, "monthly" → 30)
-      - "instructions" (string): a cleaned-up 1-2 sentence form of the user's intent; preserve her meaning; fix obvious grammar/spelling only
+      - "instructions" (string): the LEFTOVER guidance from the user's intent — the parts that AREN'T already captured by the structured fields above (chemical, brand, manufacturer, dose_qty, dose_unit, application_method, frequency_days). Do NOT restate the chemical name, dose, unit, method, or frequency since those live in their own fields and would be duplicative. Capture ONLY the extra context, e.g. "in the morning only" / "cover the whole plant" / "if infestation persists" / "wear gloves" / "spread evenly". If every detail is already in a structured field, return null. For NON_INPUT / INSTRUCTION practices that have no structured fields beyond this one, this field carries the full cleaned-up guidance (e.g. "Check for fruit borer every 3 days." — since GENERAL_INSTRUCTIONS has no frequency field, the "every 3 days" bit lives here).
 
 For fields you cannot identify in the intent, return null — DO NOT invent values.
 
