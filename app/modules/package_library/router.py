@@ -36,6 +36,10 @@ from app.dependencies import get_current_user
 from app.modules.package_library.ai_draft import (
     AiDraftRequest, AiDraftResponse, draft_practice_from_paragraph,
 )
+from app.modules.package_library.ai_timeline_draft import (
+    AiTimelineDraftRequest, AiTimelineDraftResponse,
+    draft_timeline_from_paragraph,
+)
 from app.modules.platform.models import RoleType, StatusEnum, User
 
 logger = logging.getLogger(__name__)
@@ -952,6 +956,44 @@ async def sa_ai_practice_draft_config(
             settings.ai_practice_draft_enabled and settings.anthropic_api_key
         ),
     }
+
+
+@router.post("/sa/ai-timeline-draft", response_model=AiTimelineDraftResponse)
+async def sa_ai_timeline_draft(
+    body: AiTimelineDraftRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> AiTimelineDraftResponse:
+    """v2 of the Paragraph-to-Practice drafter — timeline-level.
+
+    CM types ONE paragraph describing all practices in the Timeline
+    window. Claude segments it (Call 1) + resolves common_name /
+    application_method / dosage_unit via semantic match against each
+    L2's Cosh option lists (Call 2). Returns N draft practices for
+    the CM to review + edit + save all at once. Zero DB writes —
+    pure draft generation.
+
+    Gated on the same `settings.ai_practice_draft_enabled` flag as v1
+    so one kill-switch covers both v1 (single practice) and v2
+    (timeline-level). Claude failure → 503 with friendly code so the
+    frontend can fall back to the manual "+ Add practice" path."""
+    _require_sa_or_cm(current_user)
+    if not settings.ai_practice_draft_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "ai_draft_disabled", "message": "AI drafter is off"},
+        )
+    try:
+        return await draft_timeline_from_paragraph(db, body)
+    except Exception as e:
+        logger.error("ai_timeline_draft endpoint error: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "ai_draft_upstream_failure",
+                "message": "Draft unavailable right now. Please add practices manually.",
+            },
+        )
 
 
 @router.post("/sa/ai-practice-draft", response_model=AiDraftResponse)
