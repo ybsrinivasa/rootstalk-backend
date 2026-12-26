@@ -37,6 +37,13 @@ class Settings(BaseSettings):
 
     # Anthropic (Claude) — image analysis + problem descriptions
     anthropic_api_key: str = ""
+    # 2026-12-26 — Kill switch for the Paragraph-to-Practice AI drafter
+    # on the SA Portal Global Package Library practices page. Default
+    # ON. Flip to false via env on either staging or prod to instantly
+    # hide the "Draft it" button if Claude misbehaves. No code redeploy
+    # needed; just restart the api container after flipping the env.
+    # Frontend reads this via GET /platform/public-settings.
+    ai_practice_draft_enabled: bool = True
 
     # Google APIs (translate still used; Vision AI replaced by Claude)
     google_translate_api_key: str = ""

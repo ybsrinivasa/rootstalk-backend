@@ -22,17 +22,23 @@ Mirror of the Variable-delete pattern (2026-11-03).
 """
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
 from app.dependencies import get_current_user
+from app.modules.package_library.ai_draft import (
+    AiDraftRequest, AiDraftResponse, draft_practice_from_paragraph,
+)
 from app.modules.platform.models import RoleType, StatusEnum, User
+
+logger = logging.getLogger(__name__)
 
 from app.modules.package_library.models import (
     PackageCategory, PackageCropPractice, PackagePracticeStatus,
@@ -923,6 +929,59 @@ async def sa_package_library_label_claim_chips(
         db, crop_cosh_id=crop_cosh_id, molecules=molecules,
     )
     return {"chips": chips}
+
+
+# ── Paragraph-to-Practice AI drafter (SA Portal Global Package, v1) ──────────
+#
+# See `app/modules/package_library/ai_draft.py` for prompt, validation
+# vocabulary, and label-claim cross-check logic. The two endpoints here
+# are the thin HTTP seam; the frontend calls GET first (to decide
+# whether to render the "Draft it" button) and POST on click.
+
+
+@router.get("/sa/ai-practice-draft/config")
+async def sa_ai_practice_draft_config(
+    current_user: User = Depends(get_current_user),
+):
+    """Public-ish feature-flag probe for the SA Portal Global Package
+    Library. Frontend fetches on modal open; if `enabled=false` the
+    "Draft it" button is not rendered. Pure read — no side effects."""
+    _require_sa_or_cm(current_user)
+    return {
+        "enabled": bool(
+            settings.ai_practice_draft_enabled and settings.anthropic_api_key
+        ),
+    }
+
+
+@router.post("/sa/ai-practice-draft", response_model=AiDraftResponse)
+async def sa_ai_practice_draft(
+    body: AiDraftRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> AiDraftResponse:
+    """Parse the CM's prose description into pre-fill candidates for
+    the Practice form. Idempotent, zero DB writes. Returns an
+    `AiDraftResponse` with five optional fields + an optional label-
+    claim reconfirmation flag. Any Claude failure maps to 503 so the
+    frontend can fall back to manual entry with a friendly toast."""
+    _require_sa_or_cm(current_user)
+    if not settings.ai_practice_draft_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "ai_draft_disabled", "message": "AI drafter is off"},
+        )
+    try:
+        return await draft_practice_from_paragraph(db, body)
+    except Exception as e:
+        logger.error("ai_draft endpoint error: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "ai_draft_upstream_failure",
+                "message": "Draft unavailable right now. Please fill the form manually.",
+            },
+        )
 
 
 def _raise_pkg_l2_validation(e: L2ElementValidationError):
