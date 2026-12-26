@@ -408,10 +408,19 @@ async def draft_timeline_from_paragraph(
         if not l0:
             unparsed.append(UnparsedSegment(text=seg, reason="missing L0"))
             continue
+        # The create endpoint REQUIRES l1 + l2 (schemas.PracticeCreateIn).
+        # Partial classifications (L0-only, L0+L1) can't be saved even
+        # after the CM reviews — drop to unparsed with a clear reason.
+        if not l1 or not l2:
+            unparsed.append(UnparsedSegment(
+                text=seg,
+                reason=f"incomplete taxonomy (need L0/L1/L2 — got {l0}/{l1 or '-'}/{l2 or '-'})",
+            ))
+            continue
         if not _validate_against_taxonomy(l0, l1, l2, taxo_set):
             unparsed.append(UnparsedSegment(
                 text=seg,
-                reason=f"invalid taxonomy triple: {l0}/{l1 or '-'}/{l2 or '-'}",
+                reason=f"invalid taxonomy triple: {l0}/{l1}/{l2}",
             ))
             continue
         valid_practices.append(p)
