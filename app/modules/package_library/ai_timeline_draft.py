@@ -77,6 +77,10 @@ class DraftPractice(BaseModel):
     dosage_qty: Optional[str] = None
     frequency_days: Optional[int] = None
     instructions: Optional[str] = None
+    # For NON_INPUT / INSTRUCTION L2s that have a TITLE field (e.g.
+    # GENERAL_INSTRUCTIONS). Null on input practices where Common Name
+    # is the practice label.
+    title: Optional[str] = None
     # Hints the CM resolves manually in Edit (v2.0 doesn't resolve these)
     common_name_hint: Optional[str] = None
     application_method_hint: Optional[str] = None
@@ -171,8 +175,9 @@ Your job: split the paragraph into individual practice intents, and for each one
       - "dose_qty" (string): numeric dose quantity ("0.3", "2", "0.5-1", "10")
       - "dose_unit" (string): the dose unit as written ("ml/L", "g/L", "kg/acre", "ml per plant", "traps/acre", etc.)
       - "application_method" (string): the method as written ("spray", "drench", "fertigation", "broadcast", "foliar spray", "set up", etc.)
-      - "frequency_days" (integer): if the practice should be repeated every N days ("every 10 days" → 10, "weekly" → 7, "fortnightly" → 14, "monthly" → 30)
-      - "instructions" (string): the LEFTOVER guidance from the user's intent — the parts that AREN'T already captured by the structured fields above (chemical, brand, manufacturer, dose_qty, dose_unit, application_method, frequency_days). Do NOT restate the chemical name, dose, unit, method, or frequency since those live in their own fields and would be duplicative. Capture ONLY the extra context, e.g. "in the morning only" / "cover the whole plant" / "if infestation persists" / "wear gloves" / "spread evenly". If every detail is already in a structured field, return null. For NON_INPUT / INSTRUCTION practices that have no structured fields beyond this one, this field carries the full cleaned-up guidance (e.g. "Check for fruit borer every 3 days." — since GENERAL_INSTRUCTIONS has no frequency field, the "every 3 days" bit lives here).
+      - "frequency_days" (integer): if the practice should be repeated every N days ("every 10 days" → 10, "weekly" → 7, "fortnightly" → 14, "monthly" → 30). Also applies to monitoring / scouting practices ("check for borer every 3 days" → 3) — the GENERAL_INSTRUCTIONS L2 has a Repeat Interval field that reads from here.
+      - "title" (string): a short imperative phrase naming the practice (3-6 words), suitable for display as a title. Applies mainly to NON_INPUT and INSTRUCTION L2s that have a TITLE field — e.g. "Check for fruit borer" / "Prune lateral branches" / "Apply drip irrigation" / "Hand-weed around the base". For INPUT practices (pesticides, fertilizers) the Common Name already serves as the practice label — return null for title on those. Leave null when unsure.
+      - "instructions" (string): the LEFTOVER guidance from the user's intent — the parts that AREN'T already captured by the structured fields above (title, chemical, brand, manufacturer, dose_qty, dose_unit, application_method, frequency_days). Do NOT restate any of those. Capture ONLY the extra context, e.g. "in the morning only" / "cover the whole plant" / "if infestation persists" / "wear gloves" / "spread evenly" / "scout 5 plants per acre at random". If every detail is already in a structured field, return null — do not pad.
 
 For fields you cannot identify in the intent, return null — DO NOT invent values.
 
@@ -199,7 +204,8 @@ Return ONLY valid JSON of this shape:
         "dose_unit": "kg/acre",
         "application_method": "fertigation",
         "frequency_days": 2,
-        "instructions": "Apply DAP at 2 kg per acre once every 2 days via fertigation."
+        "title": null,
+        "instructions": null
       }}
     }}
   ],
@@ -517,6 +523,8 @@ async def draft_timeline_from_paragraph(
             instructions = instructions.strip() or None
         else:
             instructions = None
+        title_raw = raw.get("title")
+        title = title_raw.strip() if isinstance(title_raw, str) and title_raw.strip() else None
 
         draft = DraftPractice(
             l0=p["l0"],
@@ -528,6 +536,7 @@ async def draft_timeline_from_paragraph(
             dosage_qty=dose_qty,
             frequency_days=freq,
             instructions=instructions,
+            title=title,
             common_name_hint=common_name_hint,
             application_method_hint=application_method_hint,
             dosage_unit_hint=dosage_unit_hint,
