@@ -432,6 +432,9 @@ def _upload_docx_to_s3(
         f"rootstalk/crop-stories/{crop_cosh_id}/v{version}-"
         f"{uuid.uuid4()}.docx"
     )
+    # 2026-12-26 — ACL argument removed; bucket-level policy on
+    # `rootstalk-prod-media` grants public GET on `rootstalk/*`.
+    # See media/router.py for the full context.
     s3.put_object(
         Bucket=settings.aws_s3_bucket_name,
         Key=key,
@@ -439,7 +442,6 @@ def _upload_docx_to_s3(
         ContentType=(
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         ),
-        ACL="public-read",
     )
     url = (
         f"https://{settings.aws_s3_bucket_name}.s3."

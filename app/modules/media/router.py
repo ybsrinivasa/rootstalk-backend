@@ -112,12 +112,18 @@ async def upload_to_s3(
     )
     ext = file.filename.rsplit(".", 1)[-1] if file.filename and "." in file.filename else "jpg"
     key = f"rootstalk/{folder}/{uuid.uuid4()}.{ext}"
+    # 2026-12-26 — public-read ACL removed in favour of a bucket-level
+    # policy on `rootstalk-prod-media` granting s3:GetObject on
+    # `rootstalk/*` to Principal: *. AWS best practice (bucket policy
+    # > per-object ACLs); also required because the new bucket has
+    # Block Public ACLs enabled, which would reject the ACL argument
+    # here with AccessDenied. The old bucket worked either way; the
+    # new bucket needs the ACL argument gone or uploads 403.
     s3.put_object(
         Bucket=settings.aws_s3_bucket_name,
         Key=key,
         Body=content,
         ContentType=file.content_type,
-        ACL="public-read",
     )
     url = f"https://{settings.aws_s3_bucket_name}.s3.{settings.aws_s3_region}.amazonaws.com/{key}"
     return {"url": url, "key": key}
