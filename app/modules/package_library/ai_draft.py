@@ -79,14 +79,21 @@ class LabelClaimFlag(BaseModel):
 
 
 class AiDraftResponse(BaseModel):
-    """All five fields are optional — null means Claude didn't find
-    the value in the prose OR the value failed validation. The frontend
-    pre-fills only non-null fields and leaves the rest untouched."""
+    """All fields are optional — null means Claude didn't find the
+    value in the prose OR the value failed validation. The frontend
+    pre-fills only non-null fields and leaves the rest untouched.
+
+    `common_name_hint` is the extracted chemical / fertilizer name
+    (e.g. "DAP", "Imidacloprid"). Used by the frontend to look up the
+    matching option in the already-loaded COMMON_NAME dropdown. Also
+    used server-side for the label-claim cross-check.
+    """
     instructions: Optional[str] = None
     application_method: Optional[str] = None
     dosage_qty: Optional[str] = None
     dosage_unit: Optional[str] = None
     frequency_days: Optional[int] = None
+    common_name_hint: Optional[str] = None
     label_claim_flag: Optional[LabelClaimFlag] = None
 
 
@@ -384,6 +391,7 @@ async def draft_practice_from_paragraph(
         dosage_qty=fields["dosage_qty"],
         dosage_unit=fields["dosage_unit"],
         frequency_days=fields["frequency_days"],
+        common_name_hint=fields["chemical_name"],
     )
     # Label-claim cross-check: needs crop context + resolved chemical.
     chem = fields["chemical_name"]
