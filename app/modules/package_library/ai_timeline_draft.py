@@ -1000,33 +1000,48 @@ async def draft_timeline_from_paragraph(
             logger.warning("ai_timeline_draft_v25 call2 failed (non-fatal): %s", e)
 
     # ── Brand → Common Name walk (v3.1) ──
-    # When Claude extracted BRAND_NAME but no COMMON_NAME, look up the
-    # brand in the global trade_names catalog and set COMMON_NAME (chemistry
-    # fact, not client-stock preference). BRAND_NAME intentionally stays
-    # as a raw hint — SA-level content doesn't bake in a specific brand.
+    # When COMMON_NAME didn't resolve to a cosh_ref via Call 2, check if
+    # the raw string Claude extracted (in either COMMON_NAME or BRAND_NAME)
+    # is actually a trade_name. If so, walk tradename_commonname → set
+    # COMMON_NAME to the resolved common_name cosh_id.
+    #
+    # Claude sometimes puts brand names into COMMON_NAME (e.g. "Aalgent"
+    # treated as a chemical) and sometimes into BRAND_NAME; this pass
+    # handles both. The trade_name catalog match requires an exact
+    # (case-insensitive) hit on a single trade_name AND a single parent
+    # common_name — anything ambiguous is left alone for the CM.
+    #
+    # BRAND_NAME intentionally NOT resolved — SA-level content doesn't
+    # bake in a specific brand (different clients stock different brands).
     for idx, p in enumerate(valid_practices):
         raw_elements = p.get("raw_elements") or {}
         if not isinstance(raw_elements, dict):
             continue
         resolutions = resolutions_by_index.setdefault(idx, {})
-        raw_common = raw_elements.get("COMMON_NAME")
-        raw_brand = raw_elements.get("BRAND_NAME")
-        has_raw_common = isinstance(raw_common, str) and raw_common.strip()
-        has_raw_brand = isinstance(raw_brand, str) and raw_brand.strip()
         resolved_common = resolutions.get("COMMON_NAME")
         has_resolved_common = isinstance(resolved_common, str) and resolved_common.strip()
-        if has_raw_brand and not has_raw_common and not has_resolved_common:
+        if has_resolved_common:
+            continue  # Call 2 already got it — don't override
+        # Candidate raw strings: BRAND_NAME first (where brand usually
+        # lives), then COMMON_NAME (where Claude sometimes misplaces brands).
+        candidates = []
+        for field in ("BRAND_NAME", "COMMON_NAME"):
+            raw = raw_elements.get(field)
+            if isinstance(raw, str) and raw.strip():
+                candidates.append((field, raw.strip()))
+        for field, candidate in candidates:
             try:
-                common_id = await _lookup_common_name_from_brand(db, raw_brand)
+                common_id = await _lookup_common_name_from_brand(db, candidate)
             except Exception as e:
                 logger.warning("ai_timeline_draft_v31 brand->common lookup failed: %s", e)
                 common_id = None
             if common_id:
                 resolutions["COMMON_NAME"] = common_id
                 logger.info(
-                    "ai_timeline_draft_v31 brand->common backfill: %r → common=%s",
-                    raw_brand, common_id,
+                    "ai_timeline_draft_v31 brand->common backfill: %r (from %s) → common=%s",
+                    candidate, field, common_id,
                 )
+                break
 
     # ── Assemble DraftPractice list ──
     drafts: list[DraftPractice] = []
