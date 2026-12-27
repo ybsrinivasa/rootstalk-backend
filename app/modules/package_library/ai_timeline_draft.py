@@ -391,6 +391,7 @@ Rules:
   - A practice can appear in AT MOST one Relation.
   - A practice OR a relation can be bound to AT MOST one CQ.
   - Use AND / OR only when the prose makes the grouping explicit. Independent successive practices stay unlinked.
+  - **Skipped duplicates and relations**: if a segment is going into `skipped_duplicates`, it must NOT also appear in `practices`. Do NOT draft it a second time. When composing an AND/OR relation whose natural wording includes such a skipped segment, exclude that segment and include only the DRAFTED practice indices. If after exclusion the relation would have fewer than 2 practices, drop the relation entirely (no entry in `relations`) — the CM can re-author the grouping manually against the existing practice.
 
 ─── Output JSON ───
 Return ONLY valid JSON of this exact shape:
@@ -836,6 +837,15 @@ async def draft_timeline_from_paragraph(
         ))
 
     # ── Validate taxonomy + assemble raw drafts ──
+    # Belt-and-suspenders for a recurring Claude slip: if it emits the
+    # same segment in BOTH `practices` and `skipped_duplicates`, keep the
+    # skipped entry and drop the duplicate draft here. Match by normalized
+    # segment-text substring (Claude occasionally rewrites one of the
+    # texts, but one direction usually contains the other).
+    def _norm(t: str) -> str:
+        return " ".join((t or "").lower().split())
+    skipped_norms = [_norm(s.text) for s in skipped]
+
     valid_practices: list[dict] = []
     # Map Claude's raw practice index → final drafts index. Needed to
     # translate relation.practice_indices + CQ bindings[target=practice]
@@ -859,6 +869,14 @@ async def draft_timeline_from_paragraph(
                 text=seg,
                 reason=f"invalid taxonomy triple: {l0}/{l1}/{l2}",
             ))
+            continue
+        # Dedup collision: Claude drafted something it also skipped.
+        # Drop the draft — the skipped_duplicates entry already covers it.
+        seg_norm = _norm(seg)
+        if seg_norm and any(
+            seg_norm in sn or sn in seg_norm
+            for sn in skipped_norms
+        ):
             continue
         raw_to_final_idx[raw_idx] = len(valid_practices)
         valid_practices.append(p)
@@ -1027,19 +1045,29 @@ async def draft_timeline_from_paragraph(
                 reason="relation needs at least 2 practice indices",
             ))
             continue
-        # Translate each raw index
+        # Translate each raw index. 2026-12-27: if some referenced
+        # practices got dropped (invalid taxonomy OR dedup-skipped) we
+        # TRIM the relation to the surviving indices rather than killing
+        # the whole relation — a 3-way AND where the 3rd party was the
+        # dedup winner still benefits from a 2-way AND on the surviving
+        # new drafts.
         translated: list[int] = []
-        any_invalid = False
+        dropped_indices: list[int] = []
         for ri in p_indices_raw:
-            if not isinstance(ri, int) or ri not in raw_to_final_idx:
-                any_invalid = True
-                break
-            translated.append(raw_to_final_idx[ri])
-        if any_invalid:
+            if not isinstance(ri, int):
+                continue
+            if ri in raw_to_final_idx:
+                translated.append(raw_to_final_idx[ri])
+            else:
+                dropped_indices.append(ri)
+        if len(translated) < 2:
             unparsed_structures.append(UnparsedStructure(
                 kind="relation",
                 detail=f"{rtype} on raw indices {p_indices_raw!r}",
-                reason="one or more referenced practices were dropped during validation",
+                reason=(
+                    "fewer than 2 surviving practices after dropping "
+                    f"{dropped_indices!r} (invalid taxonomy or dedup-skipped)"
+                ),
             ))
             continue
         # De-dupe translated (if Claude accidentally repeated the same practice twice)
