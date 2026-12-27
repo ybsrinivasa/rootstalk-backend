@@ -391,7 +391,7 @@ Rules:
   - A practice can appear in AT MOST one Relation.
   - A practice OR a relation can be bound to AT MOST one CQ.
   - Use AND / OR only when the prose makes the grouping explicit. Independent successive practices stay unlinked.
-  - **Skipped duplicates and relations**: if a segment is going into `skipped_duplicates`, it must NOT also appear in `practices`. Do NOT draft it a second time. When composing an AND/OR relation whose natural wording includes such a skipped segment, exclude that segment and include only the DRAFTED practice indices. If after exclusion the relation would have fewer than 2 practices, drop the relation entirely (no entry in `relations`) — the CM can re-author the grouping manually against the existing practice.
+  - **Skipped duplicates and relations**: if a segment is going into `skipped_duplicates`, it must NOT also appear in `practices` (do NOT draft it a second time). When composing an AND/OR relation whose natural wording also included such a skipped segment, PREFER to still emit the relation on the surviving drafted practice indices (TRIM, don't drop). Example: prose says "spray A and dust B and apply C — all together"; C is a dedup-skip, A and B are new drafts. Still emit `{{type:AND, practice_indices:[0,1], expression:"A and B together"}}` — the CM can manually extend it to include C via the Relations editor. Only drop the relation entirely (no entry in `relations`) when fewer than 2 drafted practices would remain.
 
 ─── Output JSON ───
 Return ONLY valid JSON of this exact shape:
