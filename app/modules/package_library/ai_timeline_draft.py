@@ -138,7 +138,10 @@ def _source_tag(source: str) -> str:
         return f"cosh dropdown ({slug})"
     if source.startswith("cosh_cascade:"):
         slug = source.split(":", 1)[1]
-        return f"cosh cascade ({slug}) — leave null; CM resolves in Edit"
+        return (
+            f"cosh cascade ({slug}) — extract the raw string the user wrote "
+            "(e.g. 'WP', '50%', 'Confidor'); dropdown-resolution happens in Edit"
+        )
     return source
 
 
@@ -248,7 +251,7 @@ Legend:
   (text)                   = short free text; (text (long)) = multi-line
   (number)                 = numeric value only
   (cosh dropdown <slug>)   = Cosh-backed option — return the raw string the user typed; a second step resolves it to the matching option
-  (cosh cascade <slug>)    = depends on another field being resolved first — LEAVE NULL (CM resolves in Edit)
+  (cosh cascade <slug>)    = depends on another field being resolved first — EXTRACT the raw string if user mentioned it (e.g. "WP" for FORMULATION, "50%" for AI_CONCENTRATION, "Confidor" for BRAND_NAME); dropdown-resolution happens in Edit
   (image/audio/url upload) = manual uploads — LEAVE NULL
   (auto)                   = system-computed; never extract
 
@@ -278,21 +281,23 @@ Return ONLY valid JSON of this exact shape:
 
 Two concrete examples:
 
-Example 1 — INPUT practice (chemical fertigation):
-  Input: "In the first two weeks after sowing, apply DAP 2 kg per acre once every 2 days via fertigation."
+Example 1 — INPUT practice (chemical pesticide, cascade fields extracted):
+  Input: "Dip seedlings in Carbendazim 50 WP @ 2 g/L before planting."
   Output:
     {{
-      "segment_text": "In the first two weeks after sowing, apply DAP 2 kg per acre once every 2 days via fertigation.",
-      "l0": "INPUT", "l1": "FERTILIZER", "l2": "CHEMICAL_FERTILIZER_FERTIGATION_PRODUCTS",
+      "segment_text": "Dip seedlings in Carbendazim 50 WP @ 2 g/L before planting.",
+      "l0": "INPUT", "l1": "PESTICIDE", "l2": "CHEMICAL_PESTICIDES",
       "raw_elements": {{
-        "COMMON_NAME": "DAP",
-        "APPLICATION_METHOD": "fertigation",
+        "COMMON_NAME": "Carbendazim",
+        "FORMULATION": "WP",
+        "AI_CONCENTRATION": "50",
+        "APPLICATION_METHOD": "seedling root dip",
         "DOSAGE": "2",
-        "DOSAGE_UNIT": "kg/acre",
-        "FERTIGATION_INTERVAL": "2"
+        "DOSAGE_UNIT": "g/L",
+        "INSTRUCTIONS": "Before planting."
       }}
     }}
-  Note: FORMULATION, MANUFACTURER, BRAND_NAME left out — user didn't mention them. INSTRUCTIONS left out — all content captured by structured fields.
+  Note: FORMULATION ("WP") and AI_CONCENTRATION ("50") are CASCADE fields — still extract the raw string when user mentions them (very common in pesticide/fertilizer paragraphs). MANUFACTURER, BRAND_NAME left out — user didn't mention. INSTRUCTIONS captures only the leftover ("before planting") not already in structured fields.
 
 Example 2 — NON_INPUT practice (seed treatment):
   Input: "Treat seeds with hot water at 50 °C for 30 minutes before sowing."
