@@ -79,27 +79,19 @@ def _check_and_input_only(
     relation_type: str, practices: list[PracticeRef],
     practice_meta: dict[str, dict],
 ) -> Optional[RelationValidationError]:
-    """AND relations must only contain Input Practices (Pesticide,
-    Fertilizer, Special Input). Non-Inputs / Instructions / Media
-    cannot participate."""
-    if relation_type != "AND":
-        return None
-    bad = []
-    for p in practices:
-        meta = practice_meta.get(p.practice_id, {})
-        if meta.get("l0_type") != "INPUT":
-            bad.append({
-                "practice_id": p.practice_id,
-                "l0_type": meta.get("l0_type"),
-            })
-    if bad:
-        return RelationValidationError(
-            "relation_and_non_input",
-            "AND relations are restricted to Input Practices "
-            "(Pesticides, Fertilizers, Special Inputs). Non-Input "
-            "practices cannot participate.",
-            extra={"non_input_practices": bad},
-        )
+    """AND relations historically required all members to be INPUT-l0
+    (Pesticide, Fertilizer, Special Input). 2026-12-27 — relaxed to
+    accept any l0 so the CM can compose AND groups like "mix neemcake
+    with FYM (INSTRUCTION) and phosphorus together per pit". Downstream
+    consumers (PWA Order-N-together, backend Order sibling grouping)
+    already key off OrderItems which only exist for INPUTs, so mixed
+    AND groups don't leak INSTRUCTION practices into order flows.
+
+    OR's INPUT-only + same-L1-group restriction stays — alternatives
+    only make sense within a comparable category.
+
+    Function kept as a no-op for AND for callsite stability + so the
+    code review history of this rule is discoverable."""
     return None
 
 

@@ -88,38 +88,35 @@ def test_or_with_special_input_alongside_pesticide_passes():
 
 # ── AND restriction: input-only ──────────────────────────────────────────────
 
-def test_and_with_non_input_fails():
-    """User correction 2026-05-07: AND relations are between Input
-    Practices only. Non-Inputs cannot participate."""
-    with pytest.raises(RelationValidationFailed) as ei:
-        validate_relation_save(
-            relation_type="AND",
-            target_timeline_id="TL-1",
-            parts=[[["A", "X"]]],
-            practice_refs_by_id={"A": _ref("A"), "X": _ref("X")},
-            practice_meta={
-                "A": _meta(l0="INPUT", l1="PESTICIDE"),
-                "X": _meta(l0="NON_INPUT", l1="WATER_MGMT"),
-            },
-        )
-    codes = {e.code for e in ei.value.errors}
-    assert "relation_and_non_input" in codes
+def test_and_with_non_input_passes():
+    """2026-12-27 — AND relaxed to accept any l0, so CMs can compose
+    groupings like "mix neemcake with FYM (INSTRUCTION) + phosphorus".
+    Downstream order flows already filter to INPUT-only OrderItems."""
+    validate_relation_save(
+        relation_type="AND",
+        target_timeline_id="TL-1",
+        parts=[[["A", "X"]]],
+        practice_refs_by_id={"A": _ref("A"), "X": _ref("X")},
+        practice_meta={
+            "A": _meta(l0="INPUT", l1="PESTICIDE"),
+            "X": _meta(l0="NON_INPUT", l1="WATER_MGMT"),
+        },
+    )
 
 
-def test_and_with_instruction_fails():
-    with pytest.raises(RelationValidationFailed) as ei:
-        validate_relation_save(
-            relation_type="AND",
-            target_timeline_id="TL-1",
-            parts=[[["A", "I"]]],
-            practice_refs_by_id={"A": _ref("A"), "I": _ref("I")},
-            practice_meta={
-                "A": _meta(l0="INPUT", l1="PESTICIDE"),
-                "I": _meta(l0="INSTRUCTION", l1=None),
-            },
-        )
-    codes = {e.code for e in ei.value.errors}
-    assert "relation_and_non_input" in codes
+def test_and_with_instruction_passes():
+    """2026-12-27 — AND can include INSTRUCTION practices (e.g. 'also
+    mix 10 kg FYM per pit')."""
+    validate_relation_save(
+        relation_type="AND",
+        target_timeline_id="TL-1",
+        parts=[[["A", "I"]]],
+        practice_refs_by_id={"A": _ref("A"), "I": _ref("I")},
+        practice_meta={
+            "A": _meta(l0="INPUT", l1="PESTICIDE"),
+            "I": _meta(l0="INSTRUCTION", l1=None),
+        },
+    )
 
 
 def test_and_pesticide_plus_special_input_passes():

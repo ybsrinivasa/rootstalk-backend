@@ -109,11 +109,13 @@ async def test_create_or_within_pesticides(db):
     assert out["relation_type"] == "OR"
 
 
-# ── AND restriction: input-only ──────────────────────────────────────────────
+# ── AND freedom: accepts any l0 (2026-12-27 relaxation) ─────────────────────
 
 @requires_docker
 @pytest.mark.asyncio
-async def test_and_with_non_input_422(db):
+async def test_and_with_non_input_passes(db):
+    """AND restriction lifted 2026-12-27 to let CMs compose groupings
+    like 'mix neemcake with FYM (INSTRUCTION) + phosphorus together'."""
     client, user, pkg, tl = await _setup_timeline(db)
     inp = await _practice(db, timeline=tl, l1="PESTICIDE", common_name_cosh_id="cn:1")
     non_inp = await _practice(
@@ -121,19 +123,15 @@ async def test_and_with_non_input_422(db):
     )
     await db.commit()
 
-    with pytest.raises(HTTPException) as ei:
-        await create_relation(
-            client_id=client.id, timeline_id=tl.id,
-            request=RelationCreate(
-                relation_type=RelationType.AND,
-                parts=[[[inp.id, non_inp.id]]],
-            ),
-            db=db, current_user=user,
-        )
-    assert ei.value.status_code == 422
-    assert ei.value.detail["code"] == "relation_validation_failed"
-    codes = {e["code"] for e in ei.value.detail["errors"]}
-    assert "relation_and_non_input" in codes
+    out = await create_relation(
+        client_id=client.id, timeline_id=tl.id,
+        request=RelationCreate(
+            relation_type=RelationType.AND,
+            parts=[[[inp.id, non_inp.id]]],
+        ),
+        db=db, current_user=user,
+    )
+    assert out["relation_type"] == "AND"
 
 
 # ── OR L1 restriction ────────────────────────────────────────────────────────
