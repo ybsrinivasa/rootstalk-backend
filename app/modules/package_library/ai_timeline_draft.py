@@ -803,6 +803,7 @@ async def _lookup_brand_by_name(
 
     Uses the real-Cosh shape (trade_names core + Connect rows), not the
     legacy `brand` Core with parent_cosh_id that existed on fixtures."""
+    from sqlalchemy import text as sqltext
     from app.services.cosh_constants import (
         COSH_TRADE_NAMES_CORE,
         COSH_COMMON_NAMES_CORE,
@@ -813,11 +814,12 @@ async def _lookup_brand_by_name(
     target = (raw_brand_name or "").strip().lower()
     if not target:
         return (None, None)
+    # JSON (not JSONB) so no .astext — use raw text access via `->>'en'`.
     tn_rows = (await db.execute(
         select(CoshCoreItem).where(
             CoshCoreItem.core_type == COSH_TRADE_NAMES_CORE,
             CoshCoreItem.status == "active",
-            func.lower(CoshCoreItem.translations["en"].astext) == target,
+            sqltext("LOWER(translations->>'en') = :target").bindparams(target=target),
         )
     )).scalars().all()
     if len(tn_rows) != 1:
