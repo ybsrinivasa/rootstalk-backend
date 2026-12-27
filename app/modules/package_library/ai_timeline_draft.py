@@ -37,10 +37,7 @@ import logging
 from typing import Optional
 
 from pydantic import BaseModel
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from app.modules.sync.models import CoshCoreItem
 
 from app.config import settings
 from app.modules.package_library.ai_draft import (
@@ -765,74 +762,6 @@ def _spec_fields_for_request(
     return tuple(fields)
 
 
-# ── Brand → Common Name walk (v3.1, 2026-12-27) ─────────────────────────────
-#
-# When the CM types prose that mentions a brand name but no common_name
-# (e.g. "Spray Aalgent 2 ml/L"), look up the brand in the global Cosh
-# trade_names catalog, walk the tradename_commonname Connect to find
-# the common_name it belongs to, and set COMMON_NAME in the draft.
-#
-# Rationale: COMMON_NAME is a taxonomy FACT (Aalgent IS a Fipronil
-# product, regardless of which client stocks it) and it's MANDATORY on
-# input practices. Without the walk, brand-first drafts are unsavable.
-# This is safe at SA/CHA Global level because the common_name mapping
-# is universal.
-#
-# BRAND_NAME is deliberately NOT resolved — it stays as a hint on the
-# draft card. At SA level the authoring intent isn't to bake in a
-# specific brand (different clients stock different brands); CM leaves
-# brand blank or picks later at CA Portal from their curated library.
-# Only when a per-client brand library exists (CA Portal) can we safely
-# pre-fill BRAND_NAME; that work is parked until that surface ships.
-
-
-async def _lookup_common_name_from_brand(
-    db: AsyncSession, raw_brand_name: str,
-) -> Optional[str]:
-    """Case-insensitive name match across active trade_name rows. If
-    exactly 1 trade_name's `translations['en']` matches AND exactly 1
-    common_name is linked to it via the `tradename_commonname` Connect,
-    return the common_name cosh_id. Else None."""
-    from sqlalchemy import text as sqltext
-    from app.services.cosh_constants import (
-        COSH_TRADE_NAMES_CORE,
-        COSH_COMMON_NAMES_CORE,
-        COSH_TRADENAME_COMMONNAME_CONNECT,
-    )
-    from app.modules.sync.models import CoshConnectRow
-
-    target = (raw_brand_name or "").strip().lower()
-    if not target:
-        return None
-    # JSON (not JSONB) → raw text access via `->>'en'`.
-    tn_rows = (await db.execute(
-        select(CoshCoreItem).where(
-            CoshCoreItem.core_type == COSH_TRADE_NAMES_CORE,
-            CoshCoreItem.status == "active",
-            sqltext("LOWER(translations->>'en') = :target").bindparams(target=target),
-        )
-    )).scalars().all()
-    if len(tn_rows) != 1:
-        return None
-    tn = tn_rows[0]
-    conn_rows = (await db.execute(
-        select(CoshConnectRow).where(
-            CoshConnectRow.connect_type == COSH_TRADENAME_COMMONNAME_CONNECT,
-            CoshConnectRow.status == "active",
-        )
-    )).scalars().all()
-    common_ids: set[str] = set()
-    for r in conn_rows:
-        ep = {e.get("role"): e.get("cosh_id") for e in (r.endpoints or [])}
-        if ep.get(COSH_TRADE_NAMES_CORE) == tn.cosh_id:
-            cn = ep.get(COSH_COMMON_NAMES_CORE)
-            if cn:
-                common_ids.add(cn)
-    if len(common_ids) != 1:
-        return None
-    return next(iter(common_ids))
-
-
 async def draft_timeline_from_paragraph(
     db: AsyncSession, req: AiTimelineDraftRequest,
 ) -> AiTimelineDraftResponse:
@@ -998,50 +927,6 @@ async def draft_timeline_from_paragraph(
                     resolutions_by_index[idx] = resolved
         except Exception as e:
             logger.warning("ai_timeline_draft_v25 call2 failed (non-fatal): %s", e)
-
-    # ── Brand → Common Name walk (v3.1) ──
-    # When COMMON_NAME didn't resolve to a cosh_ref via Call 2, check if
-    # the raw string Claude extracted (in either COMMON_NAME or BRAND_NAME)
-    # is actually a trade_name. If so, walk tradename_commonname → set
-    # COMMON_NAME to the resolved common_name cosh_id.
-    #
-    # Claude sometimes puts brand names into COMMON_NAME (e.g. "Aalgent"
-    # treated as a chemical) and sometimes into BRAND_NAME; this pass
-    # handles both. The trade_name catalog match requires an exact
-    # (case-insensitive) hit on a single trade_name AND a single parent
-    # common_name — anything ambiguous is left alone for the CM.
-    #
-    # BRAND_NAME intentionally NOT resolved — SA-level content doesn't
-    # bake in a specific brand (different clients stock different brands).
-    for idx, p in enumerate(valid_practices):
-        raw_elements = p.get("raw_elements") or {}
-        if not isinstance(raw_elements, dict):
-            continue
-        resolutions = resolutions_by_index.setdefault(idx, {})
-        resolved_common = resolutions.get("COMMON_NAME")
-        has_resolved_common = isinstance(resolved_common, str) and resolved_common.strip()
-        if has_resolved_common:
-            continue  # Call 2 already got it — don't override
-        # Candidate raw strings: BRAND_NAME first (where brand usually
-        # lives), then COMMON_NAME (where Claude sometimes misplaces brands).
-        candidates = []
-        for field in ("BRAND_NAME", "COMMON_NAME"):
-            raw = raw_elements.get(field)
-            if isinstance(raw, str) and raw.strip():
-                candidates.append((field, raw.strip()))
-        for field, candidate in candidates:
-            try:
-                common_id = await _lookup_common_name_from_brand(db, candidate)
-            except Exception as e:
-                logger.warning("ai_timeline_draft_v31 brand->common lookup failed: %s", e)
-                common_id = None
-            if common_id:
-                resolutions["COMMON_NAME"] = common_id
-                logger.info(
-                    "ai_timeline_draft_v31 brand->common backfill: %r (from %s) → common=%s",
-                    candidate, field, common_id,
-                )
-                break
 
     # ── Assemble DraftPractice list ──
     drafts: list[DraftPractice] = []
