@@ -102,9 +102,20 @@ class UnparsedSegment(BaseModel):
     reason: str
 
 
+class SkippedDuplicate(BaseModel):
+    """A paragraph intent that Claude flagged as already present on the
+    timeline. Prevents the CM from accidentally double-drafting a
+    practice that's already saved (common when re-drafting a modified
+    paragraph that still mentions some unchanged items)."""
+    text: str
+    existing_summary: str  # human-readable summary of the matched practice
+    reason: str
+
+
 class AiTimelineDraftResponse(BaseModel):
     drafts: list[DraftPractice] = []
     unparsed_segments: list[UnparsedSegment] = []
+    skipped_duplicates: list[SkippedDuplicate] = []
 
 
 # ── Per-L2 spec compiler ──────────────────────────────────────────────────────
@@ -260,6 +271,11 @@ Legend:
 ─── Plant-wise extras ───
 {plant_wise_rule}
 
+─── Existing practices already in this timeline ───
+{existing_practices_block}
+
+Rule: if any segment of the paragraph describes a practice that is substantially EQUIVALENT to one in the list above (same L2 + same primary identifier like COMMON_NAME / TITLE / N+P+K triple), put it in `skipped_duplicates` with {{text, existing_index, reason}} — do NOT draft it again. "Substantially equivalent" means same thing being done; small differences in dose are a modification not a duplicate (still draft those). If the list above is empty / says "none", skip this check entirely.
+
 ─── L2 routing rules (editorial — follow carefully) ───
 
 MANURES vs SOIL_AMENDMENTS:
@@ -293,6 +309,9 @@ Return ONLY valid JSON of this exact shape:
   ],
   "unparsed": [
     {{"text": "...", "reason": "..."}}
+  ],
+  "skipped_duplicates": [
+    {{"text": "...", "existing_index": 2, "reason": "same NPK triple + L2 as existing practice"}}
   ]
 }}
 
@@ -350,10 +369,97 @@ _PLANT_WISE_RULE_OFF = (
 )
 
 
+async def _fetch_existing_practices_summary(
+    db: AsyncSession, timeline_id: str,
+) -> tuple[str, list[str]]:
+    """Return (claude_block, flat_summaries) for existing practices on
+    this timeline. Each practice is rendered as one compact line with
+    L2 + cosh-resolved common name + key numeric element values.
+    Claude uses this to flag paragraph intents that would duplicate an
+    existing practice.
+
+    Returns ("none", []) when the timeline has no saved practices
+    (greenfield draft case)."""
+    from sqlalchemy import select
+    from app.modules.advisory.models import Practice, Element
+    from app.modules.sync.models import CoshCoreItem
+
+    practices = (await db.execute(
+        select(Practice).where(Practice.timeline_id == timeline_id)
+    )).scalars().all()
+    if not practices:
+        return "(none — this timeline has no saved practices yet)", []
+
+    # Pre-load every element row for these practices
+    pids = [p.id for p in practices]
+    elements = (await db.execute(
+        select(Element).where(Element.practice_id.in_(pids))
+    )).scalars().all()
+    elems_by_pid: dict[str, list[Element]] = {}
+    for e in elements:
+        elems_by_pid.setdefault(e.practice_id, []).append(e)
+
+    # Collect all cosh_refs we need to resolve to human names (COMMON_NAME,
+    # APPLICATION_METHOD, ITK_NAME, PLANTING_MATERIAL — the identity fields
+    # that make a practice recognisable)
+    IDENTITY_FIELDS = frozenset({
+        "COMMON_NAME", "APPLICATION_METHOD", "ITK_NAME",
+        "PLANTING_MATERIAL", "MATURITY_INDEX",
+    })
+    cosh_ids_to_resolve: set[str] = set()
+    for e in elements:
+        if e.element_type in IDENTITY_FIELDS and e.cosh_ref:
+            cosh_ids_to_resolve.add(e.cosh_ref)
+
+    cosh_name_by_id: dict[str, str] = {}
+    if cosh_ids_to_resolve:
+        core_rows = (await db.execute(
+            select(CoshCoreItem).where(
+                CoshCoreItem.cosh_id.in_(cosh_ids_to_resolve),
+            )
+        )).scalars().all()
+        for row in core_rows:
+            m = row.metadata_ or {}
+            tr = row.translations or {}
+            name = m.get("name") or tr.get("en") or row.cosh_id[:8]
+            cosh_name_by_id[row.cosh_id] = name
+
+    # Numeric / value elements that are meaningful for dedup identity
+    VALUE_FIELDS_INTEREST = frozenset({
+        "TITLE", "DOSAGE", "N_DOSAGE", "P_DOSAGE", "K_DOSAGE",
+        "QUANTITY", "DISTANCE", "TEMPERATURE", "TIME",
+        "DEPTH_OF_SOWING", "NUMBER_OF_PLANTS", "IRRIGATION_DURATION",
+        "BED_WIDTH", "PIT_LENGTH", "NO_OF_SEEDLINGS_PER_HILL",
+        "NO_OF_SEEDS_PER_HOLE",
+    })
+
+    lines: list[str] = []
+    flat_summaries: list[str] = []
+    for idx, p in enumerate(practices):
+        parts: list[str] = [f"[{idx}] {p.l2_type or '?'}"]
+        if p.common_name_cosh_id:
+            cn = cosh_name_by_id.get(p.common_name_cosh_id, p.common_name_cosh_id[:8])
+            parts.append(f"CN={cn}")
+        for e in sorted(elems_by_pid.get(p.id, []), key=lambda x: x.element_type):
+            if e.element_type in IDENTITY_FIELDS and e.cosh_ref:
+                nm = cosh_name_by_id.get(e.cosh_ref, e.cosh_ref[:8])
+                parts.append(f"{e.element_type}={nm}")
+            elif e.element_type in VALUE_FIELDS_INTEREST and e.value:
+                parts.append(f"{e.element_type}={e.value}")
+        if p.frequency_days:
+            parts.append(f"freq_days={p.frequency_days}")
+        line = " | ".join(parts)
+        lines.append(line)
+        flat_summaries.append(line)
+
+    return "\n".join(lines), flat_summaries
+
+
 def _call_claude_segment_and_classify(
     description: str,
     taxonomy: list[dict],
     crop_measure: Optional[str],
+    existing_practices_block: str,
 ) -> dict:
     import anthropic
 
@@ -368,6 +474,7 @@ def _call_claude_segment_and_classify(
         taxonomy_block=taxonomy_block,
         l2_spec_block=l2_spec_block,
         plant_wise_rule=plant_wise_rule,
+        existing_practices_block=existing_practices_block,
     )
     response = client.messages.create(
         model="claude-sonnet-4-6",
@@ -570,10 +677,21 @@ async def draft_timeline_from_paragraph(
             logger.warning("ai_timeline_draft_v25 crop_measure lookup failed: %s", e)
             crop_measure = None
 
+    # ── Existing-practices context (for dedup detection in Call 1) ──
+    existing_block = "(none — no timeline context supplied)"
+    existing_summaries: list[str] = []
+    if req.timeline_id:
+        try:
+            existing_block, existing_summaries = await _fetch_existing_practices_summary(
+                db, req.timeline_id,
+            )
+        except Exception as e:
+            logger.warning("ai_timeline_draft_v25 existing-practices fetch failed: %s", e)
+
     # ── Call 1 ──
     try:
         call1 = _call_claude_segment_and_classify(
-            req.description, taxonomy, crop_measure,
+            req.description, taxonomy, crop_measure, existing_block,
         )
     except Exception as e:
         logger.error("ai_timeline_draft_v25 call1 failed: %s", e)
@@ -581,6 +699,7 @@ async def draft_timeline_from_paragraph(
 
     raw_practices = call1.get("practices") or []
     unparsed_raw = call1.get("unparsed") or []
+    skipped_raw = call1.get("skipped_duplicates") or []
 
     unparsed: list[UnparsedSegment] = []
     for u in unparsed_raw:
@@ -589,6 +708,21 @@ async def draft_timeline_from_paragraph(
                 text=str(u["text"]),
                 reason=str(u.get("reason") or "unclassified"),
             ))
+
+    skipped: list[SkippedDuplicate] = []
+    for s_raw in skipped_raw:
+        if not isinstance(s_raw, dict) or not s_raw.get("text"):
+            continue
+        idx = s_raw.get("existing_index")
+        if isinstance(idx, int) and 0 <= idx < len(existing_summaries):
+            existing_summary = existing_summaries[idx]
+        else:
+            existing_summary = "(unspecified existing practice)"
+        skipped.append(SkippedDuplicate(
+            text=str(s_raw["text"]),
+            existing_summary=existing_summary,
+            reason=str(s_raw.get("reason") or "equivalent to an existing practice"),
+        ))
 
     # ── Validate taxonomy + assemble raw drafts ──
     valid_practices: list[dict] = []
@@ -748,4 +882,8 @@ async def draft_timeline_from_paragraph(
 
         drafts.append(draft)
 
-    return AiTimelineDraftResponse(drafts=drafts, unparsed_segments=unparsed)
+    return AiTimelineDraftResponse(
+        drafts=drafts,
+        unparsed_segments=unparsed,
+        skipped_duplicates=skipped,
+    )
