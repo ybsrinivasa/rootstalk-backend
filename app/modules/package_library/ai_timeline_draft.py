@@ -1,37 +1,34 @@
-"""Paragraph-to-Timeline AI drafter — v2 (2026-12-26).
+"""Paragraph-to-Timeline AI drafter — v2.5 (2026-12-27).
 
-The big-brother of v1 (ai_draft.py, single practice). CM types a prose
-description of an entire timeline window (e.g. "In the first two weeks
-after sowing, apply DAP 2 kg/acre once every 2 days via fertigation.
-Also spray chlorantraniliprole 0.5 ml/L if aphids appear on new shoots,
-repeat after 10 days. Check for fruit borer every 3 days."). Claude
-segments this into N practice intents and classifies each with
-L0/L1/L2 + extracts raw strings. A second Claude call resolves the
-raw strings against Cosh option lists for the practice's L2 — so "DAP"
-becomes the Di-Ammonium Phosphate cosh_id, "spray" becomes the foliar-
-spray cosh_id, and so on. Final output: N draft practice cards for the
-CM to review, edit, and save all at once.
+Per-L2 dynamic element extraction. CM types a prose description of a
+timeline window; Claude segments it into N practice intents, picks
+L0/L1/L2 from the full taxonomy, and extracts fields matching the
+chosen L2's actual element spec (not a one-size-fits-all pesticide
+shape). Then a second Claude call resolves cosh-dropdown strings (e.g.
+"DAP" → Di-Ammonium Phosphate cosh_id, "spray" → Foliar Spray cosh_id,
+"50 °C" → Celsius cosh_id) by matching against the L2's live Cosh
+option lists.
 
-Design frozen in memory 2026-12-26:
-    `project_paragraph_to_practice_v1_planned_2026_12_26.md`
+The design shift from v2.0: previously the response schema had a flat
+set of fields (common_name_cosh_id, application_method_cosh_id,
+dosage_qty, …) which only mapped cleanly onto ~20 of the 70 L2s (input
+pesticides, fertilizers, ITKS, general instructions). The other 50
+patterns — SPACING, SEED_TREATMENT, SOWING_*, PLANTING_SYSTEM,
+IRRIGATION, CULTURAL, POST_HARVEST, HARVESTING, MEDIA — have different
+element shapes (TEMPERATURE / TIME / DISTANCE / DEPTH_OF_SOWING /
+IRRIGATION_DURATION / NUMBER_OF_PLANTS / BED_WIDTH / PIT_LENGTH, etc.)
+that the v2.0 schema couldn't carry. v2.5 replaces the flat schema with
+a per-practice `elements` dict keyed by actual element field names, so
+whatever Claude extracts for the picked L2 flows through to the Edit
+modal / Save-all loop without translation.
 
-v2.0 scope (this file):
-    - Segment + classify (Call 1): L0 / L1 / L2 picked from taxonomy,
-      raw strings extracted for every applicable field
-    - Semantic option matching (Call 2): common_name + application_
-      method + dosage_unit resolved to cosh_ids via Claude (handles
-      DAP ≡ Di-Ammonium Phosphate, spray ≈ foliar spray, typos)
-    - Label-claim cross-check per draft (reuses v1)
-    - Brand + manufacturer returned as HINTS only (full resolution in
-      v2.1 — needs a cascade: common_name → manufacturers → brands)
-    - Unparsed segments returned with a reason for the CM to add
-      manually (never silently dropped)
+Design doc: `~/Downloads/ai-timeline-draft-v2.5-design-2026-12-27.md`
 
-Non-goals:
-    - Dual-write / rollback: the endpoint is read-only (draft generation
-      only); the save loop is on the frontend using the existing per-
-      pipe create endpoint
-    - Multilingual: English only for v2 (same baseline as v1)
+Scope frozen 2026-12-27 after YB walked the complete taxonomy (26
+element patterns, 70 L2s). Three deferred follow-ups noted at the end:
+    - brand-first inputs → backfill COMMON_NAME via upward cascade walk
+    - AND/OR relations + Conditional Questions from paragraphs
+    - media patterns (cosmetic coverage)
 """
 from __future__ import annotations
 
@@ -48,6 +45,14 @@ from app.modules.package_library.ai_draft import (
     cross_check_label_claim,
     LabelClaimFlag,
 )
+from app.services.l2_element_rules import (
+    L2_ELEMENT_RULES,
+    PLANT_WISE_EXTRA_FIELDS,
+    PLANT_WISE_EXTRAS_APPLY_TO,
+    applies_plant_wise_extras,
+    get_l2_spec,
+)
+from app.services.practice_taxonomy import get_practice_taxonomy
 
 logger = logging.getLogger(__name__)
 
@@ -57,40 +62,38 @@ logger = logging.getLogger(__name__)
 
 class AiTimelineDraftRequest(BaseModel):
     description: str
-    timeline_id: Optional[str] = None  # for logging; endpoint doesn't need it
+    timeline_id: Optional[str] = None
     crop_cosh_id: Optional[str] = None
+    # 2026-12-27 v2.5 — gates the plant-wise VOLUME_PER_PLANT +
+    # VOLUME_PER_PLANT_UNIT extras on the 11 input L2s that opt in
+    # (see PLANT_WISE_EXTRAS_APPLY_TO). Frontend passes the Package's
+    # crop measure. null / AREA_WISE → extras omitted.
+    crop_measure: Optional[str] = None
+
+
+class ElementValue(BaseModel):
+    """One element slot on a drafted practice. Exactly one of
+    (cosh_ref, value) is populated for resolved fields; `hint` holds
+    the raw string when resolution failed so the frontend can surface
+    it as a dropdown suggestion. All-None means Claude found nothing
+    for this field in the segment."""
+    cosh_ref: Optional[str] = None
+    value: Optional[str] = None
+    raw: Optional[str] = None
+    hint: Optional[str] = None
 
 
 class DraftPractice(BaseModel):
-    """One pre-filled practice candidate. Mirrors the shape of what the
-    CM would normally fill in on PracticeFormModal; frontend lets her
-    review + Edit + save."""
-    # Taxonomy (inferred by Call 1)
     l0: str
-    l1: Optional[str] = None
-    l2: Optional[str] = None
-    # Resolved element cosh_refs (filled by Call 2; null when ambiguous)
-    common_name_cosh_id: Optional[str] = None
-    application_method_cosh_id: Optional[str] = None
-    dosage_unit_cosh_id: Optional[str] = None
-    # Free-text / numeric fields pulled verbatim from Claude
-    dosage_qty: Optional[str] = None
-    frequency_days: Optional[int] = None
-    instructions: Optional[str] = None
-    # For NON_INPUT / INSTRUCTION L2s that have a TITLE field (e.g.
-    # GENERAL_INSTRUCTIONS). Null on input practices where Common Name
-    # is the practice label.
-    title: Optional[str] = None
-    # Hints the CM resolves manually in Edit (v2.0 doesn't resolve these)
-    common_name_hint: Optional[str] = None
-    application_method_hint: Optional[str] = None
-    dosage_unit_hint: Optional[str] = None
-    brand_hint: Optional[str] = None
-    manufacturer_hint: Optional[str] = None
-    # Per-draft diagnostics
-    confidence_note: Optional[str] = None
+    l1: str
+    l2: str
+    # Dict keyed by the exact element field names from the L2's spec
+    # (COMMON_NAME, DOSAGE, FORMULATION, TEMPERATURE, DEPTH_OF_SOWING,
+    # BED_WIDTH, REPEAT_INTERVAL, …). Only populated keys appear;
+    # omitted keys mean Claude didn't find anything for that field.
+    elements: dict[str, ElementValue] = {}
     label_claim_flag: Optional[LabelClaimFlag] = None
-    # The original segment of prose this draft came from (debug / UX)
+    confidence_note: Optional[str] = None
     source_segment: Optional[str] = None
 
 
@@ -104,27 +107,106 @@ class AiTimelineDraftResponse(BaseModel):
     unparsed_segments: list[UnparsedSegment] = []
 
 
-# ── Call 1 — segment + classify ───────────────────────────────────────────────
+# ── Per-L2 spec compiler ──────────────────────────────────────────────────────
+
+
+# Short human-friendly tag for each source type — tells Claude what
+# kind of value to extract (text / number / cosh dropdown / cosh
+# cascade / upload). Cascade fields and upload fields are typically
+# NOT extracted directly from the paragraph (cascade needs parent
+# field resolved first; uploads are manual) — Claude should leave
+# those as null for the CM to fill in Edit.
+_SOURCE_TAG = {
+    "text_box":          "text",
+    "text_area":         "text (long)",
+    "number_2dec":       "number",
+    "number_4dec":       "number",
+    "auto_calculated":   "auto",
+    "hyperlink":         "url (manual)",
+    "media_image":       "image upload (manual)",
+    "media_audio":       "audio upload (manual)",
+    "media_video":       "video upload (manual)",
+}
+
+
+def _source_tag(source: str) -> str:
+    """One-line tag describing the element source for Claude."""
+    if source in _SOURCE_TAG:
+        return _SOURCE_TAG[source]
+    if source.startswith("cosh_core:"):
+        slug = source.split(":", 1)[1]
+        return f"cosh dropdown ({slug})"
+    if source.startswith("cosh_cascade:"):
+        slug = source.split(":", 1)[1]
+        return f"cosh cascade ({slug}) — leave null; CM resolves in Edit"
+    return source
+
+
+def _l1_for_l2(l2_id: str, taxonomy: list[dict]) -> tuple[Optional[str], Optional[str]]:
+    """Return (L0, L1) that contain this L2. None if not found."""
+    for l0 in taxonomy:
+        for l1 in l0.get("l1", []):
+            for l2 in l1.get("l2", []):
+                if l2["id"] == l2_id:
+                    return l0["id"], l1["id"]
+    return None, None
+
+
+def _compile_l2_spec_block(taxonomy: list[dict], crop_measure: Optional[str]) -> str:
+    """Render every known L2 as one compact line with its element spec.
+
+    Shape per line:
+        L2_ID [L0/L1 · flags] : FIELD* (tag), FIELD (tag), …
+    where * = mandatory and `flags` includes any of
+    {frequency-based, is_special_input, plant-wise}.
+
+    When `crop_measure == "PLANT_WISE"`, the plant-wise-opt-in L2s
+    get VOLUME_PER_PLANT + VOLUME_PER_PLANT_UNIT appended inline so
+    Claude sees them as extractable for THIS request.
+    """
+    lines: list[str] = []
+    for l2_id, spec in L2_ELEMENT_RULES.items():
+        l0_id, l1_id = _l1_for_l2(l2_id, taxonomy)
+        if not l0_id or not l1_id:
+            continue  # defensive; every L2 should be in taxonomy
+
+        # Compose flag tags
+        flags = []
+        if spec.frequency_based:
+            flags.append("frequency-based")
+        if spec.is_special_input:
+            flags.append("special-input")
+        if spec.plant_wise_extras:
+            flags.append("plant-wise opt-in")
+        flag_s = (" · " + ", ".join(flags)) if flags else ""
+
+        # Fields line
+        field_parts: list[str] = []
+        for f in spec.fields:
+            if f.source == "auto_calculated":
+                continue  # Claude shouldn't extract auto-calculated
+            mandatory_mark = "*" if f.mandatory else ""
+            field_parts.append(f"{f.name}{mandatory_mark} ({_source_tag(f.source)})")
+
+        # Plant-wise extras appended for this request if applicable
+        if (
+            crop_measure == "PLANT_WISE"
+            and l2_id in PLANT_WISE_EXTRAS_APPLY_TO
+        ):
+            for f in PLANT_WISE_EXTRA_FIELDS:
+                mandatory_mark = "*" if f.mandatory else ""
+                field_parts.append(
+                    f"{f.name}{mandatory_mark} ({_source_tag(f.source)})"
+                )
+
+        fields_s = ", ".join(field_parts) if field_parts else "(no extractable fields)"
+        lines.append(f"{l2_id} [{l0_id}/{l1_id}{flag_s}]: {fields_s}")
+
+    return "\n".join(lines)
 
 
 def _format_taxonomy_for_prompt(taxonomy: list[dict]) -> str:
-    """Render the taxonomy tree as a compact, Claude-readable list.
-
-    Shape:
-        INPUT
-          PESTICIDE
-            CHEMICAL_PESTICIDES
-            MICROBIAL_PESTICIDES
-            ...
-          FERTILIZER
-            CHEMICAL_FERTILIZER_FERTIGATION_PRODUCTS
-            ...
-        NON_INPUT
-          ...
-
-    The `id` strings are what Claude must return — NOT the human labels.
-    Claude's return values are validated against `TAXONOMY_SET` below.
-    """
+    """Render the L0/L1/L2 tree (same as v2.0)."""
     lines = []
     for l0 in taxonomy:
         lines.append(l0["id"])
@@ -135,77 +217,57 @@ def _format_taxonomy_for_prompt(taxonomy: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def _taxonomy_set(taxonomy: list[dict]) -> set[tuple[str, Optional[str], Optional[str]]]:
-    """All valid (l0, l1, l2) triples. Claude return values are matched
-    against this set; anything that doesn't match drops to unparsed."""
-    out: set[tuple[str, Optional[str], Optional[str]]] = set()
+def _taxonomy_set(taxonomy: list[dict]) -> set[tuple[str, str, str]]:
+    """Valid (L0, L1, L2) triples with all three populated."""
+    out: set[tuple[str, str, str]] = set()
     for l0 in taxonomy:
-        out.add((l0["id"], None, None))  # L0-only (non-input bare rows)
         for l1 in l0.get("l1", []):
-            out.add((l0["id"], l1["id"], None))
             for l2 in l1.get("l2", []):
                 out.add((l0["id"], l1["id"], l2["id"]))
     return out
 
 
-_SEGMENT_SYSTEM_PROMPT_TEMPLATE = """You are helping a Content Manager author a set of crop-advisory practices inside a Timeline window. The user will give you a paragraph in English (sometimes imperfect grammar; farmer-vernacular terms are fine; typos acceptable).
+# ── Call 1 prompt ─────────────────────────────────────────────────────────────
+
+
+_SEGMENT_SYSTEM_PROMPT_TEMPLATE = """You are helping a Content Manager author a set of crop-advisory practices inside a Timeline window. The user will give you a paragraph in English (imperfect grammar is fine; typos acceptable).
 
 Your job: split the paragraph into individual practice intents, and for each one return:
-  - "segment_text": the substring of the user's paragraph this intent came from (approximate; for traceability only)
-  - "l0", "l1", "l2": the practice taxonomy triple, picked from the list below. STRONG PREFERENCE: try hard to classify every actionable practice. Non-chemical actions have taxonomy slots too:
-      * Scouting / monitoring / observation / general advice → INSTRUCTION / GENERAL / GENERAL_INSTRUCTIONS (catch-all)
-      * Cultural practices (pruning, staking, thinning, earthing-up, top-dressing, nipping, etc.) → NON_INPUT / CULTURAL / CULTURAL_*
-      * Irrigation (drip, sprinkler, furrow, flood, basin) → NON_INPUT / IRRIGATION / WATER_*
-      * Sowing / planting (line, broadcasting, dibbling, transplanting, raised beds, etc.) → NON_INPUT / SOWING_METHOD / SOWING_*
-      * Seed treatment (hot water, sun drying, soaking, etc.) → NON_INPUT / SEED_TREATMENT / SEED_TREATMENT_*
-      * Weed management → NON_INPUT / WEED_MANAGEMENT / WEED_MANUAL
-      * Harvesting, post-harvest handling → NON_INPUT / HARVESTING or POST_HARVEST / ...
-      * Spacing, planting system → NON_INPUT / SPACING or PLANTING_SYSTEM / ...
-    Use `unparsed` ONLY when the segment is genuinely non-actionable (weather commentary, pleasantries, broken text).
-  - "raw": a dict of raw strings for the fields you can identify in this intent:
-      - "chemical" (string): the PRIMARY INPUT IDENTIFIER for this practice — the thing that would go in the "Common Name" dropdown for its L2. Varies by L2:
-          * For chemical / microbial / botanical pesticides: the active ingredient (e.g. "Imidacloprid", "Mancozeb", "Bacillus subtilis", "Neem oil")
-          * For chemical fertilizers: the fertiliser salt or product name (e.g. "DAP", "Urea", "MOP", "NPK 19-19-19")
-          * For insect traps: the trap type (e.g. "Blue Sticky Trap", "Yellow Sticky Trap", "Pheromone Trap", "Light Trap")
-          * For biocontrol agents: the agent name (e.g. "Trichoderma viride", "Beauveria bassiana")
-          * For irrigation / cultural / sowing practices: null (these L2s typically don't have a Common Name)
-        Do NOT return brand names here; those go in "brand" below.
-      - "brand" (string): the commercial product name if mentioned (e.g. "Confidor", "Admire")
-      - "manufacturer" (string): the maker if mentioned (e.g. "Bayer", "Syngenta")
-      - "dose_qty" (string): numeric dose quantity ("0.3", "2", "0.5-1", "10")
-      - "dose_unit" (string): the dose unit as written ("ml/L", "g/L", "kg/acre", "ml per plant", "traps/acre", etc.)
-      - "application_method" (string): the method as written ("spray", "drench", "fertigation", "broadcast", "foliar spray", "set up", etc.)
-      - "frequency_days" (integer): if the practice should be repeated every N days ("every 10 days" → 10, "weekly" → 7, "fortnightly" → 14, "monthly" → 30). Also applies to monitoring / scouting practices ("check for borer every 3 days" → 3) — the GENERAL_INSTRUCTIONS L2 has a Repeat Interval field that reads from here.
-      - "title" (string): a short imperative phrase naming the practice (3-6 words), suitable for display as a title. Applies mainly to NON_INPUT and INSTRUCTION L2s that have a TITLE field — e.g. "Check for fruit borer" / "Prune lateral branches" / "Apply drip irrigation" / "Hand-weed around the base". For INPUT practices (pesticides, fertilizers) the Common Name already serves as the practice label — return null for title on those. Leave null when unsure.
-      - "instructions" (string): the LEFTOVER guidance from the user's intent — the parts that AREN'T already captured by the structured fields above (title, chemical, brand, manufacturer, dose_qty, dose_unit, application_method, frequency_days). Do NOT restate any of those. Capture ONLY the extra context, e.g. "in the morning only" / "cover the whole plant" / "if infestation persists" / "wear gloves" / "spread evenly" / "scout 5 plants per acre at random". If every detail is already in a structured field, return null — do not pad.
+  - "segment_text": the substring of the user's paragraph this intent came from (for traceability)
+  - "l0", "l1", "l2": the practice taxonomy triple, picked from the list below
+  - "raw_elements": a dict keyed by the exact ELEMENT FIELD NAMES of the chosen L2 (see the per-L2 spec below) — value is the raw string you extracted from the paragraph for that field. Only include fields you can actually identify in the segment; omit fields the user didn't mention (DO NOT invent values).
 
-For fields you cannot identify in the intent, return null — DO NOT invent values.
+Return `unparsed` only when the segment is genuinely non-actionable (weather commentary, pleasantries, broken text). Try HARD to classify every actionable practice — the taxonomy has slots for scouting (INSTRUCTION/GENERAL/GENERAL_INSTRUCTIONS), cultural practices (NON_INPUT/CULTURAL/*), irrigation (NON_INPUT/IRRIGATION/WATER_*), sowing (NON_INPUT/SOWING_METHOD/*), seed treatment (NON_INPUT/SEED_TREATMENT/*), post-harvest (NON_INPUT/POST_HARVEST/*), and more.
 
-If a segment of the paragraph cannot be mapped to any (l0, l1, l2) triple from the taxonomy, put it in "unparsed" with a short "reason".
-
-The taxonomy triples you must pick from (return the ID strings exactly, case sensitive):
-
+─── Taxonomy (L0 → L1 → L2, 70 L2s total) ───
 {taxonomy_block}
 
-Return ONLY valid JSON of this shape:
+─── Per-L2 element specs ───
+Legend:
+  *                        = mandatory
+  (text)                   = short free text; (text (long)) = multi-line
+  (number)                 = numeric value only
+  (cosh dropdown <slug>)   = Cosh-backed option — return the raw string the user typed; a second step resolves it to the matching option
+  (cosh cascade <slug>)    = depends on another field being resolved first — LEAVE NULL (CM resolves in Edit)
+  (image/audio/url upload) = manual uploads — LEAVE NULL
+  (auto)                   = system-computed; never extract
+
+{l2_spec_block}
+
+─── Plant-wise extras ───
+{plant_wise_rule}
+
+─── Output JSON ───
+Return ONLY valid JSON of this exact shape:
 
 {{
   "practices": [
     {{
       "segment_text": "...",
-      "l0": "INPUT",
-      "l1": "FERTILIZER",
-      "l2": "CHEMICAL_FERTILIZER_FERTIGATION_PRODUCTS",
-      "raw": {{
-        "chemical": "DAP",
-        "brand": null,
-        "manufacturer": null,
-        "dose_qty": "2",
-        "dose_unit": "kg/acre",
-        "application_method": "fertigation",
-        "frequency_days": 2,
-        "title": null,
-        "instructions": null
+      "l0": "...", "l1": "...", "l2": "...",
+      "raw_elements": {{
+        "<ELEMENT_FIELD_NAME>": "<raw string>",
+        ...
       }}
     }}
   ],
@@ -214,25 +276,80 @@ Return ONLY valid JSON of this shape:
   ]
 }}
 
-No markdown, no commentary.
+Two concrete examples:
+
+Example 1 — INPUT practice (chemical fertigation):
+  Input: "In the first two weeks after sowing, apply DAP 2 kg per acre once every 2 days via fertigation."
+  Output:
+    {{
+      "segment_text": "In the first two weeks after sowing, apply DAP 2 kg per acre once every 2 days via fertigation.",
+      "l0": "INPUT", "l1": "FERTILIZER", "l2": "CHEMICAL_FERTILIZER_FERTIGATION_PRODUCTS",
+      "raw_elements": {{
+        "COMMON_NAME": "DAP",
+        "APPLICATION_METHOD": "fertigation",
+        "DOSAGE": "2",
+        "DOSAGE_UNIT": "kg/acre",
+        "FERTIGATION_INTERVAL": "2"
+      }}
+    }}
+  Note: FORMULATION, MANUFACTURER, BRAND_NAME left out — user didn't mention them. INSTRUCTIONS left out — all content captured by structured fields.
+
+Example 2 — NON_INPUT practice (seed treatment):
+  Input: "Treat seeds with hot water at 50 °C for 30 minutes before sowing."
+  Output:
+    {{
+      "segment_text": "Treat seeds with hot water at 50 °C for 30 minutes before sowing.",
+      "l0": "NON_INPUT", "l1": "SEED_TREATMENT", "l2": "SEED_TREATMENT_HOT_WATER",
+      "raw_elements": {{
+        "TEMPERATURE": "50",
+        "TEMPERATURE_UNIT": "°C",
+        "TIME": "30",
+        "TIME_UNIT": "minutes",
+        "INSTRUCTIONS": "Treat before sowing."
+      }}
+    }}
+  Note: "before sowing" is contextual leftover not captured by TIME/TEMPERATURE fields — lives in INSTRUCTIONS.
+
+No markdown, no commentary — only the JSON.
 """
 
 
-def _call_claude_segment_and_classify(
-    description: str, taxonomy: list[dict],
-) -> dict:
-    """Synchronous Claude call for segmentation + classification.
+_PLANT_WISE_RULE_ON = (
+    "The crop is PLANT-WISE. For L2s tagged 'plant-wise opt-in' above, "
+    "ALSO extract VOLUME_PER_PLANT (number) and VOLUME_PER_PLANT_UNIT "
+    "(cosh dropdown, volume_unit) if the user mentions a per-plant dose "
+    "(e.g. 'apply 10 ml per plant'). These extras are already inlined "
+    "into the field lists for those L2s above."
+)
+_PLANT_WISE_RULE_OFF = (
+    "The crop is AREA-WISE (or not specified). Plant-wise extras "
+    "(VOLUME_PER_PLANT / VOLUME_PER_PLANT_UNIT) do NOT apply — do not "
+    "extract them."
+)
 
-    Returns {"practices": [...], "unparsed": [...]} or raises.
-    """
+
+def _call_claude_segment_and_classify(
+    description: str,
+    taxonomy: list[dict],
+    crop_measure: Optional[str],
+) -> dict:
     import anthropic
 
     client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
     taxonomy_block = _format_taxonomy_for_prompt(taxonomy)
-    prompt = _SEGMENT_SYSTEM_PROMPT_TEMPLATE.format(taxonomy_block=taxonomy_block)
+    l2_spec_block = _compile_l2_spec_block(taxonomy, crop_measure)
+    plant_wise_rule = (
+        _PLANT_WISE_RULE_ON if crop_measure == "PLANT_WISE"
+        else _PLANT_WISE_RULE_OFF
+    )
+    prompt = _SEGMENT_SYSTEM_PROMPT_TEMPLATE.format(
+        taxonomy_block=taxonomy_block,
+        l2_spec_block=l2_spec_block,
+        plant_wise_rule=plant_wise_rule,
+    )
     response = client.messages.create(
         model="claude-sonnet-4-6",
-        max_tokens=4000,  # bigger budget — N practices with raw dicts
+        max_tokens=4000,
         system=prompt,
         messages=[{"role": "user", "content": description.strip()}],
     )
@@ -242,7 +359,7 @@ def _call_claude_segment_and_classify(
         if raw.startswith("json"):
             raw = raw[4:]
     logger.info(
-        "ai_timeline_draft_call1 in=%d out=%d stop=%s",
+        "ai_timeline_draft_v25_call1 in=%d out=%d stop=%s",
         response.usage.input_tokens,
         response.usage.output_tokens,
         response.stop_reason,
@@ -250,92 +367,117 @@ def _call_claude_segment_and_classify(
     return json.loads(raw)
 
 
-# ── Call 2 — semantic option matching ────────────────────────────────────────
+# ── Call 2 — Cosh option resolution ───────────────────────────────────────────
 
 
-async def _fetch_l2_option_lists(
-    db: AsyncSession, l2: str,
-) -> dict[str, list[dict]]:
-    """Load Cosh option lists for the three fields we auto-resolve.
+async def _fetch_options_for_element(
+    db: AsyncSession, l2: str, element_name: str, source: str,
+) -> list[dict]:
+    """Return [{cosh_id, name}, ...] for a single cosh-backed element.
 
-    Returns {"common_name": [...], "application_method": [...],
-    "dosage_unit": [...]}. Each value is a list of {"cosh_id", "name"}.
-    """
+    Dispatches to the right /cosh/options/* service based on source slug.
+    Cascade fields return [] (we don't resolve those in v2.5 — CM
+    handles via the cascade dropdowns in Edit)."""
     from app.services.cosh_options_view import (
         list_common_names_for_l2,
         list_application_methods_for_l2,
         list_units_for_l2,
     )
-    out: dict[str, list[dict]] = {}
+    if not source.startswith("cosh_core:"):
+        return []  # cascade + non-cosh sources skipped
+    slug = source.split(":", 1)[1]
     try:
-        cn = await list_common_names_for_l2(db, l2)
-        out["common_name"] = [{"cosh_id": x["cosh_id"], "name": x["name"]} for x in cn]
+        if slug == "common_name":
+            rows = await list_common_names_for_l2(db, l2)
+        elif slug == "application_method":
+            rows = await list_application_methods_for_l2(db, l2)
+        elif slug in (
+            "dosage_unit", "volume_unit", "distance_unit",
+            "temperature_unit", "time_unit", "number_unit",
+            "irrigation_unit",
+        ):
+            # units_data core — the service accepts the unit_type slug
+            rows = await list_units_for_l2(db, l2, slug)
+        elif slug == "formulation":
+            # FORMULATION as cosh_core (not cascade) only on certain L2s
+            # (CHEMICAL_FERTILIZER_PRODUCTS, CHEMICAL_FERTILIZERS_NPK_DOSAGES,
+            # FERTIGATION_NPK_DOSAGES). list_formulations isn't a thing
+            # yet — fall back to the generic fetcher via practice_taxonomy.
+            # For v2.5 we skip resolving FORMULATION-cosh-core (rare path)
+            # and leave as hint; CM picks in Edit.
+            return []
+        elif slug in ("planting_material", "itk_name", "maturity_index"):
+            # Non-input core types (planting material, ITK name, maturity).
+            # No dedicated list_* service; skip in v2.5 (rare — CM resolves
+            # in Edit).
+            return []
+        else:
+            return []
     except Exception as e:
-        logger.warning("fetch common_names for L2=%s failed: %s", l2, e)
-        out["common_name"] = []
-    try:
-        am = await list_application_methods_for_l2(db, l2)
-        out["application_method"] = [{"cosh_id": x["cosh_id"], "name": x["name"]} for x in am]
-    except Exception as e:
-        logger.warning("fetch application_methods for L2=%s failed: %s", l2, e)
-        out["application_method"] = []
-    try:
-        du = await list_units_for_l2(db, l2, "dosage_unit")
-        out["dosage_unit"] = [{"cosh_id": x["cosh_id"], "name": x["name"]} for x in du]
-    except Exception as e:
-        logger.warning("fetch dosage_units for L2=%s failed: %s", l2, e)
-        out["dosage_unit"] = []
-    return out
+        logger.warning(
+            "fetch options l2=%s element=%s slug=%s failed: %s",
+            l2, element_name, slug, e,
+        )
+        return []
+    return [{"cosh_id": x["cosh_id"], "name": x["name"]} for x in rows]
 
 
-_RESOLVE_SYSTEM_PROMPT = """You are helping resolve raw user-typed strings into exact option IDs from a vocabulary. For each practice item given, match the raw string for each field against the provided options list for that field, and return the matching option's `cosh_id` — or null if there's no clear semantic match.
+_RESOLVE_SYSTEM_PROMPT = """You are helping resolve raw user-typed strings into exact Cosh option cosh_ids. For each practice item in the input, each field has a raw string and a list of available options (with cosh_id + name). Match the raw string to the best option semantically.
 
-Semantic matching: "DAP" matches "Di-Ammonium Phosphate" (synonyms). "spray" matches "Foliar Spray" (same concept). "ml/L" matches "ml/litre". "fertigation" matches "Apply Through Drip Irrigation". "Blue Sticky Trap" matches "Blue Sticky Trap" even if the Cosh entry is pluralised or has small spelling variants. Handle common typos ("chloratraniprole" → "Chlorantraniliprole"). Be CONFIDENT about synonyms you know (DAP, MOP, Urea, common Indian pesticide names, trap types, biocontrol agents). Return null ONLY when you have NO clear semantic match — do NOT guess.
+Match guidance:
+- "DAP" ↔ "Di-Ammonium Phosphate" (synonyms)
+- "spray" ↔ "Foliar Spray" (same concept)
+- "fertigation" ↔ "Apply Through Drip Irrigation"
+- "ml/L" ↔ "ml/litre"
+- "°C" ↔ "Celsius" / "Degree Celsius"
+- "minutes" ↔ "Minutes" / "Minute"
+- "Blue Sticky Trap" ↔ pluralised / variant spellings in Cosh
+- Handle common typos ("chloratraniprole" ↔ "Chlorantraniliprole")
+
+Be CONFIDENT about synonyms you know. Return null ONLY when you have no clear semantic match — do NOT guess.
 
 Return ONLY valid JSON of this shape:
-
 {
   "resolutions": [
     {
       "practice_index": 0,
-      "common_name_cosh_id": "uuid-or-null",
-      "application_method_cosh_id": "uuid-or-null",
-      "dosage_unit_cosh_id": "uuid-or-null"
+      "resolved": {
+        "COMMON_NAME": "uuid-or-null",
+        "APPLICATION_METHOD": "uuid-or-null",
+        ...
+      }
     }
   ]
 }
-
 No markdown, no commentary.
 """
 
 
-def _call_claude_resolve_options(
-    practices_with_options: list[dict],
-) -> dict:
-    """Synchronous Claude call for option resolution.
-
-    `practices_with_options` is a list of dicts, each:
+def _call_claude_resolve_options(practices_with_options: list[dict]) -> dict:
+    """Batched resolution call. `practices_with_options` is a list of:
         {
           "practice_index": int,
-          "raw": {"chemical": ..., "application_method": ..., "dose_unit": ...},
-          "options": {
-            "common_name": [{"cosh_id", "name"}, ...],
-            "application_method": [...],
-            "dosage_unit": [...]
+          "l2": str,
+          "fields": {
+            "<FIELD_NAME>": {
+              "raw": "<user string>",
+              "options": [{"cosh_id", "name"}, ...]
+            },
+            ...
           }
         }
-
-    Returns {"resolutions": [...]} or raises.
-    """
+    Returns {"resolutions": [{"practice_index", "resolved": {<FIELD>: cosh_id|null}}]}."""
     import anthropic
 
+    if not practices_with_options:
+        return {"resolutions": []}
     client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
-    user_payload = json.dumps(practices_with_options, ensure_ascii=False)
+    payload = json.dumps(practices_with_options, ensure_ascii=False)
     response = client.messages.create(
         model="claude-sonnet-4-6",
-        max_tokens=2000,
+        max_tokens=3000,
         system=_RESOLVE_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": user_payload}],
+        messages=[{"role": "user", "content": payload}],
     )
     raw = response.content[0].text.strip()
     if raw.startswith("```"):
@@ -343,7 +485,7 @@ def _call_claude_resolve_options(
         if raw.startswith("json"):
             raw = raw[4:]
     logger.info(
-        "ai_timeline_draft_call2 in=%d out=%d stop=%s",
+        "ai_timeline_draft_v25_call2 in=%d out=%d stop=%s",
         response.usage.input_tokens,
         response.usage.output_tokens,
         response.stop_reason,
@@ -354,19 +496,8 @@ def _call_claude_resolve_options(
 # ── Orchestration ─────────────────────────────────────────────────────────────
 
 
-def _frequency_days_from_raw(v) -> Optional[int]:
-    """Validate frequency_days from Claude's raw output."""
-    if isinstance(v, int) and 1 <= v <= 365:
-        return v
-    if isinstance(v, str) and v.strip().isdigit():
-        n = int(v.strip())
-        if 1 <= n <= 365:
-            return n
-    return None
-
-
-def _dose_qty_from_raw(v) -> Optional[str]:
-    """Accept string like '0.3', '2', '0.5-1'. Reject non-numeric."""
+def _validate_number_string(v) -> Optional[str]:
+    """Numeric element value — must contain at least one digit."""
     if v is None:
         return None
     s = str(v).strip()
@@ -377,33 +508,38 @@ def _dose_qty_from_raw(v) -> Optional[str]:
     return None
 
 
-def _validate_against_taxonomy(
-    l0: Optional[str], l1: Optional[str], l2: Optional[str],
-    taxo_set: set,
-) -> bool:
-    return (l0, l1, l2) in taxo_set
+def _spec_fields_for_request(
+    l2_id: str, crop_measure: Optional[str],
+) -> tuple:
+    """Return the field tuple for this L2, including plant-wise extras
+    when applicable. Mirrors `list_l2_elements` from practice_taxonomy."""
+    spec = get_l2_spec(l2_id)
+    if spec is None:
+        return ()
+    fields = list(spec.fields)
+    if crop_measure == "PLANT_WISE" and applies_plant_wise_extras(l2_id):
+        fields.extend(PLANT_WISE_EXTRA_FIELDS)
+    return tuple(fields)
 
 
 async def draft_timeline_from_paragraph(
     db: AsyncSession, req: AiTimelineDraftRequest,
 ) -> AiTimelineDraftResponse:
-    """Full v2 pipeline: Claude segment+classify → Claude resolve options
-    → label-claim cross-check per draft. Any step can degrade; the
-    response is always an AiTimelineDraftResponse (possibly empty)."""
     if not settings.anthropic_api_key:
-        logger.warning("ai_timeline_draft called but ANTHROPIC_API_KEY not set")
+        logger.warning("ai_timeline_draft_v25 called but ANTHROPIC_API_KEY not set")
         return AiTimelineDraftResponse()
 
-    from app.services.practice_taxonomy import get_practice_taxonomy
     taxonomy = get_practice_taxonomy()
     taxo_set = _taxonomy_set(taxonomy)
 
     # ── Call 1 ──
     try:
-        call1 = _call_claude_segment_and_classify(req.description, taxonomy)
+        call1 = _call_claude_segment_and_classify(
+            req.description, taxonomy, req.crop_measure,
+        )
     except Exception as e:
-        logger.error("ai_timeline_draft call1 failed: %s", e)
-        raise  # endpoint maps to 503
+        logger.error("ai_timeline_draft_v25 call1 failed: %s", e)
+        raise
 
     raw_practices = call1.get("practices") or []
     unparsed_raw = call1.get("unparsed") or []
@@ -416,8 +552,7 @@ async def draft_timeline_from_paragraph(
                 reason=str(u.get("reason") or "unclassified"),
             ))
 
-    # Validate each returned practice's taxonomy triple. Invalid triples
-    # drop to unparsed — never silently accepted.
+    # ── Validate taxonomy + assemble raw drafts ──
     valid_practices: list[dict] = []
     for p in raw_practices:
         if not isinstance(p, dict):
@@ -426,19 +561,13 @@ async def draft_timeline_from_paragraph(
         l1 = p.get("l1")
         l2 = p.get("l2")
         seg = p.get("segment_text") or ""
-        if not l0:
-            unparsed.append(UnparsedSegment(text=seg, reason="missing L0"))
-            continue
-        # The create endpoint REQUIRES l1 + l2 (schemas.PracticeCreateIn).
-        # Partial classifications (L0-only, L0+L1) can't be saved even
-        # after the CM reviews — drop to unparsed with a clear reason.
-        if not l1 or not l2:
+        if not l0 or not l1 or not l2:
             unparsed.append(UnparsedSegment(
                 text=seg,
-                reason=f"incomplete taxonomy (need L0/L1/L2 — got {l0}/{l1 or '-'}/{l2 or '-'})",
+                reason=f"incomplete taxonomy (got {l0}/{l1}/{l2})",
             ))
             continue
-        if not _validate_against_taxonomy(l0, l1, l2, taxo_set):
+        if (l0, l1, l2) not in taxo_set:
             unparsed.append(UnparsedSegment(
                 text=seg,
                 reason=f"invalid taxonomy triple: {l0}/{l1}/{l2}",
@@ -446,118 +575,138 @@ async def draft_timeline_from_paragraph(
             continue
         valid_practices.append(p)
 
-    # ── Call 2 (only for practices with an L2 that has element fields) ──
-    # Group by L2 so we fetch option lists once per L2.
-    # Build payload for Claude.
+    # ── Gather cosh-backed fields per practice for Call 2 ──
     resolve_payload: list[dict] = []
-    options_by_index: dict[int, dict] = {}
     for idx, p in enumerate(valid_practices):
-        l2 = p.get("l2")
-        if not l2:
+        l2_id = p["l2"]
+        raw_elements = p.get("raw_elements") or {}
+        if not isinstance(raw_elements, dict):
             continue
-        raw = p.get("raw") or {}
-        chem = raw.get("chemical")
-        method = raw.get("application_method")
-        unit = raw.get("dose_unit")
-        if not (chem or method or unit):
-            # Nothing to resolve for this practice
-            continue
-        try:
-            opts = await _fetch_l2_option_lists(db, l2)
-        except Exception as e:
-            logger.warning("fetch options for L2=%s failed: %s", l2, e)
-            continue
-        options_by_index[idx] = opts
-        resolve_payload.append({
-            "practice_index": idx,
-            "raw": {
-                "chemical": chem,
-                "application_method": method,
-                "dose_unit": unit,
-            },
-            "options": {
-                "common_name": opts["common_name"],
-                "application_method": opts["application_method"],
-                "dosage_unit": opts["dosage_unit"],
-            },
-        })
+        spec_fields = _spec_fields_for_request(l2_id, req.crop_measure)
+        cosh_backed_fields: dict[str, dict] = {}
+        for f in spec_fields:
+            if not f.source.startswith("cosh_core:"):
+                continue
+            raw_str = raw_elements.get(f.name)
+            if not isinstance(raw_str, str) or not raw_str.strip():
+                continue
+            options = await _fetch_options_for_element(
+                db, l2_id, f.name, f.source,
+            )
+            if not options:
+                # No options loaded (service skipped or empty) — stays
+                # as hint on the draft card.
+                continue
+            cosh_backed_fields[f.name] = {
+                "raw": raw_str.strip(),
+                "options": options,
+            }
+        if cosh_backed_fields:
+            resolve_payload.append({
+                "practice_index": idx,
+                "l2": l2_id,
+                "fields": cosh_backed_fields,
+            })
 
-    resolutions_by_index: dict[int, dict] = {}
+    # ── Call 2 (batched across all practices) ──
+    resolutions_by_index: dict[int, dict[str, Optional[str]]] = {}
     if resolve_payload:
         try:
             call2 = _call_claude_resolve_options(resolve_payload)
             for res in call2.get("resolutions") or []:
                 idx = res.get("practice_index")
-                if isinstance(idx, int):
-                    resolutions_by_index[idx] = res
+                resolved = res.get("resolved") or {}
+                if isinstance(idx, int) and isinstance(resolved, dict):
+                    resolutions_by_index[idx] = resolved
         except Exception as e:
-            # Call 2 failure is non-fatal — drafts come back without
-            # resolved cosh_ids; CM resolves manually in Edit.
-            logger.warning("ai_timeline_draft call2 failed (non-fatal): %s", e)
+            logger.warning("ai_timeline_draft_v25 call2 failed (non-fatal): %s", e)
 
-    # ── Assemble drafts ──
+    # ── Assemble DraftPractice list ──
     drafts: list[DraftPractice] = []
     for idx, p in enumerate(valid_practices):
-        raw = p.get("raw") or {}
-        chem = raw.get("chemical")
-        method = raw.get("application_method")
-        unit = raw.get("dose_unit")
-        brand = raw.get("brand")
-        manufacturer = raw.get("manufacturer")
-        res = resolutions_by_index.get(idx, {})
-        common_name_cosh_id = res.get("common_name_cosh_id") if isinstance(res, dict) else None
-        application_method_cosh_id = res.get("application_method_cosh_id") if isinstance(res, dict) else None
-        dosage_unit_cosh_id = res.get("dosage_unit_cosh_id") if isinstance(res, dict) else None
+        l2_id = p["l2"]
+        raw_elements = p.get("raw_elements") or {}
+        if not isinstance(raw_elements, dict):
+            raw_elements = {}
+        spec_fields = _spec_fields_for_request(l2_id, req.crop_measure)
+        resolutions = resolutions_by_index.get(idx, {})
 
-        # Hints: raw string shown to CM only when we did NOT resolve
-        # (ambiguous or not-in-vocabulary). Resolved cosh_ref removes
-        # the hint since the dropdown will be auto-selected.
-        common_name_hint = chem if (chem and not common_name_cosh_id) else None
-        application_method_hint = method if (method and not application_method_cosh_id) else None
-        dosage_unit_hint = unit if (unit and not dosage_unit_cosh_id) else None
-
-        dose_qty = _dose_qty_from_raw(raw.get("dose_qty"))
-        freq = _frequency_days_from_raw(raw.get("frequency_days"))
-        instructions = raw.get("instructions")
-        if isinstance(instructions, str):
-            instructions = instructions.strip() or None
-        else:
-            instructions = None
-        title_raw = raw.get("title")
-        title = title_raw.strip() if isinstance(title_raw, str) and title_raw.strip() else None
+        elements: dict[str, ElementValue] = {}
+        for f in spec_fields:
+            if f.source == "auto_calculated":
+                continue
+            raw = raw_elements.get(f.name)
+            if not isinstance(raw, str) or not raw.strip():
+                continue  # omit — Claude didn't extract this field
+            raw_str = raw.strip()
+            if f.source.startswith("cosh_core:"):
+                resolved_cosh = resolutions.get(f.name)
+                if isinstance(resolved_cosh, str) and resolved_cosh.strip():
+                    elements[f.name] = ElementValue(
+                        cosh_ref=resolved_cosh.strip(),
+                        raw=raw_str,
+                    )
+                else:
+                    # Resolution failed → surface as hint
+                    elements[f.name] = ElementValue(
+                        hint=raw_str,
+                        raw=raw_str,
+                    )
+            elif f.source.startswith("cosh_cascade:"):
+                # Cascade fields — not resolved in v2.5. Keep hint so
+                # CM sees what Claude extracted but modal starts blank.
+                elements[f.name] = ElementValue(
+                    hint=raw_str,
+                    raw=raw_str,
+                )
+            elif f.source in ("number_2dec", "number_4dec"):
+                num = _validate_number_string(raw_str)
+                if num is not None:
+                    elements[f.name] = ElementValue(value=num, raw=raw_str)
+            elif f.source in ("text_box", "text_area"):
+                elements[f.name] = ElementValue(value=raw_str, raw=raw_str)
+            # media / hyperlink / auto skipped (user leaves null; CM
+            # handles uploads manually)
 
         draft = DraftPractice(
             l0=p["l0"],
-            l1=p.get("l1"),
-            l2=p.get("l2"),
-            common_name_cosh_id=common_name_cosh_id,
-            application_method_cosh_id=application_method_cosh_id,
-            dosage_unit_cosh_id=dosage_unit_cosh_id,
-            dosage_qty=dose_qty,
-            frequency_days=freq,
-            instructions=instructions,
-            title=title,
-            common_name_hint=common_name_hint,
-            application_method_hint=application_method_hint,
-            dosage_unit_hint=dosage_unit_hint,
-            brand_hint=brand if isinstance(brand, str) and brand.strip() else None,
-            manufacturer_hint=manufacturer if isinstance(manufacturer, str) and manufacturer.strip() else None,
+            l1=p["l1"],
+            l2=p["l2"],
+            elements=elements,
             source_segment=p.get("segment_text"),
         )
 
-        # Label-claim cross-check — needs crop context + resolved
-        # chemical name (not cosh_id, since v1's lookup matches by
-        # common_name_of_input text). Use the raw chemical string.
-        if req.crop_cosh_id and chem and (dose_qty or unit):
+        # Label-claim cross-check — reuses v1 logic. Needs crop context
+        # + extracted chemical (raw COMMON_NAME) + dose. The lookup
+        # matches by common_name_of_input TEXT, not cosh_id — so we
+        # pass the raw string Claude extracted, not the resolved
+        # cosh_ref.
+        chem_raw = raw_elements.get("COMMON_NAME")
+        dose_qty = None
+        dose_unit = None
+        if "DOSAGE" in elements and elements["DOSAGE"].value:
+            dose_qty = elements["DOSAGE"].value
+        dose_unit_raw = raw_elements.get("DOSAGE_UNIT")
+        if isinstance(dose_unit_raw, str):
+            dose_unit = dose_unit_raw.strip() or None
+        if (
+            req.crop_cosh_id
+            and isinstance(chem_raw, str) and chem_raw.strip()
+            and (dose_qty or dose_unit)
+        ):
             try:
                 row = await _lookup_label_claim(
-                    db, crop_cosh_id=req.crop_cosh_id, chemical_name=chem,
+                    db,
+                    crop_cosh_id=req.crop_cosh_id,
+                    chemical_name=chem_raw.strip(),
                 )
                 draft.label_claim_flag = cross_check_label_claim(
-                    dose_qty, unit, row,
+                    dose_qty, dose_unit, row,
                 )
             except Exception as e:
-                logger.warning("label-claim check draft idx=%d failed: %s", idx, e)
+                logger.warning(
+                    "label-claim check draft idx=%d failed: %s", idx, e,
+                )
 
         drafts.append(draft)
 
