@@ -539,7 +539,7 @@ async def draft_timeline_from_paragraph(
     # measure (crop not classified in Cosh yet) → plant-wise extras
     # do NOT fire, matching the AREA_WISE default from
     # list_l2_elements.
-    crop_measure = crop_measure
+    crop_measure = req.crop_measure
     if crop_measure is None and req.crop_cosh_id:
         try:
             from app.services.cosh_crop_view import get_measure_for_biological_name
