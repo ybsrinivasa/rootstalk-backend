@@ -795,38 +795,67 @@ def _spec_fields_for_request(
 async def _lookup_brand_by_name(
     db: AsyncSession, raw_brand_name: str,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Case-insensitive name match across active Cosh brand rows. Returns
-    (brand_cosh_id, common_name_cosh_id) when exactly 1 brand row's
-    `translations['en']` matches; else (None, None)."""
+    """Case-insensitive name match across active Cosh trade_name rows.
+    Walks the `tradename_commonname` Connect to find the common_name for
+    the matched trade_name. Returns (trade_name_cosh_id, common_name_cosh_id)
+    when exactly 1 trade_name's `translations['en']` matches AND exactly
+    1 common_name is linked to it; else (None, None).
+
+    Uses the real-Cosh shape (trade_names core + Connect rows), not the
+    legacy `brand` Core with parent_cosh_id that existed on fixtures."""
+    from app.services.cosh_constants import (
+        COSH_TRADE_NAMES_CORE,
+        COSH_COMMON_NAMES_CORE,
+        COSH_TRADENAME_COMMONNAME_CONNECT,
+    )
+    from app.modules.sync.models import CoshConnectRow
+
     target = (raw_brand_name or "").strip().lower()
     if not target:
         return (None, None)
-    rows = (await db.execute(
+    tn_rows = (await db.execute(
         select(CoshCoreItem).where(
-            CoshCoreItem.core_type == "brand",
+            CoshCoreItem.core_type == COSH_TRADE_NAMES_CORE,
             CoshCoreItem.status == "active",
             func.lower(CoshCoreItem.translations["en"].astext) == target,
         )
     )).scalars().all()
-    if len(rows) == 1:
-        row = rows[0]
-        return (row.cosh_id, row.parent_cosh_id)
-    return (None, None)
+    if len(tn_rows) != 1:
+        return (None, None)
+    tn = tn_rows[0]
+    # Walk tradename_commonname connect to find common_name
+    conn_rows = (await db.execute(
+        select(CoshConnectRow).where(
+            CoshConnectRow.connect_type == COSH_TRADENAME_COMMONNAME_CONNECT,
+            CoshConnectRow.status == "active",
+        )
+    )).scalars().all()
+    common_ids: set[str] = set()
+    for r in conn_rows:
+        ep = {e.get("role"): e.get("cosh_id") for e in (r.endpoints or [])}
+        if ep.get(COSH_TRADE_NAMES_CORE) == tn.cosh_id:
+            cn = ep.get(COSH_COMMON_NAMES_CORE)
+            if cn:
+                common_ids.add(cn)
+    if len(common_ids) != 1:
+        return (None, None)
+    return (tn.cosh_id, next(iter(common_ids)))
 
 
 async def _lookup_single_brand_for_common_name(
-    db: AsyncSession, common_name_cosh_id: str,
+    db: AsyncSession, common_name_cosh_id: str, l2_type: Optional[str] = None,
 ) -> Optional[str]:
-    """If the org's brand library has EXACTLY one brand under this
-    common_name (across all manufacturers), return its cosh_id. Else None.
-    Uses the same cascade lookup the modal's BRAND_NAME dropdown uses, so
-    'exactly one' matches what the CM would see in the dropdown."""
-    from app.services.cosh_cascade import brands_for_common_name_and_manufacturer
-    opts = await brands_for_common_name_and_manufacturer(
-        db, common_name_cosh_id, manufacturer_name=None,
+    """If exactly one trade_name is linked to this common_name (optionally
+    filtered to those complete for the given L2), return its cosh_id. Else
+    None. Uses `list_trade_names_for_common_name` — same path the modal's
+    BRAND_NAME cascade dropdown uses, so 'exactly one' here matches what
+    the CM would see in the dropdown."""
+    from app.services.cosh_options_view import list_trade_names_for_common_name
+    opts = await list_trade_names_for_common_name(
+        db, common_name_cosh_id=common_name_cosh_id, l2_type=l2_type,
     )
     if len(opts) == 1:
-        return opts[0].value
+        return opts[0]["cosh_id"]
     return None
 
 
@@ -1026,8 +1055,12 @@ async def draft_timeline_from_paragraph(
                 )
         elif resolved_common and not raw_brand:
             # (1) Common-name-first: auto-pick brand if exactly 1 in library
+            # for this L2 (uses the completeness filter the modal uses).
             try:
-                brand_id = await _lookup_single_brand_for_common_name(db, resolved_common)
+                l2_id = p.get("l2")
+                brand_id = await _lookup_single_brand_for_common_name(
+                    db, resolved_common, l2_type=l2_id,
+                )
             except Exception as e:
                 logger.warning("ai_timeline_draft_v31 single-brand lookup failed: %s", e)
                 brand_id = None
