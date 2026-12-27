@@ -37,7 +37,10 @@ import logging
 from typing import Optional
 
 from pydantic import BaseModel
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.modules.sync.models import CoshCoreItem
 
 from app.config import settings
 from app.modules.package_library.ai_draft import (
@@ -762,6 +765,71 @@ def _spec_fields_for_request(
     return tuple(fields)
 
 
+# ── Brand ↔ Common Name cascade helpers (v3.1, 2026-12-27) ──────────────────
+#
+# Two complementary auto-fills so the drafter handles brand-first and
+# common-name-first prose equally well:
+#
+# (1) Brand-first: CM types "Nimbecidine 3 ml/L" (brand only, no common
+#     name). _lookup_brand_by_name case-insensitively matches the raw
+#     brand name against `cosh_core_items` (core_type='brand'). If
+#     exactly 1 match → returns (brand_cosh_id, common_name_cosh_id).
+#     The common_name comes from the brand row's parent_cosh_id. Both
+#     get injected into the Call-2 resolutions map so the draft card
+#     + Edit modal see them as cleanly cosh-resolved values.
+#
+# (2) Common-name-first: CM types "neem oil 3 ml/L" (common name only).
+#     After Call 2 resolves COMMON_NAME to a cosh_id, we query the
+#     available brands for that common_name via
+#     brands_for_common_name_and_manufacturer (same path the modal's
+#     cascade uses). If the org's brand library has exactly 1 brand →
+#     auto-pick. Multiple brands → leave empty (don't pre-decide for CM).
+#     Zero brands → leave empty (CM will see "no brand configured").
+#
+# Both pathways run AFTER Call 2 and before DraftPractice assembly, so
+# the emit loop picks up the backfilled cosh_refs without special-casing.
+# Backend scope is SA/CHA Global (uses global Cosh brand catalog).
+# Per-client CA brand library will be a future extension.
+
+
+async def _lookup_brand_by_name(
+    db: AsyncSession, raw_brand_name: str,
+) -> tuple[Optional[str], Optional[str]]:
+    """Case-insensitive name match across active Cosh brand rows. Returns
+    (brand_cosh_id, common_name_cosh_id) when exactly 1 brand row's
+    `translations['en']` matches; else (None, None)."""
+    target = (raw_brand_name or "").strip().lower()
+    if not target:
+        return (None, None)
+    rows = (await db.execute(
+        select(CoshCoreItem).where(
+            CoshCoreItem.core_type == "brand",
+            CoshCoreItem.status == "active",
+            func.lower(CoshCoreItem.translations["en"].astext) == target,
+        )
+    )).scalars().all()
+    if len(rows) == 1:
+        row = rows[0]
+        return (row.cosh_id, row.parent_cosh_id)
+    return (None, None)
+
+
+async def _lookup_single_brand_for_common_name(
+    db: AsyncSession, common_name_cosh_id: str,
+) -> Optional[str]:
+    """If the org's brand library has EXACTLY one brand under this
+    common_name (across all manufacturers), return its cosh_id. Else None.
+    Uses the same cascade lookup the modal's BRAND_NAME dropdown uses, so
+    'exactly one' matches what the CM would see in the dropdown."""
+    from app.services.cosh_cascade import brands_for_common_name_and_manufacturer
+    opts = await brands_for_common_name_and_manufacturer(
+        db, common_name_cosh_id, manufacturer_name=None,
+    )
+    if len(opts) == 1:
+        return opts[0].value
+    return None
+
+
 async def draft_timeline_from_paragraph(
     db: AsyncSession, req: AiTimelineDraftRequest,
 ) -> AiTimelineDraftResponse:
@@ -928,6 +996,48 @@ async def draft_timeline_from_paragraph(
         except Exception as e:
             logger.warning("ai_timeline_draft_v25 call2 failed (non-fatal): %s", e)
 
+    # ── Brand ↔ Common Name backfill (v3.1) ──
+    # Runs after Call 2 so Claude's semantic resolution of COMMON_NAME
+    # is available for case (1). Mutates resolutions_by_index in place;
+    # the emit loop below reads from it unchanged.
+    for idx, p in enumerate(valid_practices):
+        raw_elements = p.get("raw_elements") or {}
+        if not isinstance(raw_elements, dict):
+            continue
+        resolutions = resolutions_by_index.setdefault(idx, {})
+        raw_common = (raw_elements.get("COMMON_NAME") or "").strip() if isinstance(raw_elements.get("COMMON_NAME"), str) else ""
+        raw_brand = (raw_elements.get("BRAND_NAME") or "").strip() if isinstance(raw_elements.get("BRAND_NAME"), str) else ""
+        resolved_common = resolutions.get("COMMON_NAME")
+        resolved_common = resolved_common.strip() if isinstance(resolved_common, str) and resolved_common.strip() else None
+
+        if raw_brand and not raw_common and not resolved_common:
+            # (2) Brand-first: walk brand → parent common_name
+            try:
+                brand_id, common_id = await _lookup_brand_by_name(db, raw_brand)
+            except Exception as e:
+                logger.warning("ai_timeline_draft_v31 brand-by-name lookup failed: %s", e)
+                brand_id, common_id = (None, None)
+            if brand_id and common_id:
+                resolutions["BRAND_NAME"] = brand_id
+                resolutions["COMMON_NAME"] = common_id
+                logger.info(
+                    "ai_timeline_draft_v31 brand->common backfill: %r → brand=%s common=%s",
+                    raw_brand, brand_id, common_id,
+                )
+        elif resolved_common and not raw_brand:
+            # (1) Common-name-first: auto-pick brand if exactly 1 in library
+            try:
+                brand_id = await _lookup_single_brand_for_common_name(db, resolved_common)
+            except Exception as e:
+                logger.warning("ai_timeline_draft_v31 single-brand lookup failed: %s", e)
+                brand_id = None
+            if brand_id:
+                resolutions["BRAND_NAME"] = brand_id
+                logger.info(
+                    "ai_timeline_draft_v31 common->single-brand autopick: common=%s → brand=%s",
+                    resolved_common, brand_id,
+                )
+
     # ── Assemble DraftPractice list ──
     drafts: list[DraftPractice] = []
     for idx, p in enumerate(valid_practices):
@@ -943,15 +1053,21 @@ async def draft_timeline_from_paragraph(
             if f.source == "auto_calculated":
                 continue
             raw = raw_elements.get(f.name)
-            if not isinstance(raw, str) or not raw.strip():
-                continue  # omit — Claude didn't extract this field
-            raw_str = raw.strip()
+            resolved_cosh = resolutions.get(f.name)
+            has_raw = isinstance(raw, str) and raw.strip()
+            has_resolved = isinstance(resolved_cosh, str) and resolved_cosh.strip()
+            # 2026-12-27 v3.1 — backfill may populate a resolved cosh_ref
+            # (BRAND_NAME via name-match; COMMON_NAME via brand→parent walk)
+            # even when Claude didn't extract raw text for the field. Emit
+            # the resolved value in that case.
+            if not has_raw and not has_resolved:
+                continue
+            raw_str = raw.strip() if has_raw else ""
             if f.source.startswith("cosh_core:"):
-                resolved_cosh = resolutions.get(f.name)
-                if isinstance(resolved_cosh, str) and resolved_cosh.strip():
+                if has_resolved:
                     elements[f.name] = ElementValue(
                         cosh_ref=resolved_cosh.strip(),
-                        raw=raw_str,
+                        raw=raw_str or None,
                     )
                 else:
                     # Resolution failed → surface as hint
@@ -960,6 +1076,13 @@ async def draft_timeline_from_paragraph(
                         raw=raw_str,
                     )
             elif f.source.startswith("cosh_cascade:"):
+                if has_resolved:
+                    # Backfilled cascade (brand name-match) — emit as cosh_ref
+                    elements[f.name] = ElementValue(
+                        cosh_ref=resolved_cosh.strip(),
+                        raw=raw_str or None,
+                    )
+                    continue
                 # Cascade fields — not resolved in v2.5. Keep hint so
                 # CM sees what Claude extracted but modal starts blank.
                 elements[f.name] = ElementValue(
