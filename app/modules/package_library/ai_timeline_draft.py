@@ -260,6 +260,23 @@ Legend:
 ─── Plant-wise extras ───
 {plant_wise_rule}
 
+─── L2 routing rules (editorial — follow carefully) ───
+
+MANURES vs SOIL_AMENDMENTS:
+  - MANURES = organic nutrient sources that enrich soil fertility generally. Oil cakes (Neem cake, Castor cake, Groundnut cake, Karanj cake), composts (vermicompost, city compost, mushroom compost, biocompost, PROM), enriched organic manures, bone meal, poultry manure, fish meal, green manure crops.
+  - SOIL_AMENDMENTS = ONLY for correcting soil chemistry problems. Lime / dolomite (acidic soils), Gypsum / Calcium sulphate / Phospho gypsum (alkaline/sodic soils), Iron pyrite, Press mud, Biochar (structure), Sulphur, soil conditioners, sea shell powder.
+  - Do NOT put oil cakes or composts under SOIL_AMENDMENTS. If the paragraph just says "neem cake" or "vermicompost" without mentioning a soil pH/salinity problem, classify as MANURES.
+
+ITKS routing (NON_INPUT/ITKS/ITKS):
+  - All home-brewed traditional preparations go here, NOT under MANURES or PESTICIDES.
+  - Includes: Jeevamruta, Panchagavya, Bijamrutha, Brahmastra, Neemastra, Agni astra, Amritpani, Sanjeevani, Sanjivak, Cow urine, Cow dung ash, Cow dung extract, Sour butter milk, Milk powder, Neem seed kernal extract (NSKE), Garlic extract, Tulsi leaf extract, Tobacco leaf extract, Papaya leaf extract, Sorghum leaf extract, Bitter gourd oil, Chilli-Ginger-Garlic extracts, Aqueous soap nut extract, Fish Meal Trap, Bird perches, Kitchen waste compost and Mineral solution.
+  - If the paragraph mentions any of these, pick NON_INPUT / ITKS / ITKS and set ITK_NAME to the preparation name as the user wrote it.
+
+Farmer-produced items NOT in the input catalog:
+  - FYM (Farm Yard Manure), raw farm yard manure, plain cow dung, homemade farm compost (not branded / not one of the MANURES options above) are produced by the farmer on-farm and are NOT purchased from input vendors. They are NOT in the Cosh catalog.
+  - When the paragraph mentions these, classify as INSTRUCTION / GENERAL / GENERAL_INSTRUCTIONS. Put the dose + instruction in the TITLE and INSTRUCTIONS fields. Do NOT classify as MANURES — the Common Name dropdown will not have FYM / cow dung / etc.
+  - Branded or commercial composts (vermicompost, city compost, mushroom compost, PROM, enriched compost, etc.) ARE in MANURES — those stay as MANURES.
+
 ─── Output JSON ───
 Return ONLY valid JSON of this exact shape:
 
