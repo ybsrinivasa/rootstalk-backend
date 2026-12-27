@@ -274,7 +274,19 @@ Legend:
 ─── Existing practices already in this timeline ───
 {existing_practices_block}
 
-Rule: if any segment of the paragraph describes a practice that is substantially EQUIVALENT to one in the list above (same L2 + same primary identifier like COMMON_NAME / TITLE / N+P+K triple), put it in `skipped_duplicates` with {{text, existing_index, reason}} — do NOT draft it again. "Substantially equivalent" means same thing being done; small differences in dose are a modification not a duplicate (still draft those). If the list above is empty / says "none", skip this check entirely.
+Rule: if any segment of the paragraph describes a practice that is substantially EQUIVALENT to one in the list above, put it in `skipped_duplicates` with {{text, existing_index, reason}} — do NOT draft it again. If the list above is empty / says "none", skip this check entirely.
+
+What counts as "equivalent":
+  - Same L2 AND same COMMON_NAME (for input L2s) → duplicate. Small dose differences are a modification, still draft.
+  - Same L2 AND same TITLE (for GENERAL_INSTRUCTIONS) → duplicate.
+  - For CHEMICAL_FERTILIZERS_NPK_DOSAGES / FERTIGATION_NPK_DOSAGES, the identity is the N+P+K triple. "Apply 105 g/plant phosphorus" (which translates to N=0, P=105, K=0) is EQUIVALENT to an existing NPK Dosages row with N_DOSAGE=0, P_DOSAGE=105, K_DOSAGE=0. Even though the paragraph doesn't explicitly say N=0 and K=0, a single-nutrient mention implies zeros for the other two.
+  - Same L2 AND same ITK_NAME → duplicate (ITKS).
+  - For INSTRUCTIONS-only L2s (CULTURAL_*, POST_HARVEST_*, etc.), if the instruction text is clearly the same intent as an existing one, treat as duplicate.
+
+Dedup example:
+  Existing practice [3]: CHEMICAL_FERTILIZERS_NPK_DOSAGES | APPLICATION_METHOD=Furrow Application | K_DOSAGE=0 | N_DOSAGE=0 | P_DOSAGE=105
+  Paragraph segment: "Apply 105 g/plant phosphorus per pit."
+  → skipped_duplicates: [{{"text": "Apply 105 g/plant phosphorus per pit.", "existing_index": 3, "reason": "pure phosphorus 105 is equivalent to existing N=0/P=105/K=0 NPK Dosages practice"}}]
 
 ─── L2 routing rules (editorial — follow carefully) ───
 
