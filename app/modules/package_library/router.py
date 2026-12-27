@@ -94,6 +94,71 @@ def _require_sa_or_cm(current_user: User) -> None:
         )
 
 
+def _require_drafter_access(current_user: User) -> None:
+    """2026-12-27 — relaxed auth for the paragraph-to-practice AI drafter
+    endpoints. Pure-draft (zero DB writes). Accepted:
+      - Super Admin
+      - Global CONTENT_MANAGER role
+      - ACTIVE ClientUser with SUBJECT_EXPERT or CA role on any client
+
+    Lets CA-side SEs/CAs use the drafter on their own client's CCA /
+    CHA-SP timelines (work YB authorised 2026-12-27 night to roll out
+    to CA Portal for the agri team to pilot). Actual practice CREATE
+    calls still gate per-client via `_assert_can_edit_client_advisory`,
+    so draft generation here doesn't bypass any write-side authz."""
+    from app.modules.clients.models import ClientUser, ClientUserRole
+    from app.modules.platform.models import StatusEnum as PlatformStatus
+    from sqlalchemy import select as _select
+    # SA short-circuit (matches _require_sa_or_cm shape)
+    if current_user.email == settings.sa_email:
+        return
+    active_roles = {
+        r.role_type for r in current_user.roles
+        if r.status == StatusEnum.ACTIVE
+    }
+    if RoleType.CONTENT_MANAGER in active_roles:
+        return
+    # Fall through: check ClientUser rows for SE/CA on any client.
+    # Done inside the endpoint via the session; _require_drafter_access
+    # is called with an async db there (see sa_ai_timeline_draft).
+    raise HTTPException(
+        status_code=403,
+        detail="Drafter access requires SA, CM, SE, or CA role",
+    )
+
+
+async def _require_drafter_access_async(
+    current_user: User, db: AsyncSession,
+) -> None:
+    """Async companion that also checks ClientUser-side roles. Call this
+    from endpoints (not sync `_require_drafter_access`)."""
+    from app.modules.clients.models import ClientUser, ClientUserRole
+    from app.modules.platform.models import StatusEnum as PlatformStatus
+    if current_user.email == settings.sa_email:
+        return
+    active_roles = {
+        r.role_type for r in current_user.roles
+        if r.status == StatusEnum.ACTIVE
+    }
+    if RoleType.CONTENT_MANAGER in active_roles:
+        return
+    cu = (await db.execute(
+        select(ClientUser).where(
+            ClientUser.user_id == current_user.id,
+            ClientUser.status == PlatformStatus.ACTIVE,
+            ClientUser.role.in_([
+                ClientUserRole.SUBJECT_EXPERT, ClientUserRole.CA,
+            ]),
+        ).limit(1)
+    )).scalar_one_or_none()
+    if cu is not None:
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="Drafter access requires SA, CM, SE, or CA role",
+    )
+
+
 # ── L0 / L1 / L2 whitelist (reuses the real Practice taxonomy) ───────
 # Use the shared TAXONOMY dict (app/services/practice_taxonomy.py) as
 # the single source of truth. Values are SCREAMING_SNAKE enum IDs
@@ -945,12 +1010,15 @@ async def sa_package_library_label_claim_chips(
 
 @router.get("/sa/ai-practice-draft/config")
 async def sa_ai_practice_draft_config(
+    db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Public-ish feature-flag probe for the SA Portal Global Package
-    Library. Frontend fetches on modal open; if `enabled=false` the
-    "Draft it" button is not rendered. Pure read — no side effects."""
-    _require_sa_or_cm(current_user)
+    """Public-ish feature-flag probe for the drafter. Frontend fetches
+    on mount; if `enabled=false` the ✨ textarea doesn't render. Pure
+    read — no side effects. 2026-12-27: auth broadened via
+    _require_drafter_access_async so CA Portal SEs/CAs can see the
+    feature on their own clients' CCA / CHA-SP timelines."""
+    await _require_drafter_access_async(current_user, db)
     return {
         "enabled": bool(
             settings.ai_practice_draft_enabled and settings.anthropic_api_key
@@ -977,7 +1045,7 @@ async def sa_ai_timeline_draft(
     so one kill-switch covers both v1 (single practice) and v2
     (timeline-level). Claude failure → 503 with friendly code so the
     frontend can fall back to the manual "+ Add practice" path."""
-    _require_sa_or_cm(current_user)
+    await _require_drafter_access_async(current_user, db)
     if not settings.ai_practice_draft_enabled:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
