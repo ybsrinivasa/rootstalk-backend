@@ -363,12 +363,12 @@ A paragraph may imply a GROUPING between practices (AND / OR) or a CONDITIONAL B
 
 AND relation — all practices are to be done together:
   Natural-language cues: "and", "along with", "as well as", "plus", "also", "together with"
-  Example: "Spray Mancozeb 2 g/L AND dust Sulphur 30 kg/acre" → 2 practices + relation {type:AND, practice_indices:[0,1]}
+  Example: "Spray Mancozeb 2 g/L AND dust Sulphur 30 kg/acre" → 2 practices + relation {{type:AND, practice_indices:[0,1]}}
   DO NOT create AND relations for independent practices separated by periods ("Spray A. Spray B.") — those are two unlinked practices.
 
 OR relation — any one of the practices is a valid choice:
   Natural-language cues: "or", "either X or Y", "alternatively", "any of these"
-  Example: "Spray Imidacloprid 0.3 ml/L or Chlorantraniliprole 0.5 ml/L" → 2 practices + relation {type:OR, practice_indices:[0,1]}
+  Example: "Spray Imidacloprid 0.3 ml/L or Chlorantraniliprole 0.5 ml/L" → 2 practices + relation {{type:OR, practice_indices:[0,1]}}
   CAVEAT — numeric ranges are NOT OR relations:
     "every 2 or 3 days" → put as frequency "2-3" in the appropriate interval field, NOT an OR relation
     "0.5 or 1 ml per litre" → put as DOSAGE "0.5-1", NOT an OR relation
@@ -380,11 +380,11 @@ Conditional Question (CQ) — practice(s) apply only under a condition:
   Each CQ has `question_text` (rephrased as a yes/no question) and `bindings` — one binding per side (YES / NO).
   Each binding targets ONE practice OR ONE relation (by index into the respective arrays).
   Example — single-practice IF: "If aphids are visible, spray Imidacloprid 0.3 ml/L"
-    → 1 practice + 1 CQ {question_text:"Are aphids visible?", bindings:[{target:"practice", index:0, answer:"YES"}]}
+    → 1 practice + 1 CQ {{question_text:"Are aphids visible?", bindings:[{{target:"practice", index:0, answer:"YES"}}]}}
   Example — IF/ELSE with two practices: "If aphids, spray Imidacloprid 0.3 ml/L. Otherwise just inspect again in 3 days."
     → 2 practices + 1 CQ with 2 bindings (practice 0 on YES, practice 1 on NO)
   Example — OR inside IF: "If aphids, spray Imidacloprid 0.3 ml/L or Chlorantraniliprole 0.5 ml/L"
-    → 2 practices + 1 relation (OR, [0,1]) + 1 CQ {bindings:[{target:"relation", index:0, answer:"YES"}]}
+    → 2 practices + 1 relation (OR, [0,1]) + 1 CQ {{bindings:[{{target:"relation", index:0, answer:"YES"}}]}}
 
 Rules:
   - practice_indices and binding indices are 0-based into the arrays you're emitting NOW (not any existing timeline structures).
