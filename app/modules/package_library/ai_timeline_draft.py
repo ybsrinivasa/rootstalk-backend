@@ -532,10 +532,26 @@ async def draft_timeline_from_paragraph(
     taxonomy = get_practice_taxonomy()
     taxo_set = _taxonomy_set(taxonomy)
 
+    # Auto-resolve crop_measure from crop_cosh_id when caller doesn't
+    # supply it. Lets the frontend stay crop_measure-agnostic — just
+    # passes crop_cosh_id and the backend looks up AREA_WISE vs
+    # PLANT_WISE from Cosh's `crop_area_plant_wise` connect. Null
+    # measure (crop not classified in Cosh yet) → plant-wise extras
+    # do NOT fire, matching the AREA_WISE default from
+    # list_l2_elements.
+    crop_measure = crop_measure
+    if crop_measure is None and req.crop_cosh_id:
+        try:
+            from app.services.cosh_crop_view import get_measure_for_biological_name
+            crop_measure = await get_measure_for_biological_name(db, req.crop_cosh_id)
+        except Exception as e:
+            logger.warning("ai_timeline_draft_v25 crop_measure lookup failed: %s", e)
+            crop_measure = None
+
     # ── Call 1 ──
     try:
         call1 = _call_claude_segment_and_classify(
-            req.description, taxonomy, req.crop_measure,
+            req.description, taxonomy, crop_measure,
         )
     except Exception as e:
         logger.error("ai_timeline_draft_v25 call1 failed: %s", e)
@@ -582,7 +598,7 @@ async def draft_timeline_from_paragraph(
         raw_elements = p.get("raw_elements") or {}
         if not isinstance(raw_elements, dict):
             continue
-        spec_fields = _spec_fields_for_request(l2_id, req.crop_measure)
+        spec_fields = _spec_fields_for_request(l2_id, crop_measure)
         cosh_backed_fields: dict[str, dict] = {}
         for f in spec_fields:
             if not f.source.startswith("cosh_core:"):
@@ -628,7 +644,7 @@ async def draft_timeline_from_paragraph(
         raw_elements = p.get("raw_elements") or {}
         if not isinstance(raw_elements, dict):
             raw_elements = {}
-        spec_fields = _spec_fields_for_request(l2_id, req.crop_measure)
+        spec_fields = _spec_fields_for_request(l2_id, crop_measure)
         resolutions = resolutions_by_index.get(idx, {})
 
         elements: dict[str, ElementValue] = {}
