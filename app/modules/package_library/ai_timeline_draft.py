@@ -37,10 +37,7 @@ import logging
 from typing import Optional
 
 from pydantic import BaseModel
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from app.modules.sync.models import CoshCoreItem
 
 from app.config import settings
 from app.modules.package_library.ai_draft import (
@@ -765,102 +762,6 @@ def _spec_fields_for_request(
     return tuple(fields)
 
 
-# ── Brand ↔ Common Name cascade helpers (v3.1, 2026-12-27) ──────────────────
-#
-# Two complementary auto-fills so the drafter handles brand-first and
-# common-name-first prose equally well:
-#
-# (1) Brand-first: CM types "Nimbecidine 3 ml/L" (brand only, no common
-#     name). _lookup_brand_by_name case-insensitively matches the raw
-#     brand name against `cosh_core_items` (core_type='brand'). If
-#     exactly 1 match → returns (brand_cosh_id, common_name_cosh_id).
-#     The common_name comes from the brand row's parent_cosh_id. Both
-#     get injected into the Call-2 resolutions map so the draft card
-#     + Edit modal see them as cleanly cosh-resolved values.
-#
-# (2) Common-name-first: CM types "neem oil 3 ml/L" (common name only).
-#     After Call 2 resolves COMMON_NAME to a cosh_id, we query the
-#     available brands for that common_name via
-#     brands_for_common_name_and_manufacturer (same path the modal's
-#     cascade uses). If the org's brand library has exactly 1 brand →
-#     auto-pick. Multiple brands → leave empty (don't pre-decide for CM).
-#     Zero brands → leave empty (CM will see "no brand configured").
-#
-# Both pathways run AFTER Call 2 and before DraftPractice assembly, so
-# the emit loop picks up the backfilled cosh_refs without special-casing.
-# Backend scope is SA/CHA Global (uses global Cosh brand catalog).
-# Per-client CA brand library will be a future extension.
-
-
-async def _lookup_brand_by_name(
-    db: AsyncSession, raw_brand_name: str,
-) -> tuple[Optional[str], Optional[str]]:
-    """Case-insensitive name match across active Cosh trade_name rows.
-    Walks the `tradename_commonname` Connect to find the common_name for
-    the matched trade_name. Returns (trade_name_cosh_id, common_name_cosh_id)
-    when exactly 1 trade_name's `translations['en']` matches AND exactly
-    1 common_name is linked to it; else (None, None).
-
-    Uses the real-Cosh shape (trade_names core + Connect rows), not the
-    legacy `brand` Core with parent_cosh_id that existed on fixtures."""
-    from sqlalchemy import text as sqltext
-    from app.services.cosh_constants import (
-        COSH_TRADE_NAMES_CORE,
-        COSH_COMMON_NAMES_CORE,
-        COSH_TRADENAME_COMMONNAME_CONNECT,
-    )
-    from app.modules.sync.models import CoshConnectRow
-
-    target = (raw_brand_name or "").strip().lower()
-    if not target:
-        return (None, None)
-    # JSON (not JSONB) so no .astext — use raw text access via `->>'en'`.
-    tn_rows = (await db.execute(
-        select(CoshCoreItem).where(
-            CoshCoreItem.core_type == COSH_TRADE_NAMES_CORE,
-            CoshCoreItem.status == "active",
-            sqltext("LOWER(translations->>'en') = :target").bindparams(target=target),
-        )
-    )).scalars().all()
-    if len(tn_rows) != 1:
-        return (None, None)
-    tn = tn_rows[0]
-    # Walk tradename_commonname connect to find common_name
-    conn_rows = (await db.execute(
-        select(CoshConnectRow).where(
-            CoshConnectRow.connect_type == COSH_TRADENAME_COMMONNAME_CONNECT,
-            CoshConnectRow.status == "active",
-        )
-    )).scalars().all()
-    common_ids: set[str] = set()
-    for r in conn_rows:
-        ep = {e.get("role"): e.get("cosh_id") for e in (r.endpoints or [])}
-        if ep.get(COSH_TRADE_NAMES_CORE) == tn.cosh_id:
-            cn = ep.get(COSH_COMMON_NAMES_CORE)
-            if cn:
-                common_ids.add(cn)
-    if len(common_ids) != 1:
-        return (None, None)
-    return (tn.cosh_id, next(iter(common_ids)))
-
-
-async def _lookup_single_brand_for_common_name(
-    db: AsyncSession, common_name_cosh_id: str, l2_type: Optional[str] = None,
-) -> Optional[str]:
-    """If exactly one trade_name is linked to this common_name (optionally
-    filtered to those complete for the given L2), return its cosh_id. Else
-    None. Uses `list_trade_names_for_common_name` — same path the modal's
-    BRAND_NAME cascade dropdown uses, so 'exactly one' here matches what
-    the CM would see in the dropdown."""
-    from app.services.cosh_options_view import list_trade_names_for_common_name
-    opts = await list_trade_names_for_common_name(
-        db, common_name_cosh_id=common_name_cosh_id, l2_type=l2_type,
-    )
-    if len(opts) == 1:
-        return opts[0]["cosh_id"]
-    return None
-
-
 async def draft_timeline_from_paragraph(
     db: AsyncSession, req: AiTimelineDraftRequest,
 ) -> AiTimelineDraftResponse:
@@ -1026,52 +927,6 @@ async def draft_timeline_from_paragraph(
                     resolutions_by_index[idx] = resolved
         except Exception as e:
             logger.warning("ai_timeline_draft_v25 call2 failed (non-fatal): %s", e)
-
-    # ── Brand ↔ Common Name backfill (v3.1) ──
-    # Runs after Call 2 so Claude's semantic resolution of COMMON_NAME
-    # is available for case (1). Mutates resolutions_by_index in place;
-    # the emit loop below reads from it unchanged.
-    for idx, p in enumerate(valid_practices):
-        raw_elements = p.get("raw_elements") or {}
-        if not isinstance(raw_elements, dict):
-            continue
-        resolutions = resolutions_by_index.setdefault(idx, {})
-        raw_common = (raw_elements.get("COMMON_NAME") or "").strip() if isinstance(raw_elements.get("COMMON_NAME"), str) else ""
-        raw_brand = (raw_elements.get("BRAND_NAME") or "").strip() if isinstance(raw_elements.get("BRAND_NAME"), str) else ""
-        resolved_common = resolutions.get("COMMON_NAME")
-        resolved_common = resolved_common.strip() if isinstance(resolved_common, str) and resolved_common.strip() else None
-
-        if raw_brand and not raw_common and not resolved_common:
-            # (2) Brand-first: walk brand → parent common_name
-            try:
-                brand_id, common_id = await _lookup_brand_by_name(db, raw_brand)
-            except Exception as e:
-                logger.warning("ai_timeline_draft_v31 brand-by-name lookup failed: %s", e)
-                brand_id, common_id = (None, None)
-            if brand_id and common_id:
-                resolutions["BRAND_NAME"] = brand_id
-                resolutions["COMMON_NAME"] = common_id
-                logger.info(
-                    "ai_timeline_draft_v31 brand->common backfill: %r → brand=%s common=%s",
-                    raw_brand, brand_id, common_id,
-                )
-        elif resolved_common and not raw_brand:
-            # (1) Common-name-first: auto-pick brand if exactly 1 in library
-            # for this L2 (uses the completeness filter the modal uses).
-            try:
-                l2_id = p.get("l2")
-                brand_id = await _lookup_single_brand_for_common_name(
-                    db, resolved_common, l2_type=l2_id,
-                )
-            except Exception as e:
-                logger.warning("ai_timeline_draft_v31 single-brand lookup failed: %s", e)
-                brand_id = None
-            if brand_id:
-                resolutions["BRAND_NAME"] = brand_id
-                logger.info(
-                    "ai_timeline_draft_v31 common->single-brand autopick: common=%s → brand=%s",
-                    resolved_common, brand_id,
-                )
 
     # ── Assemble DraftPractice list ──
     drafts: list[DraftPractice] = []
