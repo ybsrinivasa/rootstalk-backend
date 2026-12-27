@@ -112,10 +112,62 @@ class SkippedDuplicate(BaseModel):
     reason: str
 
 
+# ── v3 (2026-12-27) — Relations + Conditional Questions from paragraphs ──
+#
+# One paragraph can imply groupings between practices ("spray A OR
+# spray B", "apply A AND dust B") and conditional branches ("if aphids,
+# spray A; otherwise inspect"). v3 draws these alongside the practice
+# drafts in the same Claude call; frontend Save-all does 4 waves
+# (practices → relations → CQs → CQ bindings) to persist them.
+#
+# Scope limits (v3.0):
+#   - Pure AND and pure OR only; mixed AND-OR shapes deferred to v3.1
+#   - Each CQ has AT MOST one YES binding + one NO binding (matches
+#     backend's PracticeConditional / RelationConditional UniqueConstraint
+#     on practice_id / relation_id)
+#   - BOTH answer type not emitted by v3
+
+
+class DraftRelation(BaseModel):
+    """A proposed AND/OR grouping of drafted practices.
+    `practice_indices` are 0-based into `AiTimelineDraftResponse.drafts`
+    (post-validation ordering). Resolved to real practice_ids during
+    the frontend's Save-all wave 2."""
+    relation_type: str  # "AND" | "OR" ; IF is handled via CQ bindings
+    practice_indices: list[int]
+    expression: Optional[str] = None  # CM-visible display string
+
+
+class DraftCQBinding(BaseModel):
+    """One side (YES or NO) of a Conditional Question, pointing at
+    either a single drafted practice OR a drafted relation."""
+    target: str  # "practice" | "relation"
+    index: int   # draft practice index (if target=practice) OR relation index (if target=relation)
+    answer: str  # "YES" | "NO"
+
+
+class DraftConditionalQuestion(BaseModel):
+    question_text: str
+    bindings: list[DraftCQBinding] = []
+
+
+class UnparsedStructure(BaseModel):
+    """A relation or CQ whose references couldn't be resolved against
+    the surviving `drafts` list (invalid index, points to a dropped
+    practice, etc.). Surfaced so CM understands why Claude's structural
+    proposal didn't come through."""
+    kind: str      # "relation" | "conditional_question"
+    detail: str    # short description of what Claude proposed
+    reason: str
+
+
 class AiTimelineDraftResponse(BaseModel):
     drafts: list[DraftPractice] = []
     unparsed_segments: list[UnparsedSegment] = []
     skipped_duplicates: list[SkippedDuplicate] = []
+    relations: list[DraftRelation] = []
+    conditional_questions: list[DraftConditionalQuestion] = []
+    unparsed_structures: list[UnparsedStructure] = []
 
 
 # ── Per-L2 spec compiler ──────────────────────────────────────────────────────
@@ -305,6 +357,41 @@ Farmer-produced items NOT in the input catalog:
   - When the paragraph mentions these, classify as INSTRUCTION / GENERAL / GENERAL_INSTRUCTIONS. Put the dose + instruction in the TITLE and INSTRUCTIONS fields. Do NOT classify as MANURES — the Common Name dropdown will not have FYM / cow dung / etc.
   - Branded or commercial composts (vermicompost, city compost, mushroom compost, PROM, enriched compost, etc.) ARE in MANURES — those stay as MANURES.
 
+─── Relations (AND / OR) and Conditional Questions ───
+
+A paragraph may imply a GROUPING between practices (AND / OR) or a CONDITIONAL BRANCH (IF). Emit these alongside the practices as separate top-level arrays.
+
+AND relation — all practices are to be done together:
+  Natural-language cues: "and", "along with", "as well as", "plus", "also", "together with"
+  Example: "Spray Mancozeb 2 g/L AND dust Sulphur 30 kg/acre" → 2 practices + relation {type:AND, practice_indices:[0,1]}
+  DO NOT create AND relations for independent practices separated by periods ("Spray A. Spray B.") — those are two unlinked practices.
+
+OR relation — any one of the practices is a valid choice:
+  Natural-language cues: "or", "either X or Y", "alternatively", "any of these"
+  Example: "Spray Imidacloprid 0.3 ml/L or Chlorantraniliprole 0.5 ml/L" → 2 practices + relation {type:OR, practice_indices:[0,1]}
+  CAVEAT — numeric ranges are NOT OR relations:
+    "every 2 or 3 days" → put as frequency "2-3" in the appropriate interval field, NOT an OR relation
+    "0.5 or 1 ml per litre" → put as DOSAGE "0.5-1", NOT an OR relation
+  Only treat "or" as a Relation when it separates two independent practice intents.
+
+Conditional Question (CQ) — practice(s) apply only under a condition:
+  Natural-language cues: "if X", "when X", "in case of X", "should X be observed", "assuming X"
+  NO-branch cues: "otherwise", "else", "if not", "if no X"
+  Each CQ has `question_text` (rephrased as a yes/no question) and `bindings` — one binding per side (YES / NO).
+  Each binding targets ONE practice OR ONE relation (by index into the respective arrays).
+  Example — single-practice IF: "If aphids are visible, spray Imidacloprid 0.3 ml/L"
+    → 1 practice + 1 CQ {question_text:"Are aphids visible?", bindings:[{target:"practice", index:0, answer:"YES"}]}
+  Example — IF/ELSE with two practices: "If aphids, spray Imidacloprid 0.3 ml/L. Otherwise just inspect again in 3 days."
+    → 2 practices + 1 CQ with 2 bindings (practice 0 on YES, practice 1 on NO)
+  Example — OR inside IF: "If aphids, spray Imidacloprid 0.3 ml/L or Chlorantraniliprole 0.5 ml/L"
+    → 2 practices + 1 relation (OR, [0,1]) + 1 CQ {bindings:[{target:"relation", index:0, answer:"YES"}]}
+
+Rules:
+  - practice_indices and binding indices are 0-based into the arrays you're emitting NOW (not any existing timeline structures).
+  - A practice can appear in AT MOST one Relation.
+  - A practice OR a relation can be bound to AT MOST one CQ.
+  - Use AND / OR only when the prose makes the grouping explicit. Independent successive practices stay unlinked.
+
 ─── Output JSON ───
 Return ONLY valid JSON of this exact shape:
 
@@ -324,6 +411,16 @@ Return ONLY valid JSON of this exact shape:
   ],
   "skipped_duplicates": [
     {{"text": "...", "existing_index": 2, "reason": "same NPK triple + L2 as existing practice"}}
+  ],
+  "relations": [
+    {{"relation_type": "OR", "practice_indices": [0, 1], "expression": "Imidacloprid 0.3 ml/L or Chlorantraniliprole 0.5 ml/L"}}
+  ],
+  "conditional_questions": [
+    {{"question_text": "Are aphids visible on new shoots?",
+      "bindings": [
+        {{"target": "relation", "index": 0, "answer": "YES"}},
+        {{"target": "practice", "index": 2, "answer": "NO"}}
+      ]}}
   ]
 }}
 
@@ -712,6 +809,8 @@ async def draft_timeline_from_paragraph(
     raw_practices = call1.get("practices") or []
     unparsed_raw = call1.get("unparsed") or []
     skipped_raw = call1.get("skipped_duplicates") or []
+    relations_raw = call1.get("relations") or []
+    cqs_raw = call1.get("conditional_questions") or []
 
     unparsed: list[UnparsedSegment] = []
     for u in unparsed_raw:
@@ -738,7 +837,11 @@ async def draft_timeline_from_paragraph(
 
     # ── Validate taxonomy + assemble raw drafts ──
     valid_practices: list[dict] = []
-    for p in raw_practices:
+    # Map Claude's raw practice index → final drafts index. Needed to
+    # translate relation.practice_indices + CQ bindings[target=practice]
+    # after invalid/skipped practices get dropped.
+    raw_to_final_idx: dict[int, int] = {}
+    for raw_idx, p in enumerate(raw_practices):
         if not isinstance(p, dict):
             continue
         l0 = p.get("l0")
@@ -757,6 +860,7 @@ async def draft_timeline_from_paragraph(
                 reason=f"invalid taxonomy triple: {l0}/{l1}/{l2}",
             ))
             continue
+        raw_to_final_idx[raw_idx] = len(valid_practices)
         valid_practices.append(p)
 
     # ── Gather cosh-backed fields per practice for Call 2 ──
@@ -894,8 +998,128 @@ async def draft_timeline_from_paragraph(
 
         drafts.append(draft)
 
+    # ── v3: relations + CQs ──
+    # Translate Claude's raw practice_indices (positions in its emitted
+    # practices array) to final drafts indices (after invalid-practice
+    # drops). Any relation referencing a dropped practice → unparsed_structures.
+    # Any CQ binding whose target can't be resolved → drop that binding
+    # (silent); if the CQ ends up with zero bindings → unparsed_structures.
+    unparsed_structures: list[UnparsedStructure] = []
+    relations: list[DraftRelation] = []
+    raw_to_final_relation_idx: dict[int, int] = {}
+    for rel_raw_idx, r in enumerate(relations_raw):
+        if not isinstance(r, dict):
+            continue
+        rtype = r.get("relation_type")
+        p_indices_raw = r.get("practice_indices") or []
+        expression = r.get("expression")
+        if rtype not in ("AND", "OR"):
+            unparsed_structures.append(UnparsedStructure(
+                kind="relation",
+                detail=str(r)[:120],
+                reason=f"unsupported relation_type: {rtype!r} (only AND/OR in v3)",
+            ))
+            continue
+        if not isinstance(p_indices_raw, list) or len(p_indices_raw) < 2:
+            unparsed_structures.append(UnparsedStructure(
+                kind="relation",
+                detail=f"{rtype} on {p_indices_raw!r}",
+                reason="relation needs at least 2 practice indices",
+            ))
+            continue
+        # Translate each raw index
+        translated: list[int] = []
+        any_invalid = False
+        for ri in p_indices_raw:
+            if not isinstance(ri, int) or ri not in raw_to_final_idx:
+                any_invalid = True
+                break
+            translated.append(raw_to_final_idx[ri])
+        if any_invalid:
+            unparsed_structures.append(UnparsedStructure(
+                kind="relation",
+                detail=f"{rtype} on raw indices {p_indices_raw!r}",
+                reason="one or more referenced practices were dropped during validation",
+            ))
+            continue
+        # De-dupe translated (if Claude accidentally repeated the same practice twice)
+        seen: set[int] = set()
+        unique_translated: list[int] = []
+        for ti in translated:
+            if ti not in seen:
+                seen.add(ti)
+                unique_translated.append(ti)
+        if len(unique_translated) < 2:
+            unparsed_structures.append(UnparsedStructure(
+                kind="relation",
+                detail=f"{rtype} after dedup on {translated!r}",
+                reason="relation collapsed to <2 practices after de-duplication",
+            ))
+            continue
+        raw_to_final_relation_idx[rel_raw_idx] = len(relations)
+        relations.append(DraftRelation(
+            relation_type=rtype,
+            practice_indices=unique_translated,
+            expression=expression if isinstance(expression, str) and expression.strip() else None,
+        ))
+
+    conditional_questions: list[DraftConditionalQuestion] = []
+    for cq_raw in cqs_raw:
+        if not isinstance(cq_raw, dict):
+            continue
+        q_text = cq_raw.get("question_text")
+        if not isinstance(q_text, str) or not q_text.strip():
+            unparsed_structures.append(UnparsedStructure(
+                kind="conditional_question",
+                detail=str(cq_raw)[:120],
+                reason="missing or empty question_text",
+            ))
+            continue
+        raw_bindings = cq_raw.get("bindings") or []
+        valid_bindings: list[DraftCQBinding] = []
+        for b in raw_bindings:
+            if not isinstance(b, dict):
+                continue
+            target = b.get("target")
+            idx = b.get("index")
+            answer = b.get("answer")
+            if target not in ("practice", "relation"):
+                continue
+            if answer not in ("YES", "NO"):
+                continue
+            if not isinstance(idx, int):
+                continue
+            # Resolve the target index
+            if target == "practice":
+                if idx not in raw_to_final_idx:
+                    continue  # referenced practice was dropped
+                final_idx = raw_to_final_idx[idx]
+            else:  # relation
+                if idx not in raw_to_final_relation_idx:
+                    continue  # referenced relation was dropped
+                final_idx = raw_to_final_relation_idx[idx]
+            valid_bindings.append(DraftCQBinding(
+                target=target,
+                index=final_idx,
+                answer=answer,
+            ))
+        if not valid_bindings:
+            unparsed_structures.append(UnparsedStructure(
+                kind="conditional_question",
+                detail=q_text.strip()[:120],
+                reason="no valid bindings (all targets were dropped or invalid)",
+            ))
+            continue
+        conditional_questions.append(DraftConditionalQuestion(
+            question_text=q_text.strip(),
+            bindings=valid_bindings,
+        ))
+
     return AiTimelineDraftResponse(
         drafts=drafts,
         unparsed_segments=unparsed,
         skipped_duplicates=skipped,
+        relations=relations,
+        conditional_questions=conditional_questions,
+        unparsed_structures=unparsed_structures,
     )
