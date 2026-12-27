@@ -332,6 +332,7 @@ What counts as "equivalent":
   - Same L2 AND same COMMON_NAME (for input L2s) → duplicate. Small dose differences are a modification, still draft.
   - Same L2 AND same TITLE (for GENERAL_INSTRUCTIONS) → duplicate.
   - For CHEMICAL_FERTILIZERS_NPK_DOSAGES / FERTIGATION_NPK_DOSAGES, the identity is the N+P+K triple. "Apply 105 g/plant phosphorus" (which translates to N=0, P=105, K=0) is EQUIVALENT to an existing NPK Dosages row with N_DOSAGE=0, P_DOSAGE=105, K_DOSAGE=0. Even though the paragraph doesn't explicitly say N=0 and K=0, a single-nutrient mention implies zeros for the other two.
+    **STRICT: all three of N, P, K must match exactly. If any of the three differs by any amount — even just one of them — it is NOT a duplicate; draft it as a new practice.** Example: paragraph says "105 g/plant phosphorus" (N=0/P=105/K=0); existing row is N=220/P=175/K=105. P_DOSAGE differs (105 vs 175) → NOT a duplicate. Draft the P=105 as a new practice. Do not put it in `skipped_duplicates`.
   - Same L2 AND same ITK_NAME → duplicate (ITKS).
   - For INSTRUCTIONS-only L2s (CULTURAL_*, POST_HARVEST_*, etc.), if the instruction text is clearly the same intent as an existing one, treat as duplicate.
 
