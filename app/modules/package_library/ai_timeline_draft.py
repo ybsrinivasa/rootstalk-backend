@@ -882,6 +882,23 @@ async def draft_timeline_from_paragraph(
         raw_to_final_idx[raw_idx] = len(valid_practices)
         valid_practices.append(p)
 
+    # L2s whose Cosh common_name entries are AI+formulation variants
+    # (e.g. BOTANICAL_PESTICIDES has "Azadirachtin 0.03% EC", "Azadirachtin 1%",
+    # not a bare "Azadirachtin"). These L2s also have a free-text
+    # FORMULATION_AI_CONC field alongside COMMON_NAME. When the paragraph
+    # provides both — "Spray Azadirachtin 0.03 EC @ 3 ml/L" → Claude extracts
+    # COMMON_NAME="Azadirachtin" + FORMULATION_AI_CONC="0.03 EC" — we can
+    # pre-concat the two raw strings before Call 2 so the matcher sees
+    # "Azadirachtin 0.03 EC" and hits "Azadirachtin 0.03% EC" exactly instead
+    # of giving up on the bare "Azadirachtin" (ambiguous across N variants).
+    #
+    # YB 2026-12-28: "Option A — encode the variant naming convention in
+    # backend prep rather than ask the LLM to be clever."
+    _VARIANT_COMMON_NAME_L2S = frozenset({
+        "BOTANICAL_PESTICIDES", "MICROBIAL_PESTICIDES", "OTHER_PESTICIDES",
+        "BIOFERTILIZERS", "PGR_TONICS", "SOIL_AMENDMENTS",
+    })
+
     # ── Gather cosh-backed fields per practice for Call 2 ──
     resolve_payload: list[dict] = []
     for idx, p in enumerate(valid_practices):
@@ -890,6 +907,17 @@ async def draft_timeline_from_paragraph(
         if not isinstance(raw_elements, dict):
             continue
         spec_fields = _spec_fields_for_request(l2_id, crop_measure)
+        # Pre-concat for variant-style L2s: augment COMMON_NAME raw with
+        # FORMULATION_AI_CONC raw before Call 2 sees it.
+        common_raw_override = None
+        if l2_id in _VARIANT_COMMON_NAME_L2S:
+            cn_raw = raw_elements.get("COMMON_NAME")
+            fai_raw = raw_elements.get("FORMULATION_AI_CONC")
+            if (
+                isinstance(cn_raw, str) and cn_raw.strip()
+                and isinstance(fai_raw, str) and fai_raw.strip()
+            ):
+                common_raw_override = f"{cn_raw.strip()} {fai_raw.strip()}"
         cosh_backed_fields: dict[str, dict] = {}
         for f in spec_fields:
             if not f.source.startswith("cosh_core:"):
@@ -897,6 +925,13 @@ async def draft_timeline_from_paragraph(
             raw_str = raw_elements.get(f.name)
             if not isinstance(raw_str, str) or not raw_str.strip():
                 continue
+            # Variant-style L2 override: feed the concatenated raw to Claude
+            # for COMMON_NAME so it matches against "Azadirachtin 0.03% EC"
+            # style variants directly.
+            if f.name == "COMMON_NAME" and common_raw_override:
+                raw_for_match = common_raw_override
+            else:
+                raw_for_match = raw_str.strip()
             options = await _fetch_options_for_element(
                 db, l2_id, f.name, f.source,
             )
@@ -905,7 +940,7 @@ async def draft_timeline_from_paragraph(
                 # as hint on the draft card.
                 continue
             cosh_backed_fields[f.name] = {
-                "raw": raw_str.strip(),
+                "raw": raw_for_match,
                 "options": options,
             }
         if cosh_backed_fields:
