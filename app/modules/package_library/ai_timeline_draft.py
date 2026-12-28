@@ -679,19 +679,22 @@ async def _try_upgrade_combo_cn_to_variant(
     resolutions_by_index: dict[int, dict[str, Optional[str]]],
     scope_l2s: frozenset[str],
 ) -> None:
-    """Option Z (2026-12-28) — for each in-scope practice whose COMMON_NAME
-    resolved to a BARE combo CN (contains "+", no digits), find a Cosh
-    variant CN that packs the SE's AI percentages + formulation code into
-    its name and matches by exactly ONE candidate. If so, swap the resolved
-    cosh_ref to that variant; the downstream trade_names/formulation/ai
-    cascades then return meaningful options.
+    """Option Z (2026-12-28) — for each in-scope practice where the SE
+    wrote a COMBO CN ("A + B"), look up the variant CN that packs the
+    SE's AI percentages + formulation code into its name. If exactly 1
+    variant matches the signature (molecules + AI numbers + formulation
+    code), swap the resolved cosh_ref to that variant — correcting both
+    the bare-CN-by-default case AND the wrong-variant-picked-by-Claude
+    case in one pass.
 
-    Conservative: ambiguous (0 or N variants) → bare stays. Heavy use of
-    translations JSON LIKE queries is fine — combo CNs are a small fraction
-    of common_names_of_inputs and the two-molecule filter narrows hard.
+    Driver: SE's RAW cn_raw (what Claude extracted from the paragraph as
+    the molecule pair) — robust against Claude landing on a bare CN, a
+    correct variant, or a wrong variant. Uses raw AI + FORMULATION from
+    the paragraph as the signature.
+
+    Conservative: 0 or N variant matches → whatever Claude picked stays.
     """
     from sqlalchemy import text as sqltext
-    from app.modules.sync.models import CoshCoreItem
 
     _digit_re = re.compile(r"\d")
     _num_re = re.compile(r"\d+(?:\.\d+)?")
@@ -705,28 +708,22 @@ async def _try_upgrade_combo_cn_to_variant(
         if not isinstance(resolved_common, str) or not resolved_common.strip():
             continue
 
-        # Fetch the resolved CN's name
-        row = (await db.execute(
-            select(CoshCoreItem).where(
-                CoshCoreItem.cosh_id == resolved_common,
-            )
-        )).scalar_one_or_none()
-        if row is None:
+        # Driver: SE's RAW cn string (what Claude extracted from prose).
+        cn_raw = raw_elements.get("COMMON_NAME")
+        if not isinstance(cn_raw, str) or "+" not in cn_raw:
+            continue  # not a combo paragraph
+        # If cn_raw already has per-molecule digits (SE wrote e.g.
+        # "Acephate 50% + Buprofezin 20% WP" verbatim), Claude's resolver
+        # should've matched the right variant directly — skip the override.
+        if _digit_re.search(cn_raw):
             continue
-        bare_name = ((row.translations or {}).get("en") or "").strip()
-        if "+" not in bare_name:
-            continue  # not a combo
-        # If the bare already has digits, it's already a variant — no upgrade needed.
-        if _digit_re.search(bare_name):
-            continue
-
-        # Extract molecule names (first two parts of "A + B")
-        parts = [x.strip() for x in bare_name.split("+") if x.strip()]
+        # Molecule split on the bare combo string
+        parts = [x.strip() for x in cn_raw.split("+") if x.strip()]
         if len(parts) < 2:
             continue
         mol_a, mol_b = parts[0], parts[1]
 
-        # Need SE's AI + FORMULATION raws to narrow
+        # Need SE's AI + FORMULATION raws to build the signature
         ai_raw = raw_elements.get("AI_CONCENTRATION")
         form_raw = raw_elements.get("FORMULATION")
         if not (
@@ -735,14 +732,14 @@ async def _try_upgrade_combo_cn_to_variant(
         ):
             continue
 
-        # SE's AI numbers (e.g. "50 + 20" → ["50", "20"])
         ai_nums = _num_re.findall(ai_raw)
         if len(ai_nums) < 2:
             continue
         form_code = form_raw.strip().upper()
 
-        # Query candidate variant CNs: contain both molecule names + the
-        # formulation code. Case-insensitive on all three.
+        # Query candidate CNs: contain both molecule names + formulation code.
+        # Includes the currently-resolved CN in the candidate pool so we
+        # don't accidentally swap a correct pick for a competing wrong one.
         try:
             rows = (await db.execute(
                 sqltext("""
@@ -753,30 +750,29 @@ async def _try_upgrade_combo_cn_to_variant(
                       AND UPPER(translations->>'en') LIKE UPPER(:ma)
                       AND UPPER(translations->>'en') LIKE UPPER(:mb)
                       AND UPPER(translations->>'en') LIKE UPPER(:fc)
-                      AND cosh_id <> :self_id
                 """).bindparams(
                     ma=f"%{mol_a}%", mb=f"%{mol_b}%",
-                    fc=f"%{form_code}%", self_id=resolved_common,
+                    fc=f"%{form_code}%",
                 )
             )).all()
         except Exception as e:
             logger.warning("combo variant lookup failed: %s", e)
             continue
 
-        # Narrow to variants whose name contains ALL of SE's AI numbers.
         matches: list[tuple[str, str]] = []
         for cid, nm in rows:
             nm_nums = set(_num_re.findall(nm or ""))
             if all(n in nm_nums for n in ai_nums):
                 matches.append((cid, nm))
         if len(matches) != 1:
-            # 0 or N — leave bare alone.
             continue
         variant_id, variant_name = matches[0]
+        if variant_id == resolved_common:
+            continue  # already correct
         resolutions_by_index.setdefault(idx, {})["COMMON_NAME"] = variant_id
         logger.info(
-            "combo variant upgrade: bare=%r → variant=%r (idx=%d)",
-            bare_name, variant_name, idx,
+            "combo variant upgrade: cn_raw=%r + ai=%r + form=%r → variant=%r (idx=%d)",
+            cn_raw, ai_raw, form_raw, variant_name, idx,
         )
 
 
