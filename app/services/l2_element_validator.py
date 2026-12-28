@@ -363,6 +363,105 @@ class L2ElementValidationError(Exception):
         )
 
 
+def _match_option_by_name(
+    options: list[CascadeOption], raw: str,
+) -> Optional[str]:
+    """Server-side mirror of the frontend matchOption helper. Returns
+    the option's cosh_id value iff exactly one matches by case-insensitive
+    exact OR bidirectional contains. Used by _resolve_cascade_hints to
+    swap AI-drafter text hints into cosh_refs before validation runs."""
+    needle = (raw or "").strip().lower()
+    if not needle:
+        return None
+    exact = [o for o in options if (o.label or "").strip().lower() == needle]
+    if len(exact) == 1:
+        return exact[0].value
+    if len(exact) > 1:
+        return None
+    contains = [
+        o for o in options
+        if (hay := (o.label or "").strip().lower())
+        and (needle in hay or hay in needle)
+    ]
+    if len(contains) == 1:
+        return contains[0].value
+    return None
+
+
+async def _resolve_cascade_hints(
+    db: AsyncSession, l2_type: str, elements: list[Any],
+) -> None:
+    """2026-12-28 — AI drafter save-all pathway sends cosh_cascade field
+    values as raw text hints (e.g. FORMULATION="OD", AI_CONCENTRATION="75")
+    because the drafter couldn't resolve them without walking the modal's
+    cascade. Pre-validation step: for each cosh_cascade field whose
+    element has a text value but no cosh_ref, build cascade inputs from
+    sibling fields, fetch the cascade options, and swap value→cosh_ref if
+    exactly one option matches by name.
+
+    Iterates up to 3 passes so chains (BRAND_NAME → FORMULATION →
+    AI_CONCENTRATION) resolve in order as each parent resolves.
+    Mutates `elements` in place via dict/attribute setters so callers
+    persist the resolved cosh_refs. No-op when no hints need resolving;
+    manual-authored saves are unaffected."""
+    spec = get_l2_spec(l2_type)
+    if spec is None:
+        return
+    by_name: dict[str, Any] = {}
+    for el in elements:
+        et = _el_get(el, "element_type")
+        if et:
+            by_name[et] = el
+    cascade_fields = [
+        fr for fr in spec.fields if fr.source.startswith("cosh_cascade:")
+    ]
+    if not cascade_fields:
+        return
+
+    def _set_resolved(el: Any, cosh_id: str) -> None:
+        if isinstance(el, dict):
+            el["cosh_ref"] = cosh_id
+            el["value"] = None
+        else:
+            try:
+                setattr(el, "cosh_ref", cosh_id)
+                setattr(el, "value", None)
+            except Exception:
+                pass
+
+    for _ in range(3):  # up to 3 passes for chained cascades
+        made_progress = False
+        for fr in cascade_fields:
+            el = by_name.get(fr.name)
+            if el is None:
+                continue
+            cosh_ref_now = _el_get(el, "cosh_ref")
+            value_now = _el_get(el, "value")
+            if cosh_ref_now or not value_now:
+                continue  # already resolved OR no hint to resolve
+            # Build cascade inputs from siblings' current resolved values.
+            input_refs = list(fr.cascade_from) + list(fr.cascade_optional_inputs)
+            inputs = {ref: _provided_value(by_name.get(ref)) for ref in input_refs}
+            cascade_name = fr.source.split(":", 1)[1]
+            try:
+                options = await list_cascade_options(db, cascade_name, inputs)
+            except Exception:
+                continue
+            if not options:
+                continue
+            # First try: is the raw already a cosh_id in the options?
+            if value_now in {o.value for o in options}:
+                _set_resolved(el, value_now)
+                made_progress = True
+                continue
+            matched = _match_option_by_name(options, value_now)
+            if matched:
+                _set_resolved(el, matched)
+                made_progress = True
+        if not made_progress:
+            break
+
+
 async def assert_l2_elements_valid(
     db: AsyncSession,
     *,
@@ -374,10 +473,18 @@ async def assert_l2_elements_valid(
     """Convenience wrapper: skips when l2_type is unset, otherwise runs
     the validator and raises L2ElementValidationError on failure.
 
+    2026-12-28: runs _resolve_cascade_hints as a pre-step so AI-drafter
+    text hints (FORMULATION="OD", etc.) get resolved to cosh_refs before
+    validation. Mutates `elements` in place so callers persist the
+    resolved values.
+
     Accepts elements as a list of pydantic ElementIn objects, dicts, or
     SQLAlchemy Element rows — duck-typed via `_el_get`."""
     if not l2_type:
         return
+
+    # Pre-step: resolve cascade hints (AI-drafter save-all pathway)
+    await _resolve_cascade_hints(db, l2_type, elements)
 
     el_dicts: list[dict[str, Any]] = []
     for e in elements:
