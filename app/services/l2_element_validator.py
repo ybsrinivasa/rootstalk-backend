@@ -439,9 +439,15 @@ async def _resolve_cascade_hints(
             value_now = _el_get(el, "value")
             if cosh_ref_now or not value_now:
                 continue  # already resolved OR no hint to resolve
-            # Build cascade inputs from siblings' current resolved values.
+            # Build cascade inputs from siblings' RESOLVED cosh_refs only.
+            # Never pass a sibling's text value — the cascade dispatchers
+            # treat each input as a cosh_id and a text value like "OD"
+            # would filter the cascade to empty. If a sibling is still a
+            # text hint awaiting resolution, treat as None so the walk
+            # falls back to the broader common_name-only path (which the
+            # dispatcher handles by design).
             input_refs = list(fr.cascade_from) + list(fr.cascade_optional_inputs)
-            inputs = {ref: _provided_value(by_name.get(ref)) for ref in input_refs}
+            inputs = {ref: _el_get(by_name.get(ref), "cosh_ref") for ref in input_refs}
             cascade_name = fr.source.split(":", 1)[1]
             try:
                 options = await list_cascade_options(db, cascade_name, inputs)
