@@ -360,6 +360,12 @@ Farmer-produced items NOT in the input catalog:
   - When the paragraph mentions these, classify as INSTRUCTION / GENERAL / GENERAL_INSTRUCTIONS. Put the dose + instruction in the TITLE and INSTRUCTIONS fields. Do NOT classify as MANURES — the Common Name dropdown will not have FYM / cow dung / etc.
   - Branded or commercial composts (vermicompost, city compost, mushroom compost, PROM, enriched compost, etc.) ARE in MANURES — those stay as MANURES.
 
+Combination products (A + B):
+  - When a single "Spray" / "Apply" clause mentions MULTIPLE molecules with their own percentages (e.g. "Spray Famoxadone 16.6 SC + Cymoxanil 21.1 SC", "Apply Acephate 50% + Buprofezin 20% WP", "Spray A + B 25 + 25 WG"), PREFER the COMBINATION-PRODUCT interpretation: emit ONE practice with COMMON_NAME set to the combo string (e.g. "Famoxadone + Cymoxanil" or "Acephate 50% + Buprofezin 20% WP" verbatim), not two separate practices.
+  - This holds whether the formulation code is shared at the end ("A + B 25 + 25 WG") or repeated per-molecule ("A 25 WG + B 25 WG") — both patterns describe a single co-formulated product in India's agri catalog.
+  - For AI_CONCENTRATION on combos: emit the raw per-molecule percentages joined with "+" (e.g. "16.6 + 21.1", "50 + 20") exactly as the SE wrote them; backend will resolve to Cosh's summed representation.
+  - ONLY split into two separate practices + AND relation when the prose EXPLICITLY signals tank-mixing of two distinct products (e.g. "tank-mix Imidacloprid WITH Mancozeb", "apply Imidacloprid ALONG WITH Mancozeb", "mix Imidacloprid AND separately add Mancozeb"). Absent such explicit cues, default to combo.
+
 ─── Relations (AND / OR) and Conditional Questions ───
 
 A paragraph may imply a GROUPING between practices (AND / OR) or a CONDITIONAL BRANCH (IF). Emit these alongside the practices as separate top-level arrays.
