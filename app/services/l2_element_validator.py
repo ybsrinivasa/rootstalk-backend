@@ -468,20 +468,35 @@ async def _resolve_cascade_hints(
             # 2026-12-28 Option C — combo AI_CONCENTRATION fallback. Cosh
             # stores combo AI concentrations as the SUM of components
             # (e.g. "Acephate 50% + Buprofezin 20% WP" → ai_concentration
-            # option "70"). SE/drafter naturally writes components ("50 + 20"
-            # or "50% + 20%" or "50/20"). When the normal matchOption misses
-            # on a combo-shaped raw, parse parts, sum, re-match.
-            if (
-                fr.name == "AI_CONCENTRATION"
-                and ("+" in value_now or "/" in value_now)
-            ):
-                summed = _sum_combo_percent_parts(value_now)
-                if summed is not None:
-                    summed_str = str(int(summed)) if summed == int(summed) else str(summed)
+            # option "70"). Two candidate sources for the sum, tried in
+            # order:
+            #   1. The resolved CN variant name itself ("Famoxadone 16.6%
+            #      + Cymoxanil 22.1% SC" → 38.7). PRIMARY — the variant
+            #      name is the authoritative product identity; once we've
+            #      landed on it, trust its embedded percentages over SE's
+            #      possibly-mistyped raw (YB 2026-12-28).
+            #   2. The SE's extracted raw AI ("50 + 20" → 70). FALLBACK —
+            #      used when the CN isn't a variant (no digits) or the
+            #      CN-sum doesn't match.
+            if fr.name == "AI_CONCENTRATION":
+                summed_candidates: list[float] = []
+                cn_el = by_name.get("COMMON_NAME")
+                cn_cosh_ref = _el_get(cn_el, "cosh_ref") if cn_el else None
+                if cn_cosh_ref:
+                    s1 = await _cn_variant_ai_sum(db, cn_cosh_ref)
+                    if s1 is not None:
+                        summed_candidates.append(s1)
+                if "+" in value_now or "/" in value_now:
+                    s2 = _sum_combo_percent_parts(value_now)
+                    if s2 is not None and s2 not in summed_candidates:
+                        summed_candidates.append(s2)
+                for s in summed_candidates:
+                    summed_str = str(int(s)) if s == int(s) else str(s)
                     matched_sum = _match_option_by_name(options, summed_str)
                     if matched_sum:
                         _set_resolved(el, matched_sum)
                         made_progress = True
+                        break
         if not made_progress:
             break
 
@@ -504,6 +519,43 @@ def _sum_combo_percent_parts(raw: str) -> Optional[float]:
         except ValueError:
             return None
     return total
+
+
+async def _cn_variant_ai_sum(
+    db: AsyncSession, cn_cosh_id: str,
+) -> Optional[float]:
+    """2026-12-28 PM — for a resolved COMMON_NAME cosh_id, fetch the CN's
+    display name and (if it's a combo variant with embedded per-component
+    percentages like "Famoxadone 16.6% + Cymoxanil 22.1% SC") return the
+    arithmetic sum of the first two numbers.
+
+    Returns None when the CN name isn't a combo variant (no "+"), has fewer
+    than two parsable numbers, or when the lookup fails. Used by
+    _resolve_cascade_hints as the PRIMARY source for AI_CONCENTRATION
+    matching — the variant name is authoritative for its own composition
+    even if the SE's extracted raw has a typo (e.g. "21.1" where the
+    variant says "22.1%")."""
+    import re
+    from app.modules.sync.models import CoshCoreItem
+    from sqlalchemy import select
+    try:
+        row = (await db.execute(
+            select(CoshCoreItem).where(CoshCoreItem.cosh_id == cn_cosh_id)
+        )).scalar_one_or_none()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    name = ((row.translations or {}).get("en") or "").strip()
+    if "+" not in name:
+        return None
+    nums = re.findall(r"\d+(?:\.\d+)?", name)
+    if len(nums) < 2:
+        return None
+    try:
+        return float(nums[0]) + float(nums[1])
+    except ValueError:
+        return None
 
 
 async def assert_l2_elements_valid(
