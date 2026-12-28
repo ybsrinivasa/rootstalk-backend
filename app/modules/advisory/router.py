@@ -3214,6 +3214,19 @@ async def create_practice(
     await db.commit()
     await db.refresh(practice)
     await _enqueue_element_translations_for_practice(db, practice.id)
+    # 2026-12-28 — Brand auto-attach for CCA Client, parity with SP flow
+    # shipped 2026-12-10 (see _maybe_auto_attach_brand_on_manual). Fires
+    # when SE/AI-drafter saved CN + AI + Formulation but no BRAND_NAME,
+    # and the (CN, AI, Form) triplet resolves to exactly ONE Own or
+    # Recommended brand for this client. 0 or N matches → leave empty,
+    # existing PICK_BRAND chip surfaces. SE's submitted BRAND_NAME is
+    # never overwritten. Primarily benefits the AI drafter pathway
+    # (paragraph → N practices → Save-all auto-attaches brands where
+    # unambiguous) + manual authoring uniformly.
+    await _maybe_auto_attach_brand_on_manual(
+        db, client_id=client_id, practice=practice,
+        submitted_elements=request.elements, l2_type=request.l2_type,
+    )
     # 2026-06-20 — Save-time defence in depth for the volume-formula
     # validator. Adds an X-RT-Practice-Volume-Warning header when the
     # composed practice has no matching formula row. The CA portal's
@@ -3303,6 +3316,16 @@ async def update_practice(
     await db.commit()
     await db.refresh(practice)
     await _enqueue_element_translations_for_practice(db, practice_id)
+    # 2026-12-28 — Brand auto-attach on CCA Client update, same rule as
+    # create (see note there). Fires only when the submitted elements
+    # don't include a BRAND_NAME — so an SE edit that explicitly cleared
+    # the brand slot will auto-attach the new best match if the (CN, AI,
+    # Form) edit now resolves to exactly one brand. If SE re-picked a
+    # brand in this save, the empty-slot rule keeps it intact.
+    await _maybe_auto_attach_brand_on_manual(
+        db, client_id=client_id, practice=practice,
+        submitted_elements=request.elements, l2_type=request.l2_type,
+    )
     # 2026-06-20 — Volume-formula warning header (see create_practice).
     from app.services.volume_formula_validator import (
         attach_volume_formula_warning_header,
