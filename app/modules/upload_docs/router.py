@@ -3442,6 +3442,88 @@ async def cp_brand_list_brands_for_common_name(
     return out
 
 
+@router.post("/client/{client_id}/brand-list/match-triplet")
+async def cp_brand_list_match_triplet(
+    client_id: str,
+    payload: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """2026-12-28 — client-portal pre-save brand lookup for the Edit
+    Practice modal (Option B, YB spec). Fires when CN+Form+AI are all
+    cosh-resolved and BRAND_NAME is still empty; the modal uses the
+    response to pre-fill BRAND_NAME + MANUFACTURER so the CM sees what
+    will attach at Save-time BEFORE committing.
+
+    Mirrors the exactly-1-match rule enforced server-side at save: the
+    triplet `(common_name_cosh_id, ai_concentration_cosh_id,
+    formulation_cosh_id)` is the brand match key; Own Brands first,
+    Recommended fallback, Global Cosh last. Returns the matched brand
+    row only when the chosen tier yields exactly one row. 0 or N →
+    empty response (modal leaves dropdowns blank as before).
+
+    Payload:
+      {
+        l2_type: str (optional — gates NPK-Dosages L2s off),
+        common_name_cosh_id: str,
+        ai_concentration_cosh_id: Optional[str],
+        formulation_cosh_id: Optional[str],
+        typed_brand: Optional[str],         # unused in Option B; reserved
+        typed_manufacturer: Optional[str],  # unused in Option B; reserved
+      }
+
+    Response:
+      {match_count: 0|1|N, brand_cosh_id?, brand_name?, manufacturer_cosh_id?,
+       manufacturer_name?, source?: 'OWN'|'RECOMMENDED'|'COSH',
+       lock_recommendation?: bool}
+    """
+    from app.modules.advisory.router import _assert_can_view_client_advisory
+    from app.services.own_brand_matcher import match_brands_for_practice
+    from app.modules.clients.models import Client as _Client
+
+    await _assert_can_view_client_advisory(db, current_user.id, client_id)
+
+    l2 = payload.get("l2_type")
+    cn = payload.get("common_name_cosh_id")
+    ai = payload.get("ai_concentration_cosh_id") or None
+    form = payload.get("formulation_cosh_id") or None
+    if not cn:
+        return {"match_count": 0}
+
+    matches = await match_brands_for_practice(
+        db, client_id=client_id, l2_type=l2,
+        common_name_cosh_id=cn, ai_cosh_id=ai,
+        formulation_cosh_id=form,
+    )
+    if len(matches) != 1:
+        return {"match_count": len(matches)}
+
+    m = matches[0]
+    source = m.get("source", "OWN")
+    # Lock recommendation: OWN always locks; RECOMMENDED per client flag;
+    # COSH unlocked (not curated by client). Frontend uses this to decide
+    # whether to mark the brand as locked in the save body — but Practice.
+    # is_brand_locked is ultimately set server-side in `_maybe_auto_attach
+    # _brand_on_manual`, so this is advisory for UI display only.
+    lock_rec = False
+    if source == "OWN":
+        lock_rec = True
+    elif source == "RECOMMENDED":
+        flag = (await db.execute(
+            select(_Client.lock_recommended_brands).where(_Client.id == client_id)
+        )).scalar_one_or_none()
+        lock_rec = bool(flag)
+    return {
+        "match_count": 1,
+        "brand_cosh_id": m.get("brand_cosh_id"),
+        "brand_name": m.get("brand_name"),
+        "manufacturer_cosh_id": m.get("manufacturer_cosh_id"),
+        "manufacturer_name": m.get("manufacturer_name"),
+        "source": source,
+        "lock_recommendation": lock_rec,
+    }
+
+
 @router.post("/client/{client_id}/brand-list/recommended-brands")
 async def cp_add_recommended_brand(
     client_id: str,
