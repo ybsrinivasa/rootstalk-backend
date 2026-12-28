@@ -464,8 +464,46 @@ async def _resolve_cascade_hints(
             if matched:
                 _set_resolved(el, matched)
                 made_progress = True
+                continue
+            # 2026-12-28 Option C — combo AI_CONCENTRATION fallback. Cosh
+            # stores combo AI concentrations as the SUM of components
+            # (e.g. "Acephate 50% + Buprofezin 20% WP" → ai_concentration
+            # option "70"). SE/drafter naturally writes components ("50 + 20"
+            # or "50% + 20%" or "50/20"). When the normal matchOption misses
+            # on a combo-shaped raw, parse parts, sum, re-match.
+            if (
+                fr.name == "AI_CONCENTRATION"
+                and ("+" in value_now or "/" in value_now)
+            ):
+                summed = _sum_combo_percent_parts(value_now)
+                if summed is not None:
+                    summed_str = str(int(summed)) if summed == int(summed) else str(summed)
+                    matched_sum = _match_option_by_name(options, summed_str)
+                    if matched_sum:
+                        _set_resolved(el, matched_sum)
+                        made_progress = True
         if not made_progress:
             break
+
+
+def _sum_combo_percent_parts(raw: str) -> Optional[float]:
+    """Parse combo-shaped AI concentration raws like "50 + 20", "64% + 8%",
+    "25/5", "20.5 + 12.3" into their numeric sum. Returns None if any part
+    isn't parseable as a number — conservative; leave the matcher alone."""
+    import re
+    parts = re.split(r"[+/]", raw)
+    if len(parts) < 2:
+        return None
+    total = 0.0
+    for p in parts:
+        cleaned = p.strip().rstrip("%").strip()
+        if not cleaned:
+            return None
+        try:
+            total += float(cleaned)
+        except ValueError:
+            return None
+    return total
 
 
 async def assert_l2_elements_valid(

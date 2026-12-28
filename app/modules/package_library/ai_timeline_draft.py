@@ -907,6 +907,16 @@ async def draft_timeline_from_paragraph(
         "BOTANICAL_PESTICIDES", "MICROBIAL_PESTICIDES", "OTHER_PESTICIDES",
         "BIOFERTILIZERS", "PGR_TONICS", "SOIL_AMENDMENTS",
     })
+    # 2026-12-28 Option C — Combo CN concat for CHEMICAL_PESTICIDES /
+    # CHEMICAL_HERBICIDES. When raw COMMON_NAME contains "+" (combo signal),
+    # the Cosh catalog commonly stores a variant CN like "Acephate 50% +
+    # Buprofezin 20% WP" that bakes AI% + formulation into the name. Match
+    # against that variant by concatenating CN + AI + FORMULATION raws,
+    # so Call 2's semantic match can land the right variant instead of the
+    # bare "Acephate + Buprofezin" (which has a different downstream shape).
+    _COMBO_CASCADE_L2S = frozenset({
+        "CHEMICAL_PESTICIDES", "CHEMICAL_HERBICIDES",
+    })
 
     # ── Gather cosh-backed fields per practice for Call 2 ──
     resolve_payload: list[dict] = []
@@ -927,6 +937,18 @@ async def draft_timeline_from_paragraph(
                 and isinstance(fai_raw, str) and fai_raw.strip()
             ):
                 common_raw_override = f"{cn_raw.strip()} {fai_raw.strip()}"
+        elif l2_id in _COMBO_CASCADE_L2S:
+            cn_raw = raw_elements.get("COMMON_NAME")
+            ai_raw = raw_elements.get("AI_CONCENTRATION")
+            form_raw = raw_elements.get("FORMULATION")
+            if (
+                isinstance(cn_raw, str) and "+" in cn_raw
+                and isinstance(ai_raw, str) and ai_raw.strip()
+                and isinstance(form_raw, str) and form_raw.strip()
+            ):
+                common_raw_override = (
+                    f"{cn_raw.strip()} {ai_raw.strip()} {form_raw.strip()}"
+                )
         cosh_backed_fields: dict[str, dict] = {}
         for f in spec_fields:
             if not f.source.startswith("cosh_core:"):
