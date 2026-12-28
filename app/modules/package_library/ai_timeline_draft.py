@@ -673,6 +673,96 @@ async def _fetch_options_for_element(
     return [{"cosh_id": x["cosh_id"], "name": x["name"]} for x in rows]
 
 
+_MICROBE_BASKET_L2S = frozenset({
+    "MICROBIAL_PESTICIDES", "BIOFERTILIZERS",
+    "MANURES", "SOIL_AMENDMENTS",
+})
+
+
+def _cn_matches_option_name(cn_target_lower: str, opt_name: str) -> bool:
+    """Case-insensitive exact OR bidirectional contains match (same shape as
+    matchOption's text layer)."""
+    hay = (opt_name or "").strip().lower()
+    if not hay or not cn_target_lower:
+        return False
+    if hay == cn_target_lower:
+        return True
+    return cn_target_lower in hay or hay in cn_target_lower
+
+
+async def _try_correct_microbe_basket_l2(
+    db: AsyncSession,
+    valid_practices: list[dict],
+    taxonomy: list,
+) -> None:
+    """When Claude picks an L2 in the microbe-confusion basket but the
+    extracted COMMON_NAME isn't a valid option for that L2, scan sibling
+    basket L2s. If exactly 1 sibling contains the CN → auto-correct L0/L1/L2
+    to match. 0 or 2+ hits → trust Claude's original pick.
+
+    Basket: MICROBIAL_PESTICIDES, BIOFERTILIZERS, MANURES, SOIL_AMENDMENTS.
+    Shared microbe common_names (Trichoderma viride, Pseudomonas
+    fluorescens, biocompost blends) legitimately exist across these L2s;
+    the right pick depends on the SE's usage intent.
+    """
+    # Lookup: L2 id → (L0, L1) from the taxonomy tree
+    l2_to_l0l1: dict[str, tuple[str, str]] = {}
+    for l0 in taxonomy:
+        l0_id = getattr(l0, "id", None)
+        for l1 in (getattr(l0, "l1", None) or []):
+            l1_id = getattr(l1, "id", None)
+            for l2 in (getattr(l1, "l2", None) or []):
+                l2_id = getattr(l2, "id", None)
+                if l2_id and l0_id and l1_id:
+                    l2_to_l0l1[l2_id] = (l0_id, l1_id)
+
+    for p in valid_practices:
+        l2 = p.get("l2")
+        if l2 not in _MICROBE_BASKET_L2S:
+            continue
+        raw_elements = p.get("raw_elements") or {}
+        cn_raw = raw_elements.get("COMMON_NAME")
+        if not isinstance(cn_raw, str) or not cn_raw.strip():
+            continue
+        cn_lower = cn_raw.strip().lower()
+
+        # Step 1: does cn exist in the picked L2's options?
+        try:
+            picked_opts = await _fetch_options_for_element(
+                db, l2, "COMMON_NAME", "cosh_core:common_name",
+            )
+        except Exception as e:
+            logger.warning("microbe-basket options fetch failed l2=%s: %s", l2, e)
+            continue
+        if any(_cn_matches_option_name(cn_lower, o["name"]) for o in picked_opts):
+            continue  # trust Claude
+
+        # Step 2: scan sibling basket L2s for CN membership
+        candidates: list[str] = []
+        for other_l2 in _MICROBE_BASKET_L2S - {l2}:
+            try:
+                opts = await _fetch_options_for_element(
+                    db, other_l2, "COMMON_NAME", "cosh_core:common_name",
+                )
+            except Exception:
+                continue
+            if any(_cn_matches_option_name(cn_lower, o["name"]) for o in opts):
+                candidates.append(other_l2)
+
+        if len(candidates) != 1:
+            continue
+        new_l2 = candidates[0]
+        new_l0l1 = l2_to_l0l1.get(new_l2)
+        if new_l0l1 is None:
+            continue
+        old_l2 = l2
+        p["l0"], p["l1"], p["l2"] = new_l0l1[0], new_l0l1[1], new_l2
+        logger.info(
+            "microbe-basket correction: cn=%r l2=%s → %s",
+            cn_raw, old_l2, new_l2,
+        )
+
+
 async def _try_upgrade_combo_cn_to_variant(
     db: AsyncSession,
     valid_practices: list[dict],
@@ -995,6 +1085,17 @@ async def draft_timeline_from_paragraph(
             continue
         raw_to_final_idx[raw_idx] = len(valid_practices)
         valid_practices.append(p)
+
+    # ── Microbe-basket L2 correction (2026-12-28) ──
+    # YB framing: MICROBIAL_PESTICIDES / BIOFERTILIZERS / MANURES /
+    # SOIL_AMENDMENTS all house microbe-containing common_names (Trichoderma
+    # viride, Pseudomonas fluorescens, biocomposts with microbial inoculants,
+    # PROM etc). Claude can pick the wrong L2 when the paragraph doesn't
+    # spell out usage intent (biocontrol vs soil fertility). This pass
+    # verifies the extracted COMMON_NAME is a valid option in the picked L2;
+    # if not, scans the other basket L2s. Exactly 1 hit → auto-correct.
+    # 0 or N → trust Claude's pick.
+    await _try_correct_microbe_basket_l2(db, valid_practices, taxonomy)
 
     # L2s whose Cosh common_name entries are AI+formulation variants
     # (e.g. BOTANICAL_PESTICIDES has "Azadirachtin 0.03% EC", "Azadirachtin 1%",
