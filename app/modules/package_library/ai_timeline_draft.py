@@ -37,6 +37,8 @@ import logging
 from typing import Optional
 
 from pydantic import BaseModel
+import re
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -671,6 +673,113 @@ async def _fetch_options_for_element(
     return [{"cosh_id": x["cosh_id"], "name": x["name"]} for x in rows]
 
 
+async def _try_upgrade_combo_cn_to_variant(
+    db: AsyncSession,
+    valid_practices: list[dict],
+    resolutions_by_index: dict[int, dict[str, Optional[str]]],
+    scope_l2s: frozenset[str],
+) -> None:
+    """Option Z (2026-12-28) — for each in-scope practice whose COMMON_NAME
+    resolved to a BARE combo CN (contains "+", no digits), find a Cosh
+    variant CN that packs the SE's AI percentages + formulation code into
+    its name and matches by exactly ONE candidate. If so, swap the resolved
+    cosh_ref to that variant; the downstream trade_names/formulation/ai
+    cascades then return meaningful options.
+
+    Conservative: ambiguous (0 or N variants) → bare stays. Heavy use of
+    translations JSON LIKE queries is fine — combo CNs are a small fraction
+    of common_names_of_inputs and the two-molecule filter narrows hard.
+    """
+    from sqlalchemy import text as sqltext
+    from app.modules.sync.models import CoshCoreItem
+
+    _digit_re = re.compile(r"\d")
+    _num_re = re.compile(r"\d+(?:\.\d+)?")
+
+    for idx, p in enumerate(valid_practices):
+        l2_id = p.get("l2")
+        if l2_id not in scope_l2s:
+            continue
+        raw_elements = p.get("raw_elements") or {}
+        resolved_common = (resolutions_by_index.get(idx) or {}).get("COMMON_NAME")
+        if not isinstance(resolved_common, str) or not resolved_common.strip():
+            continue
+
+        # Fetch the resolved CN's name
+        row = (await db.execute(
+            select(CoshCoreItem).where(
+                CoshCoreItem.cosh_id == resolved_common,
+            )
+        )).scalar_one_or_none()
+        if row is None:
+            continue
+        bare_name = ((row.translations or {}).get("en") or "").strip()
+        if "+" not in bare_name:
+            continue  # not a combo
+        # If the bare already has digits, it's already a variant — no upgrade needed.
+        if _digit_re.search(bare_name):
+            continue
+
+        # Extract molecule names (first two parts of "A + B")
+        parts = [x.strip() for x in bare_name.split("+") if x.strip()]
+        if len(parts) < 2:
+            continue
+        mol_a, mol_b = parts[0], parts[1]
+
+        # Need SE's AI + FORMULATION raws to narrow
+        ai_raw = raw_elements.get("AI_CONCENTRATION")
+        form_raw = raw_elements.get("FORMULATION")
+        if not (
+            isinstance(ai_raw, str) and ai_raw.strip()
+            and isinstance(form_raw, str) and form_raw.strip()
+        ):
+            continue
+
+        # SE's AI numbers (e.g. "50 + 20" → ["50", "20"])
+        ai_nums = _num_re.findall(ai_raw)
+        if len(ai_nums) < 2:
+            continue
+        form_code = form_raw.strip().upper()
+
+        # Query candidate variant CNs: contain both molecule names + the
+        # formulation code. Case-insensitive on all three.
+        try:
+            rows = (await db.execute(
+                sqltext("""
+                    SELECT cosh_id, translations->>'en' AS nm
+                    FROM cosh_core_items
+                    WHERE core_type='common_names_of_inputs'
+                      AND status='active'
+                      AND UPPER(translations->>'en') LIKE UPPER(:ma)
+                      AND UPPER(translations->>'en') LIKE UPPER(:mb)
+                      AND UPPER(translations->>'en') LIKE UPPER(:fc)
+                      AND cosh_id <> :self_id
+                """).bindparams(
+                    ma=f"%{mol_a}%", mb=f"%{mol_b}%",
+                    fc=f"%{form_code}%", self_id=resolved_common,
+                )
+            )).all()
+        except Exception as e:
+            logger.warning("combo variant lookup failed: %s", e)
+            continue
+
+        # Narrow to variants whose name contains ALL of SE's AI numbers.
+        matches: list[tuple[str, str]] = []
+        for cid, nm in rows:
+            nm_nums = set(_num_re.findall(nm or ""))
+            if all(n in nm_nums for n in ai_nums):
+                matches.append((cid, nm))
+        if len(matches) != 1:
+            # 0 or N — leave bare alone.
+            continue
+        variant_id, variant_name = matches[0]
+        resolutions_by_index.setdefault(idx, {})["COMMON_NAME"] = variant_id
+        logger.info(
+            "combo variant upgrade: bare=%r → variant=%r (idx=%d)",
+            bare_name, variant_name, idx,
+        )
+
+
 _RESOLVE_SYSTEM_PROMPT = """You are helping resolve raw user-typed strings into exact Cosh option cosh_ids. For each practice item in the input, each field has a raw string and a list of available options (with cosh_id + name). Match the raw string to the best option semantically.
 
 Match guidance:
@@ -980,6 +1089,24 @@ async def draft_timeline_from_paragraph(
                     resolutions_by_index[idx] = resolved
         except Exception as e:
             logger.warning("ai_timeline_draft_v25 call2 failed (non-fatal): %s", e)
+
+    # ── Combo variant-CN upgrade (Option Z, 2026-12-28) ──
+    # YB framing: SEs recommend A+B as a combo product (single practice),
+    # not A and B individually. Cosh stores combos predominantly as variant
+    # CNs ("Acephate 50% + Buprofezin 20% WP") with trade_names + formulation
+    # metadata attached. The bare combo CNs ("Acephate + Buprofezin") exist
+    # for a subset but have less downstream data. Call 2's semantic match
+    # typically lands the bare when the paragraph says "A + B dose X form" —
+    # correct as a conservative default. This pass upgrades BARE → VARIANT
+    # when the SE's AI+FORMULATION raws uniquely identify a variant CN.
+    #
+    # Only runs for CHEMICAL_PESTICIDES / CHEMICAL_HERBICIDES. Only fires
+    # when exactly 1 variant matches the bare's molecule pair + AI numbers
+    # + FORMULATION code — ambiguous → leave bare as-is.
+    _COMBO_UPGRADE_L2S = frozenset({"CHEMICAL_PESTICIDES", "CHEMICAL_HERBICIDES"})
+    await _try_upgrade_combo_cn_to_variant(
+        db, valid_practices, resolutions_by_index, _COMBO_UPGRADE_L2S,
+    )
 
     # ── Assemble DraftPractice list ──
     drafts: list[DraftPractice] = []
