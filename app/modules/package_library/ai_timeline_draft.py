@@ -711,14 +711,14 @@ async def _try_correct_microbe_basket_l2(
     fluorescens, biocompost blends) legitimately exist across these L2s;
     the right pick depends on the SE's usage intent.
     """
-    # Lookup: L2 id → (L0, L1) from the taxonomy tree
+    # Lookup: L2 id → (L0, L1) from the taxonomy tree (list[dict] shape)
     l2_to_l0l1: dict[str, tuple[str, str]] = {}
     for l0 in taxonomy:
-        l0_id = getattr(l0, "id", None)
-        for l1 in (getattr(l0, "l1", None) or []):
-            l1_id = getattr(l1, "id", None)
-            for l2 in (getattr(l1, "l2", None) or []):
-                l2_id = getattr(l2, "id", None)
+        l0_id = l0.get("id")
+        for l1 in l0.get("l1", []) or []:
+            l1_id = l1.get("id")
+            for l2 in l1.get("l2", []) or []:
+                l2_id = l2.get("id")
                 if l2_id and l0_id and l1_id:
                     l2_to_l0l1[l2_id] = (l0_id, l1_id)
 
