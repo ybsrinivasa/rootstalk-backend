@@ -622,6 +622,8 @@ async def _fetch_options_for_element(
         list_common_names_for_l2,
         list_application_methods_for_l2,
         list_units_for_l2,
+        list_itks,
+        list_planting_materials,
     )
     if not source.startswith("cosh_core:"):
         return []  # cascade + non-cosh sources skipped
@@ -646,10 +648,17 @@ async def _fetch_options_for_element(
             # For v2.5 we skip resolving FORMULATION-cosh-core (rare path)
             # and leave as hint; CM picks in Edit.
             return []
-        elif slug in ("planting_material", "itk_name", "maturity_index"):
-            # Non-input core types (planting material, ITK name, maturity).
-            # No dedicated list_* service; skip in v2.5 (rare — CM resolves
-            # in Edit).
+        elif slug == "itk_name":
+            # 2026-12-28 — wired in response to YB flagging "Jeevamrutha"
+            # staying as a hint. Call 2 semantic match handles spelling
+            # variants (Jeevamrut / Jeevamrutha / Jeevamruta → same cosh_id).
+            rows = await list_itks(db)
+        elif slug == "planting_material":
+            # 2026-12-28 — wired alongside itk_name for parity.
+            rows = await list_planting_materials(db)
+        elif slug == "maturity_index":
+            # maturity_index is crop-scoped; without crop context here we
+            # can't fetch. Leave for CM to pick in Edit.
             return []
         else:
             return []
