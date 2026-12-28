@@ -3167,6 +3167,16 @@ async def create_practice(
             "code": "l2_type_required",
             "message": "L2 type is required when creating a Practice.",
         })
+    # 2026-12-28 — AI drafter Scenario 1: typed brand + CN+Form+AI in prose.
+    # Resolve typed BRAND_NAME against Own → Recommended → Cosh with the
+    # triplet filter BEFORE validation. On exact-1 match: set cosh_refs.
+    # On no match: silently strip value (SE's text preserved on pre-save
+    # draft card hint; no post-save trace).
+    from app.services.own_brand_matcher import resolve_typed_brand_with_triplet
+    await resolve_typed_brand_with_triplet(
+        db, client_id=client_id,
+        l2_type=request.l2_type, elements=request.elements,
+    )
     try:
         await assert_l2_elements_valid(
             db,
@@ -3267,6 +3277,12 @@ async def update_practice(
     if practice is None:
         raise HTTPException(status_code=404, detail="Practice not found")
 
+    # 2026-12-28 — typed-brand resolver before validation (see create_practice).
+    from app.services.own_brand_matcher import resolve_typed_brand_with_triplet
+    await resolve_typed_brand_with_triplet(
+        db, client_id=client_id,
+        l2_type=request.l2_type, elements=request.elements,
+    )
     try:
         await assert_l2_elements_valid(
             db,
@@ -9632,12 +9648,49 @@ async def _maybe_auto_attach_brand_on_manual(
     Form+AI when Brand changes, and narrows Form+AI options to what
     the picked Brand offers — so the only way a submitted BRAND_NAME
     reaches here is if the SE actively chose it in this save.
+
+    2026-12-28 extension — when the SE/drafter TYPED a brand that got
+    resolved to a cosh_ref via `resolve_typed_brand_with_triplet` (new
+    Scenario 1 resolver), we still want the right `is_brand_locked`
+    semantics. Early branch: if BRAND_NAME on the submitted elements
+    carries a cosh_ref already, look up its source (Own / Recommended /
+    Cosh) and set the lock accordingly.
     """
-    # Rule: SE submitted a BRAND_NAME with content → never touch.
+    # 2026-12-28 — typed-brand path: SE typed a brand that got resolved
+    # pre-validation. Honor + set lock per source.
+    submitted_brand_cosh_ref = None
     for el in submitted_elements:
-        if el.element_type == "BRAND_NAME" and (
-            ((el.cosh_ref or "").strip()) or ((el.value or "").strip())
-        ):
+        if el.element_type == "BRAND_NAME" and (el.cosh_ref or "").strip():
+            submitted_brand_cosh_ref = el.cosh_ref.strip()
+            break
+    if submitted_brand_cosh_ref:
+        from app.services.own_brand_matcher import brand_source_for_client
+        from app.modules.clients.models import Client as _Client
+        source = await brand_source_for_client(
+            db, client_id, submitted_brand_cosh_ref,
+        )
+        if source == "OWN":
+            practice.is_brand_locked = True
+        elif source == "RECOMMENDED":
+            lock_flag = (await db.execute(
+                select(_Client.lock_recommended_brands).where(
+                    _Client.id == client_id,
+                )
+            )).scalar_one_or_none()
+            practice.is_brand_locked = bool(lock_flag)
+        else:  # COSH — not curated by the client
+            practice.is_brand_locked = False
+        await db.commit()
+        return
+    # Rule: SE submitted a BRAND_NAME with ONLY a text value (no cosh_ref) →
+    # that means the typed-brand resolver couldn't match it. Treat as
+    # "SE tried but system couldn't resolve"; don't auto-attach via the
+    # CN+Form+AI unique-match flow below (SE's intent was a specific
+    # brand, not an auto-pick). Empty-slot rule preserved for the
+    # resolver-stripped case because the resolver sets value=None on no
+    # match, which falls through to the CN+Form+AI auto-attach below.
+    for el in submitted_elements:
+        if el.element_type == "BRAND_NAME" and (el.value or "").strip():
             return
     # Need an anchor CN cosh_ref. AI / Formulation are L2-dependent
     # (match_brands_for_practice applies the per-L2 required check).
@@ -9686,6 +9739,12 @@ async def add_sp_practice(
     """SP practice — same UCAT shape as PG and Q&A."""
     await _assert_can_edit_client_advisory(db, current_user.id, client_id)
     await _assert_sp_draft(db, sp_id, client_id=client_id)
+    # 2026-12-28 — typed-brand resolver before validation (see create_practice).
+    from app.services.own_brand_matcher import resolve_typed_brand_with_triplet
+    await resolve_typed_brand_with_triplet(
+        db, client_id=client_id,
+        l2_type=request.l2_type, elements=request.elements,
+    )
     try:
         await assert_l2_elements_valid(
             db,
@@ -9760,6 +9819,12 @@ async def update_sp_practice(
     submits."""
     await _assert_can_edit_client_advisory(db, current_user.id, client_id)
     await _assert_sp_draft(db, sp_id, client_id=client_id)
+    # 2026-12-28 — typed-brand resolver before validation (see create_practice).
+    from app.services.own_brand_matcher import resolve_typed_brand_with_triplet
+    await resolve_typed_brand_with_triplet(
+        db, client_id=client_id,
+        l2_type=request.l2_type, elements=request.elements,
+    )
     try:
         await assert_l2_elements_valid(
             db,

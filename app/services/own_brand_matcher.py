@@ -249,3 +249,252 @@ async def attach_brand_to_practice(
         practice.is_brand_locked = bool(lock_recommended)
     else:
         practice.is_brand_locked = True
+
+
+# ── 2026-12-28: typed-brand resolver (AI drafter Scenario 1) ────────────────
+#
+# YB spec 2026-12-28: when SE/drafter typed a BRAND_NAME in prose along with
+# CN+Form+AI, honor the typed brand only when it uniquely matches within the
+# brands that are also consistent with the typed CN+Form+AI. Priority:
+#   1. Own Brands (client_cosh_manufacturers set)  → lock
+#   2. Recommended Brands (client_recommended_brands set) → conditional lock
+#   3. Global Cosh (BrandLookupCache name hit, no client filter) → no lock
+#   4. Nowhere → silent drop: strip the typed BRAND_NAME value from the
+#      element list so the validator doesn't fail. Caller preserves SE's
+#      text on the pre-save draft-card hint; no post-save trace (intentional).
+#
+# This runs BEFORE validation + before the Cosh cascade walk in
+# _resolve_cascade_hints. Typed MANUFACTURER (if present + unresolved) is
+# used as an additional narrowing filter but doesn't gate the attach on
+# its own.
+
+
+def _el_get_local(el, key):
+    if el is None:
+        return None
+    if isinstance(el, dict):
+        return el.get(key)
+    return getattr(el, key, None)
+
+
+def _el_set(el, key, value):
+    if isinstance(el, dict):
+        el[key] = value
+    else:
+        try:
+            setattr(el, key, value)
+        except Exception:
+            pass
+
+
+def _strip_brand_value(el):
+    """Silent drop — zero out value + cosh_ref so validator sees nothing."""
+    _el_set(el, "value", None)
+    _el_set(el, "cosh_ref", None)
+
+
+async def resolve_typed_brand_with_triplet(
+    db: AsyncSession, *,
+    client_id: str,
+    l2_type: Optional[str],
+    elements: list,
+) -> Optional[str]:
+    """Scenario 1 (CN+Form+AI + typed brand) brand resolver. Returns the
+    match source ('OWN' | 'RECOMMENDED' | 'COSH') on exact-1 match within
+    the triplet-filtered candidate set, else None. Mutates elements in
+    place: on match sets BRAND_NAME + MANUFACTURER cosh_refs; on no-match
+    strips the typed BRAND_NAME value (silent drop).
+
+    Noop when:
+      - BRAND_NAME element absent or already has a cosh_ref (SE picked)
+      - COMMON_NAME cosh_ref not yet resolved (chemistry anchor missing —
+        can't apply the triplet filter safely)
+    """
+    from sqlalchemy import func
+    from app.modules.orders.models import BrandLookupCache
+    from app.modules.clients.models import (
+        ClientCoshManufacturer, ClientRecommendedBrand,
+    )
+
+    brand_el = None
+    mfr_el = None
+    for el in elements:
+        et = _el_get_local(el, "element_type")
+        if et == "BRAND_NAME":
+            brand_el = el
+        elif et == "MANUFACTURER":
+            mfr_el = el
+    if brand_el is None:
+        return None
+    if _el_get_local(brand_el, "cosh_ref"):
+        return None  # SE picked from dropdown — nothing to do
+    typed_brand = (_el_get_local(brand_el, "value") or "").strip()
+    if not typed_brand:
+        return None
+
+    typed_mfr = None
+    if mfr_el is not None and not _el_get_local(mfr_el, "cosh_ref"):
+        raw = (_el_get_local(mfr_el, "value") or "").strip()
+        if raw:
+            typed_mfr = raw
+
+    # Triplet filter — CN required, AI/Form per-L2 but we don't gate here:
+    # if AI/Form aren't resolved, their absence from the filter naturally
+    # broadens the match set (which may then fail the exactly-1 rule).
+    cn = ai = form = None
+    for el in elements:
+        et = _el_get_local(el, "element_type")
+        if et == "COMMON_NAME":
+            cn = _el_get_local(el, "cosh_ref")
+        elif et == "AI_CONCENTRATION":
+            ai = _el_get_local(el, "cosh_ref")
+        elif et == "FORMULATION":
+            form = _el_get_local(el, "cosh_ref")
+    if not cn:
+        _strip_brand_value(brand_el)
+        return None
+
+    typed_brand_lower = typed_brand.lower()
+    typed_mfr_lower = typed_mfr.lower() if typed_mfr else None
+
+    def _base_where():
+        where = [
+            BrandLookupCache.common_name_cosh_id == cn,
+            func.lower(BrandLookupCache.trade_name) == typed_brand_lower,
+        ]
+        if ai:
+            where.append(BrandLookupCache.ai_concentration_cosh_id == ai)
+        if form:
+            where.append(BrandLookupCache.formulation_cosh_id == form)
+        if typed_mfr_lower:
+            where.append(
+                func.lower(BrandLookupCache.manufacturer_name) == typed_mfr_lower
+            )
+        return where
+
+    async def _attach_match(row, source: str) -> str:
+        _el_set(brand_el, "cosh_ref", row.trade_name_cosh_id)
+        _el_set(brand_el, "value", None)
+        if mfr_el is None:
+            # Elements list may be Pydantic models — try to coerce an
+            # append in both shapes.
+            new_mfr = {
+                "element_type": "MANUFACTURER",
+                "cosh_ref": row.manufacturer_cosh_id,
+                "value": None,
+            }
+            # Pydantic lists typically accept dicts here — the caller
+            # validates/persists afterwards. If not, caller path is
+            # dict-based (AI drafter); SE-authored path already sends
+            # MANUFACTURER element when relevant.
+            try:
+                elements.append(new_mfr)
+            except Exception:
+                pass
+        else:
+            _el_set(mfr_el, "cosh_ref", row.manufacturer_cosh_id)
+            _el_set(mfr_el, "value", None)
+        return source
+
+    # Priority 1: Own Brands (joined via linked manufacturers).
+    linked_mfr_ids = {
+        r[0]
+        for r in (await db.execute(
+            select(ClientCoshManufacturer.cosh_manufacturer_id).where(
+                ClientCoshManufacturer.client_id == client_id,
+            )
+        )).all()
+    }
+    if linked_mfr_ids:
+        rows = (await db.execute(
+            select(*_BRAND_CACHE_SELECT).where(
+                BrandLookupCache.manufacturer_cosh_id.in_(linked_mfr_ids),
+                *_base_where(),
+            )
+        )).all()
+        if len(rows) == 1:
+            return await _attach_match(rows[0], "OWN")
+        if len(rows) > 1:
+            # Ambiguous even within Own → silent drop; PICK_BRAND chip
+            # already surfaces disambiguation via the modal.
+            _strip_brand_value(brand_el)
+            if mfr_el is not None and not _el_get_local(mfr_el, "cosh_ref"):
+                _strip_brand_value(mfr_el)
+            return None
+
+    # Priority 2: Recommended Brands.
+    recommended_ids = {
+        r[0]
+        for r in (await db.execute(
+            select(ClientRecommendedBrand.brand_cosh_id).where(
+                ClientRecommendedBrand.client_id == client_id,
+            )
+        )).all()
+    }
+    if recommended_ids:
+        rows = (await db.execute(
+            select(*_BRAND_CACHE_SELECT).where(
+                BrandLookupCache.trade_name_cosh_id.in_(recommended_ids),
+                *_base_where(),
+            )
+        )).all()
+        if len(rows) == 1:
+            return await _attach_match(rows[0], "RECOMMENDED")
+        if len(rows) > 1:
+            _strip_brand_value(brand_el)
+            if mfr_el is not None and not _el_get_local(mfr_el, "cosh_ref"):
+                _strip_brand_value(mfr_el)
+            return None
+
+    # Priority 3: Global Cosh (no client filter). BrandLookupCache carries
+    # every trade_name; the client-list joins above narrow it in rungs 1-2.
+    # Rung 3 queries it directly with just the triplet + name filter.
+    rows = (await db.execute(
+        select(*_BRAND_CACHE_SELECT).where(*_base_where())
+    )).all()
+    if len(rows) == 1:
+        return await _attach_match(rows[0], "COSH")
+
+    # No unique match anywhere → silent drop.
+    _strip_brand_value(brand_el)
+    if mfr_el is not None and not _el_get_local(mfr_el, "cosh_ref"):
+        _strip_brand_value(mfr_el)
+    return None
+
+
+async def brand_source_for_client(
+    db: AsyncSession, client_id: str, brand_cosh_id: str,
+) -> str:
+    """Determine whether a resolved brand is from Own / Recommended / Cosh
+    for a given client. Used by `_maybe_auto_attach_brand_on_manual` to
+    decide `is_brand_locked` semantics when BRAND_NAME was resolved by a
+    prior step (typed-brand resolver or cascade walk)."""
+    from app.modules.orders.models import BrandLookupCache
+    from app.modules.clients.models import (
+        ClientCoshManufacturer, ClientRecommendedBrand,
+    )
+    # Own: brand's manufacturer is in the client's linked set.
+    own = (await db.execute(
+        select(BrandLookupCache.manufacturer_cosh_id).where(
+            BrandLookupCache.trade_name_cosh_id == brand_cosh_id,
+        )
+    )).first()
+    if own and own[0]:
+        hit = (await db.execute(
+            select(ClientCoshManufacturer.id).where(
+                ClientCoshManufacturer.client_id == client_id,
+                ClientCoshManufacturer.cosh_manufacturer_id == own[0],
+            ).limit(1)
+        )).scalar_one_or_none()
+        if hit is not None:
+            return "OWN"
+    # Recommended: brand is in the client's recommended list.
+    rec = (await db.execute(
+        select(ClientRecommendedBrand.id).where(
+            ClientRecommendedBrand.client_id == client_id,
+            ClientRecommendedBrand.brand_cosh_id == brand_cosh_id,
+        ).limit(1)
+    )).scalar_one_or_none()
+    if rec is not None:
+        return "RECOMMENDED"
+    return "COSH"
