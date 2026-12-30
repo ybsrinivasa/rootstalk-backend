@@ -52,7 +52,19 @@ def anonymise_user_row(user: User) -> None:
     consistent with the existing address/GPS scrub), password_hash
     (residual auth data on legacy / portal-user rows), designation
     + professional_profile (PII for Subject Expert users — farmers
-    unlikely to have populated but we scrub uniformly for safety)."""
+    unlikely to have populated but we scrub uniformly for safety).
+
+    2026-12-30 — S3 photo hard-delete before severing the DB link.
+    Design decision (YB): hard delete, no placeholder; UI falls back
+    to default avatar everywhere. Strictest DPDP erasure. See
+    `app/services/s3_photo_delete.py` for the rationale + alternative
+    options considered. Failure is logged + non-blocking — the DB
+    scrub proceeds regardless, so S3 hiccups can never block a user's
+    right to anonymisation."""
+    if user.photo_url:
+        from app.services.s3_photo_delete import delete_photo_from_s3
+        delete_photo_from_s3(user.photo_url)
+
     user.name = "Deleted User"
     user.phone = f"del_{secrets.token_hex(5)}"
     user.email = None
