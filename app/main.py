@@ -90,10 +90,17 @@ from app.modules.subscriptions.soft_delete import (
 )
 install_subscription_soft_delete_listener()
 
+# Expose OpenAPI schema + Swagger/ReDoc UI only in non-production environments.
+# Prevents attackers from enumerating every endpoint + schema on prod.
+_docs_enabled = settings.environment != "production"
+
 app = FastAPI(
     title="RootsTalk API",
     version="1.0.0",
     description="Agricultural business infrastructure — RootsTalk backend API",
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
 )
 
 # 2026-12-24 — IP-based rate limiter wire-up for abuse-prone endpoints.
