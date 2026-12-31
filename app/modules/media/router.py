@@ -96,20 +96,17 @@ async def upload_to_s3(
         mb = cap // (1024 * 1024)
         raise HTTPException(status_code=422, detail=f"File too large. Maximum size is {mb} MB.")
 
-    if not settings.aws_access_key_id or not settings.aws_s3_bucket_name:
+    if not settings.aws_s3_bucket_name:
         # Dev fallback — return a placeholder URL so the form flow is
-        # testable without real S3 credentials.
+        # testable without real S3 configuration. Prod uses the EC2
+        # instance role, so we gate only on bucket name (not on access
+        # keys, which are intentionally empty on prod post-2026-12-31).
         ext = file.filename.rsplit(".", 1)[-1] if file.filename and "." in file.filename else "jpg"
         filename = f"{folder}/{uuid.uuid4()}.{ext}"
         return {"url": f"https://placeholder.rootstalk.in/{filename}", "key": filename}
 
-    import boto3
-    s3 = boto3.client(
-        "s3",
-        aws_access_key_id=settings.aws_access_key_id,
-        aws_secret_access_key=settings.aws_secret_access_key,
-        region_name=settings.aws_s3_region,
-    )
+    from app.services.s3_client import s3_client
+    s3 = s3_client()
     ext = file.filename.rsplit(".", 1)[-1] if file.filename and "." in file.filename else "jpg"
     key = f"rootstalk/{folder}/{uuid.uuid4()}.{ext}"
     # 2026-12-26 — public-read ACL removed in favour of a bucket-level

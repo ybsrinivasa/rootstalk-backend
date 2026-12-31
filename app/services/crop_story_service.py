@@ -412,7 +412,7 @@ def _upload_docx_to_s3(
     """Returns (url, key). Public-read ACL mirrors the brand-image
     pattern — these docs are internal but public URL is acceptable
     because keys embed UUIDs (unguessable)."""
-    if not settings.aws_access_key_id or not settings.aws_s3_bucket_name:
+    if not settings.aws_s3_bucket_name:
         placeholder_key = (
             f"rootstalk/crop-stories/{crop_cosh_id}/v{version}-"
             f"{uuid.uuid4()}.docx"
@@ -421,13 +421,8 @@ def _upload_docx_to_s3(
             f"https://placeholder.rootstalk.in/{placeholder_key}",
             placeholder_key,
         )
-    import boto3
-    s3 = boto3.client(
-        "s3",
-        aws_access_key_id=settings.aws_access_key_id,
-        aws_secret_access_key=settings.aws_secret_access_key,
-        region_name=settings.aws_s3_region,
-    )
+    from app.services.s3_client import s3_client
+    s3 = s3_client()
     key = (
         f"rootstalk/crop-stories/{crop_cosh_id}/v{version}-"
         f"{uuid.uuid4()}.docx"

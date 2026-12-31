@@ -73,21 +73,15 @@ def delete_photo_from_s3(url: str) -> bool:
     if not key:
         return True  # nothing to delete
 
-    if not settings.aws_access_key_id or not settings.aws_s3_bucket_name:
+    if not settings.aws_s3_bucket_name:
         logger.info(
-            "s3_photo_delete: AWS creds or bucket not configured; skipping (dev env)"
+            "s3_photo_delete: S3 bucket not configured; skipping (dev env)"
         )
         return True
 
     try:
-        import boto3
-
-        s3 = boto3.client(
-            "s3",
-            aws_access_key_id=settings.aws_access_key_id,
-            aws_secret_access_key=settings.aws_secret_access_key,
-            region_name=settings.aws_s3_region,
-        )
+        from app.services.s3_client import s3_client
+        s3 = s3_client()
         bucket = settings.aws_s3_bucket_name
 
         # Gather all versions + delete markers for this exact key.
