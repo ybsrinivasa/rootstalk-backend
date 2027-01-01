@@ -617,6 +617,176 @@ async def list_platform_settings_history(
     ]
 
 
+# ── Per-client base-fee overrides (SA) ─────────────────────────────────────────
+#
+# 2027-01-01 — Second lever on the two-tier base fee. The platform
+# setting above is the default for all clients; this block lets the SA
+# override it for a specific client (test/demo orgs, strategic/discount
+# partners, NGO tie-ups). NULL override → client inherits the global.
+
+@router.get("/platform-settings/base-overrides")
+async def list_client_base_overrides(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """SA-only list of all clients with the current per-client base
+    override resolved per row: `override_paise` is either the set value
+    or null (=inherits global). Sorted by client name for a stable UI.
+    """
+    from app.config import settings
+    from app.modules.clients.models import Client
+    if current_user.email != settings.sa_email:
+        raise HTTPException(status_code=403, detail="Super Admin access required")
+
+    rows = (await db.execute(
+        select(
+            Client.id,
+            Client.name,
+            Client.short_name,
+            Client.base_subscription_fee_paise_override,
+        ).order_by(Client.name)
+    )).all()
+    return [
+        {
+            "client_id": cid,
+            "client_name": name,
+            "client_short_name": short,
+            "base_subscription_fee_paise_override": override,
+        }
+        for cid, name, short, override in rows
+    ]
+
+
+@router.put("/platform-settings/base-overrides/{client_id}")
+async def set_client_base_override(
+    client_id: str,
+    data: dict,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """SA-only set/update per-client base override.
+
+    Body: `{"base_subscription_fee_paise_override": <int paise>}`
+    Validates 1..100000 paise (₹0.01..₹1000) — same bounds as the
+    global base. Appends a history row in the same transaction.
+    """
+    from app.config import settings
+    from app.modules.clients.models import (
+        Client, ClientBaseOverrideHistory,
+    )
+    if current_user.email != settings.sa_email:
+        raise HTTPException(status_code=403, detail="Super Admin access required")
+
+    new_value = data.get("base_subscription_fee_paise_override")
+    if not isinstance(new_value, int) or new_value < 1 or new_value > 100000:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_base_override",
+                "message": (
+                    "base_subscription_fee_paise_override must be an "
+                    "integer in [1, 100000] paise (₹0.01 to ₹1000)."
+                ),
+            },
+        )
+
+    client = (await db.execute(
+        select(Client).where(Client.id == client_id)
+    )).scalar_one_or_none()
+    if client is None:
+        raise HTTPException(status_code=404, detail="Client not found")
+
+    client.base_subscription_fee_paise_override = new_value
+    db.add(ClientBaseOverrideHistory(
+        client_id=client_id,
+        base_subscription_fee_paise_override=new_value,
+        changed_by_user_id=current_user.id,
+    ))
+    await db.commit()
+    return {
+        "client_id": client.id,
+        "client_name": client.name,
+        "base_subscription_fee_paise_override": client.base_subscription_fee_paise_override,
+    }
+
+
+@router.delete("/platform-settings/base-overrides/{client_id}")
+async def clear_client_base_override(
+    client_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """SA-only clear per-client base override — client reverts to
+    inheriting the global base. Appends a history row with a NULL
+    value so the audit trail records "SA cleared the override on
+    <date>"."""
+    from app.config import settings
+    from app.modules.clients.models import (
+        Client, ClientBaseOverrideHistory,
+    )
+    if current_user.email != settings.sa_email:
+        raise HTTPException(status_code=403, detail="Super Admin access required")
+
+    client = (await db.execute(
+        select(Client).where(Client.id == client_id)
+    )).scalar_one_or_none()
+    if client is None:
+        raise HTTPException(status_code=404, detail="Client not found")
+
+    client.base_subscription_fee_paise_override = None
+    db.add(ClientBaseOverrideHistory(
+        client_id=client_id,
+        base_subscription_fee_paise_override=None,
+        changed_by_user_id=current_user.id,
+    ))
+    await db.commit()
+    return {
+        "client_id": client.id,
+        "client_name": client.name,
+        "base_subscription_fee_paise_override": None,
+    }
+
+
+@router.get("/platform-settings/base-overrides/{client_id}/history")
+async def list_client_base_override_history(
+    client_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """SA-only audit trail for a single client's base-override changes,
+    newest first. Shown on the SA Portal pricing page when the SA
+    clicks into a client's override row."""
+    from app.config import settings
+    from app.modules.clients.models import ClientBaseOverrideHistory
+    if current_user.email != settings.sa_email:
+        raise HTTPException(status_code=403, detail="Super Admin access required")
+
+    rows = (await db.execute(
+        select(ClientBaseOverrideHistory).where(
+            ClientBaseOverrideHistory.client_id == client_id,
+        ).order_by(ClientBaseOverrideHistory.changed_at.desc())
+    )).scalars().all()
+    user_ids = {r.changed_by_user_id for r in rows if r.changed_by_user_id}
+    name_by_id: dict[str, tuple[Optional[str], Optional[str]]] = {}
+    if user_ids:
+        user_rows = (await db.execute(
+            select(User.id, User.name, User.email).where(User.id.in_(user_ids))
+        )).all()
+        for uid, name, email in user_rows:
+            name_by_id[uid] = (name, email)
+    return [
+        {
+            "id": r.id,
+            "base_subscription_fee_paise_override": r.base_subscription_fee_paise_override,
+            "changed_at": r.changed_at,
+            "changed_by_user_id": r.changed_by_user_id,
+            "changed_by_name": name_by_id.get(r.changed_by_user_id, (None, None))[0],
+            "changed_by_email": name_by_id.get(r.changed_by_user_id, (None, None))[1],
+        }
+        for r in rows
+    ]
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 async def _get_neytiri_user(db: AsyncSession, user_id: str) -> User:

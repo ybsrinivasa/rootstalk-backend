@@ -1,6 +1,7 @@
 import uuid
 import enum
 from datetime import datetime, timezone
+from typing import Optional
 from sqlalchemy import (
     String, Text, Boolean, DateTime, ForeignKey, Index, Integer,
     Enum as SAEnum, JSON, UniqueConstraint,
@@ -153,6 +154,20 @@ class Client(Base):
     # Advisory-only checkbox is ticked, but the SA can override per
     # client. Snapshot on Subscription at create.
     subscription_fee_paise: Mapped[int] = mapped_column(
+        Integer, nullable=True,
+    )
+    # 2027-01-01 — SA-set per-client override of the GLOBAL two-tier base
+    # fee (platform_settings.base_subscription_fee_paise). NULL → inherit
+    # global base (default case; applies to most clients). Non-null →
+    # replace base at subscription-create time for this client's subs
+    # (both SELF and ASSIGNED). CA markup (client_crop_pricing) still
+    # layers on top of the resolved base. Intended for test/demo orgs,
+    # strategic/discount partners, NGO tie-ups. See
+    # app/services/self_subscribe_pricing.py::resolve_self_subscribe_price.
+    # Distinct from `subscription_fee_paise` above which is the
+    # Advisory-Only-Mode per-unit flat fee (parallel concept, separate
+    # code path).
+    base_subscription_fee_paise_override: Mapped[int] = mapped_column(
         Integer, nullable=True,
     )
     # v1.13 (2026-09-18) — Advisory-Only Mode INPUT alerts fire N days
@@ -654,6 +669,27 @@ class ClientCropPricingHistory(Base):
     client_id: Mapped[str] = mapped_column(String(36), nullable=False)
     crop_cosh_id: Mapped[str] = mapped_column(String(36), nullable=False)
     markup_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False,
+    )
+    changed_by_user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+
+
+class ClientBaseOverrideHistory(Base):
+    """Append-only audit of every `Client.base_subscription_fee_paise_
+    override` change. Mirrors ClientCropPricingHistory shape. One row
+    per SA write (set OR clear). `base_subscription_fee_paise_override`
+    is nullable — NULL rows record "SA cleared the override, this
+    client reverted to global"."""
+    __tablename__ = "client_base_override_history"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    client_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    base_subscription_fee_paise_override: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True,
+    )
     changed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False,
     )

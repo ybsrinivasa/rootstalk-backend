@@ -2781,7 +2781,7 @@ async def initiate_assignment(
     # subscription_fee_paise via Client.subscription_fee_paise (as
     # today), not on base+markup.
     from app.services.self_subscribe_pricing import resolve_base_only_price
-    _ap = await resolve_base_only_price(db)
+    _ap = await resolve_base_only_price(db, effective_client_id)
     sub = Subscription(
         farmer_user_id=farmer.id,
         client_id=effective_client_id,
