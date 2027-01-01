@@ -70,6 +70,7 @@ from app.modules.ledger.router import router as ledger_router
 from app.modules.credit.router import router as credit_router
 from app.modules.soil_nutrient.router import router as soil_nutrient_router
 from app.modules.feature_access.router import router as feature_access_router
+from app.modules.security.csp_router import router as security_router
 from app.modules.messaging.router import router as messaging_router
 from app.modules.messaging.pwa_router import router as messaging_pwa_router
 from app.modules.touchpoints.router import router as touchpoints_router
@@ -149,6 +150,7 @@ app.include_router(ledger_router)
 app.include_router(credit_router)
 app.include_router(soil_nutrient_router)
 app.include_router(feature_access_router)
+app.include_router(security_router)
 app.include_router(messaging_router)
 app.include_router(messaging_pwa_router)
 app.include_router(touchpoints_router)
