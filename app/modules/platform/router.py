@@ -641,19 +641,20 @@ async def list_client_base_overrides(
     rows = (await db.execute(
         select(
             Client.id,
-            Client.name,
+            Client.full_name,
+            Client.display_name,
             Client.short_name,
             Client.base_subscription_fee_paise_override,
-        ).order_by(Client.name)
+        ).order_by(Client.full_name)
     )).all()
     return [
         {
             "client_id": cid,
-            "client_name": name,
+            "client_name": display_name or full_name,
             "client_short_name": short,
             "base_subscription_fee_paise_override": override,
         }
-        for cid, name, short, override in rows
+        for cid, full_name, display_name, short, override in rows
     ]
 
 
@@ -705,7 +706,7 @@ async def set_client_base_override(
     await db.commit()
     return {
         "client_id": client.id,
-        "client_name": client.name,
+        "client_name": client.display_name or client.full_name,
         "base_subscription_fee_paise_override": client.base_subscription_fee_paise_override,
     }
 
@@ -742,7 +743,7 @@ async def clear_client_base_override(
     await db.commit()
     return {
         "client_id": client.id,
-        "client_name": client.name,
+        "client_name": client.display_name or client.full_name,
         "base_subscription_fee_paise_override": None,
     }
 
