@@ -60,7 +60,6 @@ celery_app = Celery(
         "app.tasks.touchpoint_firing",
         "app.tasks.touchpoint_dispatch",
         "app.tasks.crop_story",
-        "app.tasks.backup_health_monitor",
     ],
 )
 
@@ -278,16 +277,13 @@ celery_app.conf.beat_schedule = {
         "task": "app.tasks.internal_training_expiry.sweep_expired_training_sessions",
         "schedule": crontab(hour=21, minute=30),
     },
-    # 2026-12-23 — Backup health monitor. Runs daily at 21:00 UTC
-    # (02:30 IST) — 30 min AFTER the 20:00 UTC (01:30 IST) prod
-    # pg_dump cron, giving the backup time to land + stamp its
-    # SUCCESS row. Alerts on missing / stuck / failed / stale rows
-    # via the same FCM + email fan-out used by the OTP monitor.
-    # See app/tasks/backup_health_monitor.py.
-    "backup-health-monitor": {
-        "task": "app.tasks.backup_health_monitor.check_backup_health",
-        "schedule": crontab(hour=21, minute=0),
-    },
+    # 2026-12-23 — Backup health monitor RETIRED 2027-01-01.
+    # Custom pg_dump → Cosh backup box pipeline replaced by AWS RDS
+    # native 30-day automated backups + PITR as part of the Dec 30
+    # AWS cutover. The `rootstalk_backup` docker service was removed
+    # from docker-compose on cutover day; the Celery monitor + beat
+    # entry retired today. `BackupHealthRun` SQLAlchemy model kept
+    # as historical data — no new rows written after this change.
 }
 
 celery_app.conf.timezone = "UTC"

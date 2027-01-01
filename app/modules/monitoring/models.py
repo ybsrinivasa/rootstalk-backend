@@ -24,19 +24,15 @@ def _new_uuid() -> str:
 
 
 class BackupHealthRun(Base):
-    """Append-only log of backup-cron attempts. Shell script on prod
-    inserts a STARTED row at launch, UPDATEs it to SUCCESS / FAILED at
-    completion. A Celery beat task (`app/tasks/backup_health_monitor`)
-    runs 30 min after the backup window, reads the latest row per
-    `source`, and alerts (FCM + email) if:
-      - no row exists for > 25 h (backup didn't run), OR
-      - latest row is status='STARTED' and > 30 min old (script died), OR
-      - latest row is status='FAILED', OR
-      - latest row is status='SUCCESS' but completed_at < now - 25 h
-        (stale — cron misfired yesterday and today's run hasn't landed).
-
-    Multiple independent backup pipelines can co-exist via distinct
-    `source` values (e.g. `prod_pg_dump_daily`, `s3_assets_weekly`, …).
+    """Historical log of custom pg_dump backup attempts (2026-12-23 →
+    2027-01-01). RETIRED 2027-01-01: custom backup pipeline replaced
+    by AWS RDS native 30-day automated backups + PITR (shipped as part
+    of the Dec 30 AWS cutover). The `rootstalk_backup` docker service
+    was removed from docker-compose on cutover day; the Celery monitor
+    (`app/tasks/backup_health_monitor.py`) + beat entry were removed
+    2027-01-01. Table kept for historical reference — no new rows
+    written after retirement. Safe to drop in a future migration if
+    desired.
     """
     __tablename__ = "backup_health_runs"
     __table_args__ = (
