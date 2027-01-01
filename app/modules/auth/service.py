@@ -4,7 +4,15 @@ import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from jose import JWTError, jwt
+# 2027-01-01 — swapped from python-jose to PyJWT. python-jose has no
+# upstream maintainer activity + a handful of open CVEs with no fix
+# planned. PyJWT is actively maintained (JWK working-group members)
+# and API-compatible for our HS256 usage here: same encode(payload,
+# key, algorithm=) + decode(token, key, algorithms=) signatures. The
+# exception hierarchy differs: replace `jose.JWTError` (catch-all)
+# with PyJWT's `jwt.InvalidTokenError` (base class for all decode
+# failures including signature + expiry + malformed-token).
+import jwt
 from passlib.context import CryptContext
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete, or_, func
@@ -136,7 +144,7 @@ def decode_token(token: str) -> Optional[dict]:
         return jwt.decode(
             token, settings.secret_key, algorithms=[settings.algorithm],
         )
-    except JWTError:
+    except jwt.InvalidTokenError:
         if settings.secret_key_old:
             try:
                 return jwt.decode(
@@ -144,7 +152,7 @@ def decode_token(token: str) -> Optional[dict]:
                     settings.secret_key_old,
                     algorithms=[settings.algorithm],
                 )
-            except JWTError:
+            except jwt.InvalidTokenError:
                 return None
         return None
 
