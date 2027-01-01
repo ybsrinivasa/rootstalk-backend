@@ -1,7 +1,7 @@
 """client_base_override — SA per-client override of the global base fee.
 
 Revision ID: g7k2n5p48r9u
-Revises: z8w5r1t74y0p
+Revises: d6n3p8q05m7s
 Create Date: 2027-01-01
 
 Adds `clients.base_subscription_fee_paise_override` (nullable int). NULL
@@ -22,7 +22,7 @@ import sqlalchemy as sa
 
 
 revision: str = "g7k2n5p48r9u"
-down_revision: Union[str, Sequence[str], None] = "z8w5r1t74y0p"
+down_revision: Union[str, Sequence[str], None] = "d6n3p8q05m7s"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
