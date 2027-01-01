@@ -2,16 +2,22 @@
 Per-sub self-subscription fee resolver (two-tier pricing).
 
 2026-12-19 — Single source of truth for computing a Subscription's
-`(base, markup, total)` snapshot at create time. Replaces the earlier
-"read `Client.subscription_fee_paise` or fall back to
-`settings.subscription_amount_paise`" chain used for farmer self-
-subscribe.
+`(base, markup, total)` snapshot at create time.
+
+2027-01-01 (AM) — Shipped a duplicate per-client override column
+(`Client.base_subscription_fee_paise_override`) + new SA Portal section.
+Retired same day: YB pointed out the existing
+`Client.subscription_fee_paise` (set via Companies → Edit → Subscription
+fee per crop, under Advisory-Only Mode) is already the per-client
+subscription-fee control CAs and SAs are used to. Resolver now reads
+that field instead; the new column + endpoints were reverted.
 
 Shape:
   total_paise = base_paise + markup_paise
-  base_paise  = clients.base_subscription_fee_paise_override
-                  IF NOT NULL for this client (SA-set per-client
-                  override, added 2027-01-01)
+  base_paise  = clients.subscription_fee_paise
+                  IF NOT NULL for this client (per-client override set
+                  via Companies → Edit → Subscription fee per crop;
+                  currently gated behind Advisory-Only Mode in the UI)
                 ELSE platform_settings.base_subscription_fee_paise
                   (SA-controlled singleton; seeded 9900 = ₹99)
   markup_paise = client_crop_pricing[client_id, crop_cosh_id].markup_paise
@@ -24,7 +30,7 @@ The per-client base override applies equally to ASSIGNED paths because
 promoter pushing a Package for that client should also see ₹1.
 
 Fallback behaviour:
-- client.base_subscription_fee_paise_override IS NULL: read global base.
+- client.subscription_fee_paise IS NULL: read global base.
 - platform_settings row missing (shouldn't happen — seeded by
   migration k0h5d3f86l2b): raise. Caller treats as a config error.
 - client_crop_pricing row missing: treat as `markup=0`. No markup
@@ -70,9 +76,12 @@ async def _fetch_global_base_paise(db: AsyncSession) -> int:
 
 
 async def _resolve_base_paise(db: AsyncSession, client_id: str) -> int:
-    """Client override wins over global base."""
+    """Per-client override (Client.subscription_fee_paise) wins over
+    the global platform base. Non-null value on the client row is
+    treated as "this client's base fee, full stop"; CA markup layers
+    on top as usual."""
     override = (await db.execute(
-        select(Client.base_subscription_fee_paise_override).where(
+        select(Client.subscription_fee_paise).where(
             Client.id == client_id
         )
     )).scalar_one_or_none()
@@ -114,8 +123,8 @@ async def resolve_base_only_price(
 
     `client_id` is optional for backward compatibility with older call
     sites that passed no client context (they get the global base).
-    New call sites should pass `client_id` so the per-client override
-    applies to assigned subs too — "Test Org's base IS ₹1" should hold
+    New call sites should pass `client_id` so the override applies to
+    assigned subs too — "Test Org's base IS ₹1" should hold
     regardless of assigner path.
     """
     if client_id is not None:
